@@ -1,0 +1,10 @@
+.env
+*.local.json
+*.cul-capture.png
+*.cul-capture.mp4
+.ops/captures/
+
+# Fractalpus Ghost Hands hard privacy rail
+.ops/
+.ops/*key*
+.ops/.*key*
