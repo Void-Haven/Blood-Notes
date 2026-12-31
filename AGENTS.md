@@ -1,4 +1,4 @@
-# Blood-Notes — Project Cartridge (`AGENTS.md`)
+# Blood Notes — Project Cartridge (`AGENTS.md`)
 
 <!-- FRACTALPUS:MANAGED:START -->
 > **Layer 1 Org OS:** Powered by **Fractalpus** (`fractalpus.config.json` + `.ops/fractalpus.json`).
@@ -12,8 +12,8 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 ```
 - **L0 (`gemini-4-neon-xhigh`):** Portfolio strategy, ground-truth checks, and cross-shift coordination.
 - **L1 (`gemini-helium-medium`):** Domain lead owning a coherent workstream and dispatching L2 -> Mode A L3 -> worker lanes.
-- **L2 (`gemini-helium-medium`):** Feature coordinator driving scoped branches via Mode A L3 -> atomic workers.
-- **Workers (`gemini-helium-low`):** Disjoint leaf authors, investigators, and verifiers (under L3).
+- **L2 (`gemini-helium-low`):** Feature coordinator driving scoped branches via Mode A L3 -> atomic workers.
+- **Workers (`gemini-helium-medium`):** Disjoint leaf authors, investigators, and verifiers (under L3).
 - **Banned (universal):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`
 - **Topology Caps (`#unlimited` default):** `topology.max_parallel_l1=unlimited` (`null`), `topology.max_parallel_l2_per_l1=unlimited` (`null`), `topology.max_parallel_l3_per_l2=unlimited` (`null`), `topology.max_subagents_per_l3=unlimited` (`null`), `topology.max_workers_per_l2=unlimited` (`null`), `planning.default_max_l2_per_l1=unlimited` (`null`). Unbounded `#unlimited` effective parallelism—bounded *only* by strict disjoint file ownership and real task coupling—is Fractalpus's core superpower; arbitrary slot caps are anti-patterns that throttle throughput for no safety gain. (Users may still opt into custom numeric caps during onboarding for strict API/hardware budgets, though `unlimited` is extremely highly recommended.)
 - **Adaptive Topology:** Strict 4-tier (`L0 -> L1 -> L2 -> Mode A L3 -> atomic /swarm workers & subagents`) for multi-subsystem waves; 1-hop sniper fast path (`fractalpus bus launch-sniper`) for focused fixes.
@@ -24,16 +24,9 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 - **Small Real PRs:** Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`. Never force-push or bypass hooks.
 - **Disjoint Ownership:** One writer per file. Parallel workers share a workspace only on strictly disjoint file sets.
 - **Zero Secrets:** Never commit API keys, tokens, private credentials, or machine-local usernames/paths.
-- **Ghost Hands (Default-ON, `ghost_hands.enabled: true`):** Tier A runs autonomous hyper-parallel real-browser and native desktop automation in isolated virtual desktops/tab groups; Tier B auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
-- **Hard Privacy Rail:** Real desktop/browser captures stay strictly private/local outside git (`.ops/`, `.ops/captures/`, `*.ghost-hands-capture.png`, `*.ghost-hands-capture.mp4` excluded via `.gitignore`); never commit real PC screenshots/video or post them externally.
+- **Ghost Hands (Disabled, `ghost_hands.enabled: false`):** Tier A autonomous hyper-parallel real-browser and native desktop automation is disabled; Tier B still auto-pauses per-tab/action for explicit human confirmation on payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.
+- **Hard Privacy Rail:** Real desktop/browser captures stay strictly private/local outside git (`.ops/`, `.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4` excluded via `.gitignore`); never commit real PC screenshots/video or post them externally.
 - **Hosted-Jev Honesty:** Jev Vision and System-1 triage invoke the hosted `jev-1.16.0` API with verifiable receipts (never claim local-only or zero-cost Jev execution).
-
-### 4-System Yin-Yang Keys & Full Power Playbook
-- **[HIGHLY RECOMMENDED] Keys (echo-free):** `fractalpus keys set --both --prompt --whitelist-recommended --verify-live` (OpenRouter `deepseek/deepseek-v4.1-flash-1214` + Jev `jev-1.16.0`; hooks/SmartScripts/Auto-Composer/HyperSquadRunner, offline fail-open).
-- **4-System Stack:** `Blood S0` (`<5ms` `fractalpus-native`) + `Jev S1` (`act/escalate/hold`, `fractalpus jev-craft`) + `Embedded DeepSeek S2` (`intel`, `embedded_s2`, `compose`, `HyperSquadRunner`) + `Frontier L0-L4` (`bus launch --manifest`, `launch-sniper`).
-- **Ghost Hands (`v4`):** `fractalpus hands`.
-- **23-Tool MCP & `C5` Tablets:** `octopus_brain`, `wave_compile`, `octopus_quality`, `epistemic_tablets`, `astra_sniper`.
-- **Quality/Races/Media:** `verify-falsify`, `bon-mav race`, `humanizer`, `podcast`.
 <!-- FRACTALPUS:MANAGED:END -->
 
 ## 3. Project-Specific Rules

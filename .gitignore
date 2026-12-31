@@ -8,3 +8,5 @@
 .ops/
 .ops/*key*
 .ops/.*key*
+*.gh-capture.png
+*.gh-capture.mp4
