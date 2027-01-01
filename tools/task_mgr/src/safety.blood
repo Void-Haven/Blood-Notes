@@ -1,0 +1,403 @@
+namespace blood_task_mgr.safety
+
+// ============================================================================
+// safety.blood — Process termination guards, graceful WM_CLOSE & UAC relaunch
+// ============================================================================
+// Pure Blood 0.0.26 Win64 single-EXE rules:
+// - EnumWindows callback uses @export("<name>") + separate @c_symbol service
+//   and passes .raw() (never com_callback_alloc_from_exports).
+// - Defensive pointer/input validation inside @export guards against #7593.
+// - No @indirect declarations mixed with @c_fn/@export callback declarations.
+
+// ---- Win32 Constants ----
+priv const PROCESS_TERMINATE: u32                 = 0x0001u32
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const SYNCHRONIZE: u32                       = 0x00100000u32
+priv const WAIT_OBJECT_0: u32                     = 0u32
+priv const WM_CLOSE: u32                          = 0x0010u32
+priv const SMTO_ABORTIFHUNG: u32                  = 0x0002u32
+priv const SW_SHOWNORMAL: i32                     = 1i32
+priv const INVALID_HANDLE_VALUE: u64              = 0xFFFFFFFFFFFFFFFFu64
+priv const DEFAULT_GRACEFUL_TIMEOUT_MS: u32       = 1500u32
+priv const MAX_GRACEFUL_TIMEOUT_MS: u32           = 10000u32
+priv const FORCE_WAIT_TIMEOUT_MS: u32             = 2000u32
+priv const MAX_EXE_PATH_CHARS: u64                = 32768u64
+
+// ---- FFI Services (Win32 direct imports strictly separated from callbacks) ----
+pub extern service SafetyWin32 {
+    fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess";
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+    fn TerminateProcess(handle: u64, exit_code: u32) -> i32 = "TerminateProcess";
+    fn WaitForSingleObject(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn GetModuleFileNameW(hmod: u64, @ptr mut out: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn EnumWindows(cb: u64, lparam: i64) -> i32 = "EnumWindows";
+    fn GetWindowThreadProcessId(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn SendMessageTimeoutW(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: i64,
+        flags: u32,
+        timeout_ms: u32,
+        mut result: u64,
+    ) -> i64 = "SendMessageTimeoutW";
+    fn ShellExecuteW(
+        hwnd: u64,
+        @ptr op: [u16],
+        @ptr file: [u16],
+        @ptr params: [u16],
+        @ptr dir: [u16],
+        show: i32,
+    ) -> u64 = "ShellExecuteW";
+}
+
+// Separate service for single-EXE self-symbol lookup (@c_symbol -> CFn.raw()).
+pub extern service SafetyCbSyms {
+    @c_symbol("btm_enum_close_wnd")
+    fn enum_close_sym() -> std.ffi.CFn<fn(u64, i64) -> i32>;
+}
+
+// ---- Public Types ----
+@derive(Copy)
+pub enum SafetyError {
+    ProtectedPid
+    CriticalProcess
+    SelfProcess
+    ConfirmationRequired
+    OpenFailed(u32)
+    TerminateFailed(u32)
+}
+
+@derive(Copy)
+pub enum CloseOutcome {
+    ClosedGracefully
+    TerminatedForced
+    Refused(SafetyError)
+    StillRunning
+    Failed(u32)
+}
+
+priv struct CloseEnumCtx {
+    target_pid: u32
+    hwnds: Vec<u64>
+}
+
+// ---- Private Helpers ----
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 == 0u8 {
+            break
+        } else if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    let sub = cp - 0x10000u32
+                    out.push((0xD800u32 + (sub >> 10)).to_u16())
+                    out.push((0xDC00u32 + (sub & 0x3FFu32)).to_u16())
+                } else {
+                    out.push(0xFFFDu16)
+                }
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn is_critical_basename(base_lower: str) -> bool {
+    if base_lower.is_empty() { return false }
+    base_lower == "system"
+        || base_lower == "registry"
+        || base_lower == "memory compression"
+        || base_lower == "idle"
+        || base_lower == "smss.exe"
+        || base_lower == "csrss.exe"
+        || base_lower == "wininit.exe"
+        || base_lower == "services.exe"
+        || base_lower == "lsass.exe"
+        || base_lower == "winlogon.exe"
+        || base_lower == "dwm.exe"
+        || base_lower == "fontdrvhost.exe"
+        || base_lower == "sihost.exe"
+        || base_lower == "lsaiso.exe"
+        || base_lower == "svchost.exe"
+}
+
+priv fn clamp_graceful_timeout(timeout_ms: u32) -> u32 {
+    if timeout_ms == 0u32 {
+        DEFAULT_GRACEFUL_TIMEOUT_MS
+    } else if timeout_ms > MAX_GRACEFUL_TIMEOUT_MS {
+        MAX_GRACEFUL_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+// ---- Exported EnumWindows Callback ----
+// Guard against #7593: validate hwnd and lparam defensively before touching state.
+@export("btm_enum_close_wnd")
+pub fn btm_enum_close_wnd(hwnd: u64, lp: i64) -> i32 {
+    if hwnd == 0u64 || lp == 0i64 {
+        return 1i32
+    }
+    provide { std.Unsafe } {
+        provide { SafetyWin32 } {
+            let wpid: u32 = 0u32
+            let _ = SafetyWin32.GetWindowThreadProcessId(hwnd, mut wpid)
+            if wpid != 0u32 {
+                let _ = std.hot.try_with_box_mut<CloseEnumCtx, ()>(lp.to_u64()) { mut ctx =>
+                    if ctx.target_pid != 0u32 && wpid == ctx.target_pid {
+                        ctx.hwnds.push(hwnd)
+                    }
+                }
+            }
+        }
+    }
+    1i32
+}
+
+// ---- Public Pure Safety Functions ----
+pub fn extract_basename_lower(path_or_name: str) -> str {
+    let raw = std.bytes.of_str(path_or_name)
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == 0x5Cu8 || raw[end - 1u64] == 0x2Fu8) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let start = end
+    while start > 0u64 {
+        let ch = raw[start - 1u64]
+        if ch == 0x5Cu8 || ch == 0x2Fu8 {
+            break
+        }
+        start -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(ascii_lower_byte(raw[i]))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+pub fn is_critical_process(pid: u32, self_pid: u32, name: str, exe_path: str) -> bool {
+    if pid == 0u32 || pid == 4u32 {
+        return true
+    }
+    if self_pid != 0u32 && pid == self_pid {
+        return true
+    }
+    let base_name = extract_basename_lower(name)
+    if is_critical_basename(base_name) {
+        return true
+    }
+    let base_exe = extract_basename_lower(exe_path)
+    is_critical_basename(base_exe)
+}
+
+pub fn validate_termination(
+    pid: u32,
+    self_pid: u32,
+    name: str,
+    exe_path: str,
+    confirmed: bool,
+) -> Result<(), SafetyError> {
+    if pid == 0u32 || pid == 4u32 {
+        return .Err(.ProtectedPid)
+    }
+    if self_pid != 0u32 && pid == self_pid {
+        return .Err(.SelfProcess)
+    }
+    if is_critical_process(pid, self_pid, name, exe_path) {
+        return .Err(.CriticalProcess)
+    }
+    if !confirmed {
+        return .Err(.ConfirmationRequired)
+    }
+    .Ok(())
+}
+
+pub fn safety_error_message(err: SafetyError) -> str {
+    match err {
+        .ProtectedPid => "Refused: protected Windows kernel PID (0 or 4).",
+        .CriticalProcess => "Refused: critical Windows system process.",
+        .SelfProcess => "Refused: cannot terminate this Blood Task Manager process.",
+        .ConfirmationRequired => "Confirmation required before terminating this process.",
+        .OpenFailed(code) => "OpenProcess failed (Win32 error ${code}).",
+        .TerminateFailed(code) => "TerminateProcess failed (Win32 error ${code}).",
+    }
+}
+
+// ---- Public Win32 Process Control Functions ----
+pub fn graceful_close_pid(pid: u32, timeout_ms: u32) -> bool needs { SafetyWin32, SafetyCbSyms } {
+    if pid == 0u32 || pid == 4u32 {
+        return false
+    }
+    let bounded_ms = clamp_graceful_timeout(timeout_ms)
+    let ctx = CloseEnumCtx { target_pid: pid, hwnds: Vec.new<u64>() }
+    let handle_res = std.hot.try_box_new_shared<CloseEnumCtx>(ctx)
+    match handle_res {
+        .Ok(h) => {
+            let cb_ptr: u64 = SafetyCbSyms.enum_close_sym().raw()
+            if cb_ptr == 0u64 {
+                let _ = std.hot.try_box_drop<CloseEnumCtx>(h)
+                return false
+            }
+            let _ = SafetyWin32.EnumWindows(cb_ptr, h.to_i64())
+            let collected = Vec.new<u64>()
+            let _ = std.hot.try_with_box_mut<CloseEnumCtx, ()>(h) { mut st =>
+                for i in 0..st.hwnds.len() {
+                    collected.push(st.hwnds[i])
+                }
+            }
+            let _ = std.hot.try_box_drop<CloseEnumCtx>(h)
+            if collected.len() == 0u64 {
+                return false
+            }
+            let any_sent = false
+            for i in 0..collected.len() {
+                let res: u64 = 0u64
+                let sent = SafetyWin32.SendMessageTimeoutW(
+                    collected[i],
+                    WM_CLOSE,
+                    0u64,
+                    0i64,
+                    SMTO_ABORTIFHUNG,
+                    bounded_ms,
+                    mut res,
+                )
+                if sent != 0i64 {
+                    any_sent = true
+                }
+            }
+            any_sent
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn force_terminate_pid(
+    pid: u32,
+    self_pid: u32,
+    name: str,
+    exe_path: str,
+    confirmed: bool,
+) -> CloseOutcome needs { SafetyWin32, SafetyCbSyms } {
+    match validate_termination(pid, self_pid, name, exe_path, confirmed) {
+        .Ok(_) => (),
+        .Err(e) => return .Refused(e),
+    }
+
+    let hp = SafetyWin32.OpenProcess(
+        PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+        0i32,
+        pid,
+    )
+    if hp == 0u64 || hp == INVALID_HANDLE_VALUE {
+        return .Refused(.OpenFailed(SafetyWin32.GetLastError()))
+    }
+    defer { let _ = SafetyWin32.CloseHandle(hp) }
+
+    if graceful_close_pid(pid, 1000u32) {
+        let wait_grace = SafetyWin32.WaitForSingleObject(hp, 500u32)
+        if wait_grace == WAIT_OBJECT_0 {
+            return .ClosedGracefully
+        }
+    }
+
+    if SafetyWin32.TerminateProcess(hp, 1u32) == 0i32 {
+        return .Refused(.TerminateFailed(SafetyWin32.GetLastError()))
+    }
+
+    let wait_force = SafetyWin32.WaitForSingleObject(hp, FORCE_WAIT_TIMEOUT_MS)
+    if wait_force == WAIT_OBJECT_0 {
+        .TerminatedForced
+    } else {
+        .StillRunning
+    }
+}
+
+pub fn request_elevated_relaunch(args: str) -> bool needs { SafetyWin32 } {
+    let exe_buf = Vec.filled<u16>(MAX_EXE_PATH_CHARS, 0u16)
+    let len = SafetyWin32.GetModuleFileNameW(
+        0u64,
+        mut exe_buf.items.slice_mut(0u64, MAX_EXE_PATH_CHARS),
+        MAX_EXE_PATH_CHARS.to_u32(),
+    )
+    if len == 0u32 || len.to_u64() >= MAX_EXE_PATH_CHARS {
+        return false
+    }
+    exe_buf[len.to_u64()] = 0u16
+
+    let op_w = utf8_to_utf16_vec("runas")
+    let args_w = utf8_to_utf16_vec(args)
+    let dir_w = utf8_to_utf16_vec("")
+    defer keep_u16(exe_buf)
+    defer keep_u16(op_w)
+    defer keep_u16(args_w)
+    defer keep_u16(dir_w)
+
+    let rc = SafetyWin32.ShellExecuteW(
+        0u64,
+        op_w.view_of(),
+        exe_buf.view_of(),
+        args_w.view_of(),
+        dir_w.view_of(),
+        SW_SHOWNORMAL,
+    )
+    rc > 32u64
+}

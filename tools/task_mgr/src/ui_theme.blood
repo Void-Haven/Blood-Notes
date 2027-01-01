@@ -1,0 +1,367 @@
+namespace blood_task_mgr.ui_kit
+
+// ---- Generic Dark Palette (COLORREF = r | (g << 8) | (b << 16)) ----
+pub const COL_BG: u32            = 0x120D0A // RGB(10, 13, 18)   #0A0D12
+pub const COL_SIDEBAR: u32       = 0x16100C // RGB(12, 16, 22)   #0C1016
+pub const COL_PANEL: u32         = 0x1D140F // RGB(15, 20, 29)   #0F141D
+pub const COL_SUBPANEL: u32      = 0x241913 // RGB(19, 25, 36)   #131924
+pub const COL_BORDER: u32        = 0x3A281E // RGB(30, 40, 58)   #1E283A
+pub const COL_BTN: u32           = 0x291D16 // RGB(22, 29, 41)   #161D29
+pub const COL_BTN_PRESS: u32     = 0x3D2C22 // RGB(34, 44, 61)   #222C3D
+pub const COL_ACCENT: u32        = 0xE9A50E // RGB(14, 165, 233) #0EA5E9
+pub const COL_ACCENT_BG: u32     = 0x38240F // RGB(15, 36, 56)   #0F2438
+pub const COL_ACCENT_BORDER: u32 = 0x7A4E1A // RGB(26, 78, 122)  #1A4E7A
+pub const COL_TEXT: u32          = 0xFAF4F0 // RGB(240, 244, 250)#F0F4FA
+pub const COL_MUTED: u32         = 0x9E8774 // RGB(116, 135, 158)#74879E
+pub const COL_DIM: u32           = 0x725C4C // RGB(76, 92, 114)  #4C5C72
+pub const COL_TRACK_BG: u32      = 0x2D1F17 // RGB(23, 31, 45)   #171F2D
+pub const COL_DOT_OFF: u32       = 0x443228 // RGB(40, 50, 68)   #283244
+pub const COL_INFO: u32          = 0xE9A50E // RGB(14, 165, 233) #0EA5E9
+pub const COL_SUCCESS: u32       = 0x81B910 // RGB(16, 185, 129) #10B981
+pub const COL_WARNING: u32       = 0x0B9EF5 // RGB(245, 158, 11) #F59E0B
+pub const COL_DANGER: u32        = 0x4E3BF2 // RGB(242, 59, 78)  #F23B4E
+
+// ---- Customizable UI Palette ----
+@derive(Copy)
+pub struct UiPalette {
+    pub bg: u32,
+    pub surface: u32,
+    pub subpanel: u32,
+    pub border: u32,
+    pub btn_fill: u32,
+    pub btn_border: u32,
+    pub accent: u32,
+    pub accent_bg: u32,
+    pub accent_border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub dim: u32,
+    pub track_bg: u32,
+    pub focus_ring: u32,
+}
+
+pub fn default_dark_palette() -> UiPalette {
+    UiPalette {
+        bg: COL_BG,
+        surface: COL_PANEL,
+        subpanel: COL_SUBPANEL,
+        border: COL_BORDER,
+        btn_fill: COL_BTN,
+        btn_border: COL_BORDER,
+        accent: COL_ACCENT,
+        accent_bg: COL_ACCENT_BG,
+        accent_border: COL_ACCENT_BORDER,
+        text: COL_TEXT,
+        muted: COL_MUTED,
+        dim: COL_DIM,
+        track_bg: COL_TRACK_BG,
+        focus_ring: COL_ACCENT,
+    }
+}
+
+// ---- Color Utilities ----
+pub fn color_rgb(r: u32, g: u32, b: u32) -> u32 {
+    (r & 0xFFu32) | ((g & 0xFFu32) << 8) | ((b & 0xFFu32) << 16)
+}
+
+pub fn bump_color(col: u32, delta: i32) -> u32 {
+    let r = (col & 0xFFu32).to_i32() + delta
+    let g = ((col >> 8) & 0xFFu32).to_i32() + delta
+    let b = ((col >> 16) & 0xFFu32).to_i32() + delta
+    if r > 255 { r = 255 } else if r < 0 { r = 0 }
+    if g > 255 { g = 255 } else if g < 0 { g = 0 }
+    if b > 255 { b = 255 } else if b < 0 { b = 0 }
+    color_rgb(r.to_u32(), g.to_u32(), b.to_u32())
+}
+
+// ---- DWM Dark Titlebar & Subtle Translucent Glass Backdrop ----
+priv fn dword_le_bytes(v: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4)
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+    out
+}
+
+pub fn enable_dark_titlebar(hwnd: u64) needs { Win32 } {
+    if hwnd == 0 { return }
+    let dark = dword_le_bytes(1u32)
+    defer keep(dark)
+    let _ = Win32.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark.view_of(), 4u32)
+}
+
+pub fn enable_glass_backdrop(hwnd: u64, backdrop_type: u32) needs { Win32 } {
+    if hwnd == 0 { return }
+    enable_dark_titlebar(hwnd)
+    let round_pref = dword_le_bytes(DWMWCP_ROUND)
+    let backdrop = dword_le_bytes(backdrop_type)
+    defer keep(round_pref)
+    defer keep(backdrop)
+    let _ = Win32.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, round_pref.view_of(), 4u32)
+    let _ = Win32.DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop.view_of(), 4u32)
+}
+
+// ---- Solid Opaque & Outline Drawing Primitives ----
+pub fn draw_round_box(hdc: u64, rc: RECT, fill: u32, border: u32, rad: i32) needs { Win32 } {
+    let br = Win32.CreateSolidBrush(fill)
+    let pen = Win32.CreatePen(PS_SOLID, 1i32, border)
+    let ob = Win32.SelectObject(hdc, br)
+    let op = Win32.SelectObject(hdc, pen)
+    let _ = Win32.RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad)
+    let _ = Win32.SelectObject(hdc, ob)
+    let _ = Win32.SelectObject(hdc, op)
+    let _ = Win32.DeleteObject(br)
+    let _ = Win32.DeleteObject(pen)
+}
+
+pub fn draw_round_outline(hdc: u64, rc: RECT, border: u32, pen_w: i32, rad: i32) needs { Win32 } {
+    let nb = Win32.GetStockObject(NULL_BRUSH)
+    let pen = Win32.CreatePen(PS_SOLID, pen_w, border)
+    let ob = Win32.SelectObject(hdc, nb)
+    let op = Win32.SelectObject(hdc, pen)
+    let _ = Win32.RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad)
+    let _ = Win32.SelectObject(hdc, ob)
+    let _ = Win32.SelectObject(hdc, op)
+    let _ = Win32.DeleteObject(pen)
+}
+
+pub fn draw_dash_rect(hdc: u64, rc: RECT, border: u32) needs { Win32 } {
+    let nb = Win32.GetStockObject(NULL_BRUSH)
+    let pen = Win32.CreatePen(PS_DASH, 1i32, border)
+    let ob = Win32.SelectObject(hdc, nb)
+    let op = Win32.SelectObject(hdc, pen)
+    let _ = Win32.SetBkMode(hdc, TRANSPARENT_BK)
+    let _ = Win32.Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom)
+    let _ = Win32.SelectObject(hdc, ob)
+    let _ = Win32.SelectObject(hdc, op)
+    let _ = Win32.DeleteObject(pen)
+}
+
+pub fn draw_progress_track(hdc: u64, rc: RECT, pct: i32, fill_col: u32, track_bg: u32) needs { Win32 } {
+    let h = rc.bottom - rc.top
+    let w = rc.right - rc.left
+    if h <= 0 || w <= 0 { return }
+    let rad = h
+    draw_round_box(hdc, rc, track_bg, track_bg, rad)
+    let p = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+    if p > 0 {
+        let fw = (w * p) / 100
+        if fw < h && p > 0 { fw = h }
+        if fw > w { fw = w }
+        let frc = RECT { left: rc.left, top: rc.top, right: rc.left + fw, bottom: rc.bottom }
+        draw_round_box(hdc, frc, fill_col, fill_col, rad)
+    }
+}
+
+pub fn draw_solid_button_with_palette(
+    dis: DRAWITEMSTRUCT,
+    font: u64,
+    fill_in: u32,
+    border_in: u32,
+    text_col: u32,
+    parent_bg: u32,
+    palette: UiPalette,
+) needs { Win32 } {
+    let fill = fill_in
+    let border = border_in
+    let fg = text_col
+    let disabled = (dis.itemState & ODS_DISABLED) != 0
+    let focused = (dis.itemState & ODS_FOCUS) != 0
+    let pressed = !disabled && (dis.itemState & ODS_SELECTED) != 0
+    let hot = !disabled && (dis.itemState & ODS_HOTLIGHT) != 0
+    if !disabled && !hot && dis.hwndItem != 0 {
+        let pt = POINT { x: 0, y: 0 }
+        let wr = RECT { left: 0, top: 0, right: 0, bottom: 0 }
+        if Win32.GetCursorPos(mut pt) != 0 && Win32.GetWindowRect(dis.hwndItem, mut wr) != 0 && Win32.PtInRect(wr, move pt) != 0 {
+            let fg_win = Win32.GetForegroundWindow()
+            let root = Win32.GetAncestor(dis.hwndItem, GA_ROOT)
+            if fg_win == 0 || fg_win == root { hot = true }
+        }
+    }
+    if disabled {
+        fill = palette.subpanel
+        border = palette.border
+        fg = palette.dim
+    } else if pressed {
+        fill = bump_color(fill, 20)
+        border = bump_color(border, 20)
+    } else if hot {
+        fill = bump_color(fill, 12)
+        border = bump_color(border, 20)
+    }
+    // Clear outer corner pixels outside RoundRect so Windows COLOR_BTNFACE never leaks
+    let bg_br = Win32.CreateSolidBrush(parent_bg)
+    let _ = Win32.FillRect(dis.hDC, dis.rcItem, bg_br)
+    let _ = Win32.DeleteObject(bg_br)
+    draw_round_box(dis.hDC, dis.rcItem, fill, border, 8)
+    if focused && !disabled {
+        let fr = RECT {
+            left: dis.rcItem.left + 2,
+            top: dis.rcItem.top + 2,
+            right: dis.rcItem.right - 2,
+            bottom: dis.rcItem.bottom - 2,
+        }
+        draw_round_outline(dis.hDC, fr, palette.focus_ring, 1i32, 6)
+    }
+
+    let txt_buf = Vec.filled<u16>(160, 0u16)
+    let _ = Win32.GetWindowTextW(dis.hwndItem, mut txt_buf.items.slice_mut(0, 160), 160i32)
+    let _ = Win32.SetBkMode(dis.hDC, TRANSPARENT_BK)
+    let _ = Win32.SetTextColor(dis.hDC, fg)
+    let oldf = if font != 0 { Win32.SelectObject(dis.hDC, font) } else { 0u64 }
+    let tr = RECT {
+        left: dis.rcItem.left + 8,
+        top: dis.rcItem.top,
+        right: dis.rcItem.right - 8,
+        bottom: dis.rcItem.bottom,
+    }
+    let _ = Win32.DrawTextW(dis.hDC, txt_buf.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    if oldf != 0 {
+        let _ = Win32.SelectObject(dis.hDC, oldf)
+    }
+}
+
+pub fn draw_solid_button_on_bg(dis: DRAWITEMSTRUCT, font: u64, fill_in: u32, border_in: u32, text_col: u32, parent_bg: u32) needs { Win32 } {
+    draw_solid_button_with_palette(dis, font, fill_in, border_in, text_col, parent_bg, default_dark_palette())
+}
+
+pub fn draw_solid_button(dis: DRAWITEMSTRUCT, font: u64, fill_in: u32, border_in: u32, text_col: u32) needs { Win32 } {
+    draw_solid_button_on_bg(dis, font, fill_in, border_in, text_col, COL_BG)
+}
+
+pub fn draw_badge(hdc: u64, rc: RECT, font: u64, text: str, bg: u32, fg: u32) needs { Win32 } {
+    draw_round_box(hdc, rc, bg, bump_color(bg, 18), 8)
+    let cs = to_cstr_vec(text)
+    defer keep(cs)
+    let _ = Win32.SetBkMode(hdc, TRANSPARENT_BK)
+    let _ = Win32.SetTextColor(hdc, fg)
+    let oldf = if font != 0 { Win32.SelectObject(hdc, font) } else { 0u64 }
+    let tr = RECT {
+        left: rc.left + 6,
+        top: rc.top,
+        right: rc.right - 6,
+        bottom: rc.bottom,
+    }
+    let _ = Win32.DrawTextA(hdc, cs.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    if oldf != 0 {
+        let _ = Win32.SelectObject(hdc, oldf)
+    }
+}
+
+pub fn draw_badge_bordered(hdc: u64, rc: RECT, font: u64, text: str, bg: u32, border: u32, fg: u32) needs { Win32 } {
+    draw_round_box(hdc, rc, bg, border, 8)
+    let cs = to_cstr_vec(text)
+    defer keep(cs)
+    let _ = Win32.SetBkMode(hdc, TRANSPARENT_BK)
+    let _ = Win32.SetTextColor(hdc, fg)
+    let oldf = if font != 0 { Win32.SelectObject(hdc, font) } else { 0u64 }
+    let tr = RECT {
+        left: rc.left + 6,
+        top: rc.top,
+        right: rc.right - 6,
+        bottom: rc.bottom,
+    }
+    let _ = Win32.DrawTextA(hdc, cs.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    if oldf != 0 {
+        let _ = Win32.SelectObject(hdc, oldf)
+    }
+}
+
+pub fn draw_card(hdc: u64, rc: RECT, fill: u32, border: u32, accent: u32, rad: i32) needs { Win32 } {
+    draw_round_box(hdc, rc, fill, border, rad)
+    if accent != 0 && (rc.right - rc.left) > 8 && (rc.bottom - rc.top) > 8 {
+        let bar = RECT {
+            left: rc.left + 1,
+            top: rc.top + 8,
+            right: rc.left + 4,
+            bottom: rc.bottom - 8,
+        }
+        let br = Win32.CreateSolidBrush(accent)
+        let _ = Win32.FillRect(hdc, bar, br)
+        let _ = Win32.DeleteObject(br)
+    }
+}
+
+pub fn draw_top_accent_card(hdc: u64, rc: RECT, fill: u32, border: u32, accent: u32, rad: i32) needs { Win32 } {
+    draw_round_box(hdc, rc, fill, border, rad)
+    if accent != 0 && (rc.right - rc.left) > 36 {
+        let bar = RECT {
+            left: rc.left + 16,
+            top: rc.top,
+            right: rc.left + 40,
+            bottom: rc.top + 3,
+        }
+        let br = Win32.CreateSolidBrush(accent)
+        let _ = Win32.FillRect(hdc, bar, br)
+        let _ = Win32.DeleteObject(br)
+    }
+}
+
+pub fn draw_text_utf8(hdc: u64, rc: RECT, text: str, fmt: u32) needs { Win32 } {
+    let ws = utf8_to_utf16_vec(text)
+    defer keep(ws)
+    let r = rc
+    let _ = Win32.DrawTextW(hdc, ws.view_of(), -1i32, mut r, fmt)
+}
+
+pub fn draw_section_label(hdc: u64, x: i32, y: i32, text: str, font: u64, col: u32) needs { Win32 } {
+    let _ = Win32.SetBkMode(hdc, TRANSPARENT_BK)
+    if font != 0 { let _ = Win32.SelectObject(hdc, font) }
+    let _ = Win32.SetTextColor(hdc, col)
+    let rc = RECT { left: x, top: y, right: x + 600, bottom: y + 18 }
+    draw_text_utf8(hdc, rc, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+}
+
+pub fn draw_pagination_dots(
+    hdc: u64,
+    start_x: i32,
+    cy: i32,
+    active_idx: i32,
+    total: i32,
+    active_col: u32,
+    inactive_col: u32,
+) needs { Win32 } {
+    let pitch = 16i32
+    let i = 0i32
+    while i < total {
+        let cx = start_x + i * pitch
+        let is_act = (i == active_idx)
+        let r = if is_act { 4i32 } else { 3i32 }
+        let col = if is_act { active_col } else { inactive_col }
+        let br = Win32.CreateSolidBrush(col)
+        let pen = Win32.CreatePen(PS_SOLID, 1i32, col)
+        let ob = Win32.SelectObject(hdc, br)
+        let op = Win32.SelectObject(hdc, pen)
+        let _ = Win32.Ellipse(hdc, cx - r, cy - r, cx + r, cy + r)
+        let _ = Win32.SelectObject(hdc, ob)
+        let _ = Win32.SelectObject(hdc, op)
+        let _ = Win32.DeleteObject(br)
+        let _ = Win32.DeleteObject(pen)
+        i += 1i32
+    }
+}
+
+// ---- Fonts ----
+pub fn create_ui_font(height: i32, weight: i32, mono: bool) -> u64 needs { Win32 } {
+    let face = if mono { to_cstr_vec("Consolas") } else { to_cstr_vec("Segoe UI") }
+    let pitch = if mono { FIXED_PITCH } else { VARIABLE_PITCH }
+    defer keep(face)
+    Win32.CreateFontA(
+        height, 0i32, 0i32, 0i32, weight,
+        0u32, 0u32, 0u32,
+        DEFAULT_CHARSET, 0u32, 0u32, CLEARTYPE_QUALITY, pitch,
+        face.view_of()
+    )
+}
+
+pub fn create_display_font(height: i32, weight: i32) -> u64 needs { Win32 } {
+    let face = to_cstr_vec("Georgia")
+    defer keep(face)
+    Win32.CreateFontA(
+        -height, 0i32, 0i32, 0i32, weight,
+        0u32, 0u32, 0u32,
+        DEFAULT_CHARSET, 0u32, 0u32, CLEARTYPE_QUALITY, VARIABLE_PITCH,
+        face.view_of()
+    )
+}

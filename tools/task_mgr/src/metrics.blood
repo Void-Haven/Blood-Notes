@@ -1,0 +1,368 @@
+namespace blood_task_mgr.metrics
+
+// ============================================================================
+// metrics.blood — Process/system telemetry structs, formatting, filter, sort & JSON
+// ============================================================================
+// Pure Blood 0.0.26 module with zero FFI dependencies.
+
+priv const U64_MAX: u64       = 0xFFFFFFFFFFFFFFFFu64
+priv const BYTES_PER_MB: u64  = 1048576u64
+
+@derive(Copy)
+pub enum SortColumn {
+    Name
+    Pid
+    Cpu
+    PrivateMb
+    WorkingSetMb
+    Threads
+    Status
+}
+
+@derive(Copy)
+pub enum SortDir {
+    Asc
+    Desc
+}
+
+pub struct ProcessEntry {
+    pub pid: u32
+    pub ppid: u32
+    pub name: str
+    pub exe_path: str
+    pub threads: u32
+    pub handles: u32
+    pub working_set_bytes: u64
+    pub private_bytes: u64
+    pub pagefile_bytes: u64
+    pub kernel_time_100ns: u64
+    pub user_time_100ns: u64
+    pub cpu_pct_x100: u32
+    pub is_critical: bool
+    pub status: str
+}
+
+pub struct SystemSummary {
+    pub total_mem_bytes: u64
+    pub avail_mem_bytes: u64
+    pub used_mem_bytes: u64
+    pub mem_load_pct: u32
+    pub cpu_count: u32
+    pub process_count: u32
+    pub thread_count: u32
+    pub handle_count: u32
+    pub sys_cpu_pct_x100: u32
+    pub gpu_util_pct: u32
+    pub gpu_name: str
+    pub gpu_mem_used_mb: u64
+    pub gpu_mem_total_mb: u64
+}
+
+// ---- Private Helpers ----
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+priv fn trim_ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let start: u64 = 0u64
+    let end = raw.len()
+    while start < end && (raw[start] == 0x20u8 || raw[start] == 0x09u8 || raw[start] == 0x0Du8 || raw[start] == 0x0Au8) {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == 0x20u8 || raw[end - 1u64] == 0x09u8 || raw[end - 1u64] == 0x0Du8 || raw[end - 1u64] == 0x0Au8) {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(ascii_lower_byte(raw[i]))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle_lower)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0..limit {
+        let matched = for j in 0..nb.len() {
+            if ascii_lower_byte(hb[i + j]) != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cmp_ascii_ci(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        let ca = ascii_lower_byte(ab[i])
+        let cb = ascii_lower_byte(bb[i])
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 }
+    else if ab.len() > bb.len() { 1i32 }
+    else { 0i32 }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn clone_entry(e: ProcessEntry) -> ProcessEntry {
+    ProcessEntry {
+        pid: e.pid,
+        ppid: e.ppid,
+        name: e.name.clone(),
+        exe_path: e.exe_path.clone(),
+        threads: e.threads,
+        handles: e.handles,
+        working_set_bytes: e.working_set_bytes,
+        private_bytes: e.private_bytes,
+        pagefile_bytes: e.pagefile_bytes,
+        kernel_time_100ns: e.kernel_time_100ns,
+        user_time_100ns: e.user_time_100ns,
+        cpu_pct_x100: e.cpu_pct_x100,
+        is_critical: e.is_critical,
+        status: e.status.clone(),
+    }
+}
+
+priv fn compare_entries(a: ProcessEntry, b: ProcessEntry, col: SortColumn, dir: SortDir) -> i32 {
+    let base = match col {
+        .Name => cmp_ascii_ci(a.name, b.name),
+        .Pid => cmp_u32(a.pid, b.pid),
+        .Cpu => cmp_u32(a.cpu_pct_x100, b.cpu_pct_x100),
+        .PrivateMb => cmp_u64(a.private_bytes, b.private_bytes),
+        .WorkingSetMb => cmp_u64(a.working_set_bytes, b.working_set_bytes),
+        .Threads => cmp_u32(a.threads, b.threads),
+        .Status => cmp_ascii_ci(a.status, b.status),
+    }
+    let ordered = match dir {
+        .Asc => base,
+        .Desc => 0i32 - base,
+    }
+    if ordered != 0i32 {
+        return ordered
+    }
+    // Deterministic tie-breaker by PID ascending.
+    cmp_u32(a.pid, b.pid)
+}
+
+// ---- Public Pure Metric & Formatting Functions ----
+pub fn compute_cpu_delta_x100(
+    prev_k: u64,
+    prev_u: u64,
+    cur_k: u64,
+    cur_u: u64,
+    elapsed_100ns: u64,
+    num_cpus: u32,
+) -> u32 {
+    if elapsed_100ns == 0u64 {
+        return 0u32
+    }
+    let cpus = if num_cpus == 0u32 { 1u64 } else { num_cpus.to_u64() }
+    let dk = if cur_k > prev_k { cur_k - prev_k } else { 0u64 }
+    let du = if cur_u > prev_u { cur_u - prev_u } else { 0u64 }
+    let total = if dk > U64_MAX - du { U64_MAX } else { dk + du }
+    if total == 0u64 {
+        return 0u32
+    }
+
+    let denom = if elapsed_100ns > U64_MAX / cpus {
+        U64_MAX
+    } else {
+        elapsed_100ns * cpus
+    }
+    if denom == 0u64 {
+        return 0u32
+    }
+
+    let scaled = if total <= U64_MAX / 10000u64 {
+        (total * 10000u64) / denom
+    } else {
+        let q = total / denom
+        if q >= 1u64 { 10000u64 } else { 0u64 }
+    }
+    if scaled > 10000u64 {
+        10000u32
+    } else {
+        scaled.to_u32()
+    }
+}
+
+pub fn format_mb_x10(bytes: u64) -> str {
+    let whole = bytes / BYTES_PER_MB
+    let rem = bytes % BYTES_PER_MB
+    let tenths = (rem * 10u64) / BYTES_PER_MB
+    "${whole}.${tenths}"
+}
+
+pub fn format_pct_x100(v: u32) -> str {
+    let whole = v / 100u32
+    let frac = v % 100u32
+    if frac < 10u32 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+pub fn json_escape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 0x22u8 {
+            // '"'
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x22u8)
+        } else if b == 0x5Cu8 {
+            // '\'
+            out.push_byte(0x5Cu8)
+            out.push_byte(0x5Cu8)
+        } else if b == 0x08u8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('b')
+        } else if b == 0x0Cu8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('f')
+        } else if b == 0x0Au8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('n')
+        } else if b == 0x0Du8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('r')
+        } else if b == 0x09u8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('t')
+        } else if b < 0x20u8 {
+            out.push_byte(0x5Cu8)
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0Fu8))
+            out.push_byte(hex_digit_upper(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+pub fn filter_processes(items: [ProcessEntry], query: str) -> Vec<ProcessEntry> {
+    let q = trim_ascii_lower(query)
+    let out = Vec.new<ProcessEntry>()
+    if q.is_empty() {
+        for i in 0..items.len() {
+            out.push(clone_entry(items[i]))
+        }
+        return out
+    }
+    for i in 0..items.len() {
+        let e = items[i]
+        let pid_str = "${e.pid}"
+        if contains_ascii_ci(e.name, q)
+            || contains_ascii_ci(e.exe_path, q)
+            || contains_ascii_ci(e.status, q)
+            || contains_ascii_ci(pid_str, q)
+        {
+            out.push(clone_entry(e))
+        }
+    }
+    out
+}
+
+pub fn sort_processes(mut items: Vec<ProcessEntry>, col: SortColumn, dir: SortDir) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    // Knuth-gap shell sort: O(n^(4/3)) worst-case, zero heap allocations.
+    let gap: u64 = 1u64
+    while gap < n / 3u64 {
+        gap = gap * 3u64 + 1u64
+    }
+    while gap >= 1u64 {
+        let i = gap
+        while i < n {
+            let cur = clone_entry(items[i])
+            let j = i
+            while j >= gap && compare_entries(items[j - gap], cur, col, dir) > 0i32 {
+                items[j] = clone_entry(items[j - gap])
+                j -= gap
+            }
+            items[j] = cur
+            i += 1u64
+        }
+        gap = gap / 3u64
+    }
+}
+
+pub fn snapshot_to_json(summary: SystemSummary, items: [ProcessEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + items.len() * 192u64)
+    let gpu_name_esc = json_escape(summary.gpu_name)
+    out.push_str("{\"system\":{")
+    out.push_str("\"total_mem_bytes\":${summary.total_mem_bytes},")
+    out.push_str("\"avail_mem_bytes\":${summary.avail_mem_bytes},")
+    out.push_str("\"used_mem_bytes\":${summary.used_mem_bytes},")
+    out.push_str("\"mem_load_pct\":${summary.mem_load_pct},")
+    out.push_str("\"cpu_count\":${summary.cpu_count},")
+    out.push_str("\"process_count\":${summary.process_count},")
+    out.push_str("\"thread_count\":${summary.thread_count},")
+    out.push_str("\"handle_count\":${summary.handle_count},")
+    out.push_str("\"sys_cpu_pct_x100\":${summary.sys_cpu_pct_x100},")
+    out.push_str("\"gpu_util_pct\":${summary.gpu_util_pct},")
+    out.push_str("\"gpu_name\":\"${gpu_name_esc}\",")
+    out.push_str("\"gpu_mem_used_mb\":${summary.gpu_mem_used_mb},")
+    out.push_str("\"gpu_mem_total_mb\":${summary.gpu_mem_total_mb}")
+    out.push_str("},\"processes\":[")
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let e = items[i]
+        let name_esc = json_escape(e.name)
+        let exe_esc = json_escape(e.exe_path)
+        let status_esc = json_escape(e.status)
+        let crit_str = if e.is_critical { "true" } else { "false" }
+        out.push_str("{\"pid\":${e.pid},")
+        out.push_str("\"ppid\":${e.ppid},")
+        out.push_str("\"name\":\"${name_esc}\",")
+        out.push_str("\"exe_path\":\"${exe_esc}\",")
+        out.push_str("\"threads\":${e.threads},")
+        out.push_str("\"handles\":${e.handles},")
+        out.push_str("\"working_set_bytes\":${e.working_set_bytes},")
+        out.push_str("\"private_bytes\":${e.private_bytes},")
+        out.push_str("\"pagefile_bytes\":${e.pagefile_bytes},")
+        out.push_str("\"kernel_time_100ns\":${e.kernel_time_100ns},")
+        out.push_str("\"user_time_100ns\":${e.user_time_100ns},")
+        out.push_str("\"cpu_pct_x100\":${e.cpu_pct_x100},")
+        out.push_str("\"is_critical\":${crit_str},")
+        out.push_str("\"status\":\"${status_esc}\"}")
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
