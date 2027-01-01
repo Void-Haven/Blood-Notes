@@ -2,7 +2,7 @@ namespace blood_win_dpapi_acl
 
 // ---- User-Scoped DPAPI Encryption (CryptProtectData / CryptUnprotectData) ----
 
-pub fn dpapi_protect(plain: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn dpapi_protect(plain: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     if plain.len() == 0u64 {
         return .None
     }
@@ -36,7 +36,7 @@ pub fn dpapi_protect(plain: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem
     .Some(move out)
 }
 
-pub fn dpapi_unprotect(cipher: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn dpapi_unprotect(cipher: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     if cipher.len() == 0u64 {
         return .None
     }
@@ -72,7 +72,7 @@ pub fn dpapi_unprotect(cipher: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiC
     .Some(move out)
 }
 
-pub fn dpapi_protect_with_entropy(plain: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn dpapi_protect_with_entropy(plain: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     if entropy.len() == 0u64 {
         return dpapi_protect(plain)
     }
@@ -114,7 +114,7 @@ pub fn dpapi_protect_with_entropy(plain: [u8], entropy: [u8]) -> Option<Vec<u8>>
     .Some(move out)
 }
 
-pub fn dpapi_unprotect_with_entropy(cipher: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn dpapi_unprotect_with_entropy(cipher: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     if entropy.len() == 0u64 {
         return dpapi_unprotect(cipher)
     }

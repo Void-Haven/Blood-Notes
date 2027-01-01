@@ -1,8 +1,9 @@
 Package {
     name: "blood_win_coreaudio",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: ["*", "@indirect"],
+        symbols: ["CloseHandle", "CoCreateInstance", "CoInitializeEx", "CoTaskMemFree", "CoUninitialize", "GetCurrentProcessId", "GetLastError", "GetProcessHeap", "HeapAlloc", "HeapFree", "OpenProcess", "PropVariantClear", "QueryFullProcessImageNameW", "@indirect"],
         windows: Link {
             libs: [
                 "ole32",

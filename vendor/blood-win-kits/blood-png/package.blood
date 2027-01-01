@@ -1,8 +1,9 @@
 Package {
     name: "blood_png",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: ["*", "@indirect"],
+        symbols: ["CoCreateInstance", "CoInitializeEx", "CoUninitialize", "GetProcessHeap", "HeapAlloc", "HeapFree", "@indirect"],
         windows: Link {
             libs: [
                 "ole32",

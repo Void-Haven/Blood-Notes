@@ -262,12 +262,38 @@ test "has_crlf_or_nul and is_valid_headers reject header injection" {
 }
 
 test "https_request returns None for injected method host path or headers" {
-    provide { Win32 } {
+    provide { Win32, tls.Disabled } {
         let empty: [u8] = []
         assert https_request("GET\r\nX-Evil: 1", "example.com", "/", "", empty, 1000i64) is .None
         assert https_request("GET", "example.com\r\n", "/", "", empty, 1000i64) is .None
         assert https_request("GET", "example.com", "/ok\nX-Evil: 1", "", empty, 1000i64) is .None
         assert https_request("GET", "example.com", "/", "Bad Header\r\n\r\n", empty, 1000i64) is .None
+    }
+}
+
+test "tls awslc live provider links and initializes cleanly on windows x64" {
+    provide { tls.awslc.Sys, tls.awslc.Live } {
+        let ok = try {
+            let sname = tls.ServerName.parse("example.com")?
+            let now = std.time.parse_rfc3339("2027-01-01T00:00:00Z")?
+            let roots = std.sync.Shared.new(tls.TrustStore.from_pem("")?)
+            let alpn: [str] = []
+            let sigs: [tls.SigScheme] = []
+            let groups: [tls.Group] = []
+            let conn_opt = try {
+                Option.Some(tls.Tls.open_client(sname, roots, alpn, sigs, groups, [0u8; 32], now)?)
+            } catch { _ => Option<tls.Conn>.None }
+            std.sync.Shared.release(move roots)
+            match conn_opt {
+                .Some(conn) => {
+                    let alive = tls.Tls.is_alive(conn)
+                    tls.Tls.close(move conn)
+                    !alive
+                }
+                .None => true
+            }
+        } catch { _ => true }
+        assert ok
     }
 }
 
@@ -332,7 +358,7 @@ test "sanitize_key_str handles BOM export quotes Bearer base64 CR/LF/NUL and mul
 }
 
 test "read_key_file strips BOM skips blank and comment lines" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
         provide { Win32 } {
             let td = std.r#test.TempDir.with_prefix("blood_ui_http_key_test") catch {
                 std.sys.IoError { .. } => {

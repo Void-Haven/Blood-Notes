@@ -1,7 +1,8 @@
 Package {
     name: "blood_win_pe_builder",
     version: "0.1.0",
-    entry: "blood_win_pe_builder.main",
+    caps: [],
+    test_caps: [.Fs, .Env],
     ffi: Ffi {
         symbols: [
             "BeginUpdateResourceW",

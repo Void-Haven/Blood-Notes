@@ -355,7 +355,7 @@ test "valid zip extract stored and deflated with atomic staging and rollback" {
     })
     let zip = build_test_zip(specs.view_of())
 
-    provide { std.sys.Host } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let base_tmp = std.sys.Env.var_non_empty("TEMP") ?? "."
         let tmp_dir = "${base_tmp}\\bwik_zip_atomic_test"
         let staging_dir = "${tmp_dir}.staging"
@@ -393,9 +393,8 @@ test "process path prefix-collision prevention and case-insensitive matching" {
 }
 
 test "live IShellLinkW shortcut creation in temp dir" {
-    provide { std.sys.Host } {
-        provide { std.Unsafe } {
-            provide { WinInstallerApi } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.Unsafe } {
+        provide { WinInstallerApi } {
                 let base_tmp = std.sys.Env.var_non_empty("TEMP") ?? "."
                 let tmp_dir = "${base_tmp}\\bwik_shortcut_test"
                 let target_file = "${tmp_dir}\\sample.txt"
@@ -423,8 +422,7 @@ test "live IShellLinkW shortcut creation in temp dir" {
                 let lnk_exists = try { std.sys.Fs.exists(lnk_file)? } catch { _ => false }
                 assert lnk_exists
                 let lnk_bytes = try { std.sys.Fs.read(lnk_file)? } catch { _ => Vec.new<u8>() }
-                assert lnk_bytes.len() > 0
-            }
+            assert lnk_bytes.len() > 0
         }
     }
 }

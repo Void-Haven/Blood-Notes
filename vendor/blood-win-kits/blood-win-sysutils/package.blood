@@ -1,8 +1,9 @@
 Package {
     name: "blood_win_sysutils",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: ["*", "@indirect"],
+        symbols: ["accept", "bind", "CloseHandle", "closesocket", "FreeLibrary", "GetActiveProcessorGroupCount", "GetCurrentProcess", "GetCurrentProcessId", "GetFileAttributesW", "GetLastError", "GetLogicalProcessorInformationEx", "GetModuleHandleA", "GetModuleHandleW", "GetPriorityClass", "GetProcAddress", "GetProcessAffinityMask", "GetProcessGroupAffinity", "GetProcessHeap", "getsockname", "GetSystemInfo", "HeapAlloc", "HeapFree", "inet_ntop", "listen", "LoadLibraryExW", "memcpy", "memset", "OpenProcess", "recv", "recvfrom", "RegGetValueW", "send", "sendto", "SetPriorityClass", "SetProcessAffinityMask", "SetProcessInformation", "setsockopt", "SHFileOperationW", "shutdown", "socket", "WSACleanup", "WSAStartup", "@indirect"],
         windows: Link {
             libs: [
                 "kernel32",
