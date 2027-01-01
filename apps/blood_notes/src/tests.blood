@@ -94,3 +94,112 @@ test "export_active_md" {
     }
     assert(res.markdown.starts_with("# Export Me"))
 }
+
+test "toolbar_layout_hit_test_and_palettes" {
+    let layout = compute_chrome_layout(1280i32, 800i32, true, false)
+    assert(layout.tab_strip.h == CHROME_TAB_STRIP_HEIGHT)
+    assert(layout.toolbar.h == CHROME_TOOLBAR_HEIGHT)
+    assert(layout.toolbar.y == CHROME_TAB_STRIP_HEIGHT)
+    assert(layout.edge_pill.w == CHROME_EDGE_PILL_WIDTH)
+
+    let btns_off = compute_toolbar_buttons(layout.toolbar, false, false)
+    assert(btns_off.len() == 12u64)
+    assert(btns_off[3u64].label == "Replay OFF")
+    assert(btns_off[6u64].label == "Mic Mute")
+
+    let first = btns_off[0u64]
+    let hit = hit_test_toolbar(btns_off.view_of(), first.rect.x + 2i32, first.rect.y + 2i32)
+    assert(hit == .Some(ACTION_SCREENSHOT))
+    assert(hit_test_toolbar(btns_off.view_of(), 0i32, 0i32) == .None)
+
+    let btns_on = compute_toolbar_buttons(layout.toolbar, true, true)
+    assert(btns_on[3u64].label == "Replay ON")
+    assert(btns_on[6u64].label == "Mic Unmute")
+
+    let night = chrome_colors_for_theme(true)
+    assert(night.bg == 0x001B130Eu32)
+    assert(night.card_bg == 0x00291D16u32)
+
+    let day = chrome_colors_for_theme(false)
+    assert(day.bg == 0x00E2EFF5u32)
+    assert(day.card_bg == 0x002E2623u32)
+    assert(day.card_text == 0x00E8F4FAu32)
+    assert(day.arrow_color == 0x000677D9u32)
+
+    let toast = make_toast_descriptor("Clip Saved", "Saved 15s MP4")
+    assert(toast.ex_style == BN_WS_EX_NOACTIVATE)
+    assert(toast.display_affinity == BN_WDA_EXCLUDEFROMCAPTURE)
+}
+
+test "cold_idle_controllers_and_plain_to_vitae_promotion" {
+    let state = app_state_new()
+    assert(onnx_worker_is_unloaded(state.onnx))
+    assert(media_is_cold_idle(state.media))
+    assert(!state.canvas.ink_mode)
+
+    let raw = std.bytes.of_str("plain note")
+    let _ = app_open_file_tab(mut state, "plain.txt", "plain.txt", raw.view_of())
+    assert(!state.tabs[0u64].is_vitae)
+
+    assert(app_insert_image_block(mut state, "img/cap.png", "capture"))
+    assert(state.tabs[0u64].is_vitae)
+    assert(state.tabs[0u64].dirty)
+    assert(app_insert_translation_pair(mut state, "img/tr.png", "bonjour world", "hello world"))
+    assert(app_insert_video_clip_block(mut state, "vid/clip.mp4", "vid/thumb.png", 15000u64))
+    assert(app_insert_flowchart_block(mut state, "alpha -> beta"))
+}
+
+test "unified_search_translation_and_flowchart" {
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "Unified", "alpha in body")
+    let _ = app_insert_translation_pair(mut state, "img.png", "alpha source", "alpha target")
+    let _ = app_insert_flowchart_block(mut state, "alpha node")
+
+    state.find.query = "alpha"
+    state.find.case_sensitive = false
+    state.find.whole_word = false
+    // 1 in active_text + 2 in TranslationPair + 1 in Flowchart
+    assert(app_find_matches(mut state) == 4u64)
+}
+
+test "ink_stroke_erase_and_undo" {
+    let state = app_state_new()
+    let pts = Vec.new<InkPoint>()
+    pts.push(InkPoint { x: 10.0, y: 10.0, pressure: 1.0 })
+    pts.push(InkPoint { x: 20.0, y: 20.0, pressure: 1.0 })
+    let s1 = InkStroke { color_hex: "#FFFFFF", width: 2.0, points: pts }
+    assert(app_ink_add_stroke(mut state, s1) == 1u64)
+    assert(app_ink_erase_near(mut state, 100.0, 100.0, 5.0) == 0u64)
+    assert(app_ink_erase_near(mut state, 10.0, 10.0, 5.0) == 1u64)
+    assert(state.ink_strokes.len() == 0u64)
+    assert(!app_ink_undo(mut state))
+
+    let pts2 = Vec.new<InkPoint>()
+    pts2.push(InkPoint { x: 50.0, y: 50.0, pressure: 1.0 })
+    let s2 = InkStroke { color_hex: "#00FFFF", width: 2.0, points: pts2 }
+    assert(app_ink_add_stroke(mut state, s2) == 1u64)
+    assert(app_ink_undo(mut state))
+    assert(state.ink_strokes.len() == 0u64)
+}
+
+test "flowchart_dropdown_and_keyboard_shortcuts" {
+    let ctrl = canvas_theme_controller_new(vitae_doc.ThemeMode.Night)
+    canvas_select_node(mut ctrl, "node-1")
+    assert(ctrl.dropdown_open)
+    assert(ctrl.selected_node_id == "node-1")
+    canvas_close_dropdown(mut ctrl)
+    assert(!ctrl.dropdown_open)
+
+    assert(map_keyboard_shortcut(BN_VK_S, true, true) == BN_ACTION_GLOBAL_SEARCH)
+    assert(map_keyboard_shortcut(BN_VK_O, true, true) == BN_ACTION_GLOBAL_OPEN)
+    assert(map_keyboard_shortcut(BN_VK_C, true, true) == BN_ACTION_GLOBAL_CAPTURE)
+    assert(map_keyboard_shortcut(BN_VK_D, true, true) == BN_ACTION_GLOBAL_DICTATE)
+    assert(map_keyboard_shortcut(BN_VK_R, true, true) == BN_ACTION_GLOBAL_RECORD)
+    assert(map_keyboard_shortcut(BN_VK_M, true, true) == BN_ACTION_GLOBAL_MICRO)
+    assert(map_keyboard_shortcut(BN_VK_OEM_PERIOD, true, true) == BN_ACTION_GLOBAL_PERIOD)
+    assert(map_keyboard_shortcut(BN_VK_I, true, true) == BN_ACTION_GLOBAL_INSIGHT)
+    assert(map_keyboard_shortcut(BN_VK_T, true, true) == BN_ACTION_TOGGLE_THEME)
+    assert(map_keyboard_shortcut(BN_VK_E, true, true) == BN_ACTION_EXPORT_MD)
+    assert(map_keyboard_shortcut(BN_VK_V, true, false) == BN_ACTION_PASTE)
+    assert(map_keyboard_shortcut(BN_VK_Z, true, false) == BN_ACTION_UNDO)
+}

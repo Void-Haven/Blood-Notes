@@ -32,6 +32,9 @@ pub fn main() -> u8 needs { std.sys.Env } {
     }
 
     provide { BnWin32Ui, BnWndProcSym } {
+        // Zero-console GUI launch: detach console when not running CLI flags.
+        let _ = BnWin32Ui.FreeConsole()
+
         // Single-instance named mutex check (activate existing window if already running).
         let (is_primary, h_mutex) = try_acquire_app_instance()
         if !is_primary {

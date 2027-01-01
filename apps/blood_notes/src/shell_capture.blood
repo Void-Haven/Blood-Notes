@@ -12,6 +12,8 @@ pub const ACTION_TOGGLE_INK: u32       = 108u32
 pub const ACTION_TOGGLE_THEME: u32     = 109u32
 pub const ACTION_EXPORT_MD: u32        = 110u32
 pub const ACTION_NEW_NOTE: u32         = 111u32
+pub const ACTION_TOGGLE_REPLAY: u32    = 112u32
+pub const ACTION_INSERT_FLOWCHART: u32 = 113u32
 
 @derive(Copy, Eq)
 pub enum VoiceGrammarState {

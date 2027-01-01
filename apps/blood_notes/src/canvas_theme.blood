@@ -5,6 +5,11 @@ pub struct CanvasThemeController {
     pub ink_mode: bool
     pub eraser_active: bool
     pub flowchart_dsl_open: bool
+    pub selected_node_id: str
+    pub dropdown_open: bool
+    pub ink_stroke_count: u64
+    pub ink_erase_count: u64
+    pub ink_undo_count: u64
     pub palette: blood_win_canvas.CanvasThemePalette
 }
 
@@ -17,6 +22,11 @@ pub fn canvas_theme_controller_new(theme: vitae_doc.ThemeMode) -> CanvasThemeCon
         ink_mode: false,
         eraser_active: false,
         flowchart_dsl_open: false,
+        selected_node_id: "",
+        dropdown_open: false,
+        ink_stroke_count: 0u64,
+        ink_erase_count: 0u64,
+        ink_undo_count: 0u64,
         palette: blood_win_canvas.canvas_theme_for(mode),
     }
 }
@@ -37,7 +47,40 @@ pub fn canvas_toggle_ink(mut ctrl: CanvasThemeController) -> bool {
     ctrl.ink_mode
 }
 
+pub fn canvas_toggle_eraser(mut ctrl: CanvasThemeController) -> bool {
+    if ctrl.ink_mode {
+        ctrl.eraser_active = !ctrl.eraser_active
+    } else {
+        ctrl.eraser_active = false
+    }
+    ctrl.eraser_active
+}
+
 pub fn canvas_toggle_flowchart_dsl(mut ctrl: CanvasThemeController) -> bool {
     ctrl.flowchart_dsl_open = !ctrl.flowchart_dsl_open
     ctrl.flowchart_dsl_open
+}
+
+pub fn canvas_select_node(mut ctrl: CanvasThemeController, node_id: str) {
+    ctrl.selected_node_id = node_id.clone()
+    ctrl.dropdown_open = true
+}
+
+pub fn canvas_close_dropdown(mut ctrl: CanvasThemeController) {
+    ctrl.dropdown_open = false
+}
+
+pub fn canvas_record_ink_stroke(mut ctrl: CanvasThemeController) -> u64 {
+    ctrl.ink_stroke_count = ctrl.ink_stroke_count + 1u64
+    ctrl.ink_stroke_count
+}
+
+pub fn canvas_record_ink_erase(mut ctrl: CanvasThemeController) -> u64 {
+    ctrl.ink_erase_count = ctrl.ink_erase_count + 1u64
+    ctrl.ink_erase_count
+}
+
+pub fn canvas_record_ink_undo(mut ctrl: CanvasThemeController) -> u64 {
+    ctrl.ink_undo_count = ctrl.ink_undo_count + 1u64
+    ctrl.ink_undo_count
 }
