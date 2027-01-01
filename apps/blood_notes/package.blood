@@ -1,6 +1,6 @@
 Package {
     name: "blood_notes",
-    version: "0.1.0",
+    version: "26.0.2",
     entry: "blood_notes.main",
     deps: [
         Dep { name: "vitae_doc" },

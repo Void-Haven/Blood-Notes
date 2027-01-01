@@ -1,6 +1,6 @@
 namespace vitae_doc
 
-pub const CANVAS_SCHEMA_VERSION: u32 = 1u32
+pub const CANVAS_SCHEMA_VERSION: u32 = 2u32
 pub const CANVAS_SIDECAR_ENTRY: str = "canvas.json"
 
 pub const CANVAS_ZOOM_MIN: f64 = 0.25
@@ -105,12 +105,6 @@ pub fn camera_pan_by_screen_delta(cam: CanvasCamera, dx_px: f64, dy_px: f64) -> 
 }
 
 @derive(Copy, Eq, std.Json)
-pub enum CanvasViewMode {
-    Canvas
-    Doc
-}
-
-@derive(Copy, Eq, std.Json)
 pub enum FlowLayoutMode {
     Free
     Spine
@@ -149,6 +143,13 @@ pub struct CanvasCard {
     pub source_text: str
     pub target_text: str
     pub duration_ms: u64
+    pub img_zoom: f64
+    pub img_pan_x: f64
+    pub img_pan_y: f64
+    pub video_pos_ms: u64
+    pub video_volume: f64
+    pub video_muted: bool
+    pub video_loop: bool
 }
 
 @derive(std.Json)
@@ -162,7 +163,6 @@ pub struct CanvasConnector {
 @derive(std.Json)
 pub struct CanvasBoard {
     pub schema_version: u32
-    pub view_mode: CanvasViewMode
     pub layout_mode: FlowLayoutMode
     pub camera: CanvasCamera
     pub cards: Vec<CanvasCard>
@@ -186,7 +186,6 @@ pub struct CanvasUndoHistory {
 pub fn canvas_board_new() -> CanvasBoard {
     CanvasBoard {
         schema_version: CANVAS_SCHEMA_VERSION,
-        view_mode: CanvasViewMode.Canvas,
         layout_mode: FlowLayoutMode.Free,
         camera: canvas_camera_default(),
         cards: Vec.new<CanvasCard>(),
@@ -236,6 +235,13 @@ pub fn canvas_add_text_card_at(mut board: CanvasBoard, wx: f64, wy: f64, initial
         source_text: "",
         target_text: "",
         duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
     })
     id
 }
@@ -269,6 +275,13 @@ pub fn canvas_add_image_card(
         source_text: "",
         target_text: "",
         duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
     })
     id
 }
@@ -304,6 +317,13 @@ pub fn canvas_add_video_card(
         source_text: "",
         target_text: "",
         duration_ms: duration_ms,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
     })
     id
 }
@@ -335,6 +355,13 @@ pub fn canvas_add_translation_card(
         source_text: source_text.clone(),
         target_text: target_text.clone(),
         duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
     })
     id
 }
@@ -365,6 +392,13 @@ pub fn canvas_add_flow_node_at(
         source_text: "",
         target_text: "",
         duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
     })
     id
 }
@@ -730,27 +764,90 @@ priv fn is_flow_kind(kind: CanvasCardKind) -> bool {
     }
 }
 
+pub fn canvas_placement_point(
+    board: CanvasBoard,
+    focused_card_id: str,
+    card_w: f64,
+    card_h: f64,
+    vp_w: f64,
+    vp_h: f64,
+) -> (f64, f64) {
+    if focused_card_id != "" {
+        match find_card_index(board, focused_card_id) {
+            .Some(idx) => {
+                let fc = board.cards[idx]
+                return (fc.x + fc.w + 24.0, fc.y)
+            }
+            .None => {}
+        }
+    }
+    let z = clamp_f64(board.camera.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let world_vp_w = if vp_w > 0.0 { vp_w / z } else { 800.0 / z }
+    let world_vp_h = if vp_h > 0.0 { vp_h / z } else { 600.0 / z }
+    let wx = board.camera.cam_x + (world_vp_w - card_w) * 0.5
+    let wy = board.camera.cam_y + (world_vp_h - card_h) * 0.5
+    (wx, wy)
+}
+
+pub fn canvas_scroll_card_into_view(mut board: CanvasBoard, card_id: str, vp_w: f64, vp_h: f64) {
+    match find_card_index(board, card_id) {
+        .Some(idx) => {
+            let c = board.cards[idx]
+            let z = clamp_f64(board.camera.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+            let world_vp_w = if vp_w > 0.0 { vp_w / z } else { 800.0 / z }
+            let world_vp_h = if vp_h > 0.0 { vp_h / z } else { 600.0 / z }
+            let cx = c.x + c.w * 0.5
+            let cy = c.y + c.h * 0.5
+            board.camera.cam_x = cx - world_vp_w * 0.5
+            board.camera.cam_y = cy - world_vp_h * 0.5
+        }
+        .None => {}
+    }
+}
+
+pub fn canvas_is_card_visible(board: CanvasBoard, card_id: str, vp_w: f64, vp_h: f64) -> bool {
+    match find_card_index(board, card_id) {
+        .Some(idx) => {
+            let c = board.cards[idx]
+            let (x0, y0) = world_to_screen(board.camera, c.x, c.y, 0.0, 0.0)
+            let (x1, y1) = world_to_screen(board.camera, c.x + c.w, c.y + c.h, 0.0, 0.0)
+            let w = if vp_w > 0.0 { vp_w } else { 800.0 }
+            let h = if vp_h > 0.0 { vp_h } else { 600.0 }
+            x1 > 0.0 && x0 < w && y1 > 0.0 && y0 < h
+        }
+        .None => false
+    }
+}
+
 pub fn canvas_from_note_json(note: NoteJson) -> CanvasBoard {
     let board = canvas_board_new()
-    let cur_y: f64 = 40.0
-    let gap_y: f64 = 28.0
+    let cur_y: f64 = 0.0
+    let gap_y: f64 = 24.0
     for i in 0u64..note.blocks.len() {
         let b = note.blocks[i]
         match b {
             .Text(tb) => {
-                let _id = canvas_add_text_card_at(mut board, 40.0, cur_y, tb.text)
+                let _id = canvas_add_text_card_at(mut board, 0.0, cur_y, tb.text)
                 cur_y += DEFAULT_TEXT_CARD_H + gap_y
             }
             .Image(ib) => {
-                let _id = canvas_add_image_card(mut board, 40.0, cur_y, ib.width, ib.height, ib.asset_sha256, ib.caption)
-                cur_y += DEFAULT_SCREENSHOT_H + gap_y
+                let id = canvas_add_image_card(mut board, 0.0, cur_y, ib.width, ib.height, ib.asset_sha256, ib.caption)
+                let h = match find_card_index(board, id) {
+                    .Some(idx) => board.cards[idx].h
+                    .None => DEFAULT_SCREENSHOT_H
+                }
+                cur_y += h + gap_y
             }
             .VideoClip(vb) => {
-                let _id = canvas_add_video_card(mut board, 40.0, cur_y, 16u32, 9u32, vb.duration_ms, vb.thumb_sha256, vb.asset_sha256, vb.caption)
-                cur_y += DEFAULT_SCREENSHOT_H + gap_y
+                let id = canvas_add_video_card(mut board, 0.0, cur_y, 16u32, 9u32, vb.duration_ms, vb.thumb_sha256, vb.asset_sha256, vb.caption)
+                let h = match find_card_index(board, id) {
+                    .Some(idx) => board.cards[idx].h
+                    .None => DEFAULT_SCREENSHOT_H
+                }
+                cur_y += h + gap_y
             }
             .TranslationPair(tp) => {
-                let _id = canvas_add_translation_card(mut board, 40.0, cur_y, tp.source_text, tp.target_text, tp.screenshot_sha256)
+                let _id = canvas_add_translation_card(mut board, 0.0, cur_y, tp.source_text, tp.target_text, tp.screenshot_sha256)
                 cur_y += DEFAULT_TEXT_CARD_H + 40.0 + gap_y
             }
             .Flowchart(fc) => {
@@ -776,6 +873,13 @@ pub fn canvas_from_note_json(note: NoteJson) -> CanvasBoard {
                         source_text: "",
                         target_text: "",
                         duration_ms: 0u64,
+                        img_zoom: 1.0,
+                        img_pan_x: 0.0,
+                        img_pan_y: 0.0,
+                        video_pos_ms: 0u64,
+                        video_volume: 1.0,
+                        video_muted: false,
+                        video_loop: false,
                     })
                     let _ = id
                 }

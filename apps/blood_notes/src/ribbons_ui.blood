@@ -7,12 +7,11 @@ pub extern service BnRibbonGdi {
 
 // ---- Wave A Ribbons & Settings Action IDs ----
 pub const ACTION_TOGGLE_SETTINGS: u32  = 114u32
-pub const ACTION_TOGGLE_VIEW_MODE: u32 = 115u32
 pub const ACTION_AUTO_ORGANIZE: u32    = 116u32
 
 pub const CHROME_RIBBON_HEIGHT: i32    = 42i32
 pub const SETTINGS_POPOVER_W: i32      = 296i32
-pub const SETTINGS_POPOVER_H: i32      = 264i32
+pub const SETTINGS_POPOVER_H: i32      = 222i32
 
 // ---- Private Local GDI Helpers (Standalone, Zero Edits to gdi_render.blood) ----
 priv fn rib_point_in_rect(r: ChromeRect, x: i32, y: i32) -> bool {
@@ -180,16 +179,15 @@ priv fn rib_draw_arrowhead_filled(hdc: u64, x0: i32, y0: i32, x1: i32, y1: i32, 
 }
 
 // ---- 1. Decluttered Top Toolbar v2 (#69) ----
-// Exact 13 buttons; NO Theme button and NO Replay ON/OFF clutter in top bar.
+// Exact 12 buttons; NO Theme button, NO Doc/Canvas toggle, and NO Replay ON/OFF clutter in top bar.
 pub fn compute_toolbar_buttons_v2(
     toolbar: ChromeRect,
-    is_canvas_mode: bool,
     recording_active: bool,
     dictation_active: bool,
     mic_muted: bool,
 ) -> Vec<ToolbarButton> {
     let buttons: Vec<ToolbarButton> = Vec.new<ToolbarButton>()
-    let count = 13i32
+    let count = 12i32
     let pad_x = if toolbar.w < 1024i32 { 4i32 } else { 6i32 }
     let gap = if toolbar.w < 1024i32 { 3i32 } else { 4i32 }
     let btn_h = if toolbar.h > 8i32 { toolbar.h - 8i32 } else { toolbar.h }
@@ -201,7 +199,6 @@ pub fn compute_toolbar_buttons_v2(
     let dictate_label = if dictation_active { "Dictate ON" } else { "Dictate" }
     let record_label = if recording_active { "REC" } else { "Record" }
     let mic_label = if mic_muted { "Unmute" } else { "Mic Mute" }
-    let view_label = if is_canvas_mode { "Canvas" } else { "Doc" }
 
     let ids: Vec<u32> = Vec.new<u32>()
     ids.push(ACTION_SCREENSHOT)
@@ -212,7 +209,6 @@ pub fn compute_toolbar_buttons_v2(
     ids.push(ACTION_MIC_KILL_SWITCH)
     ids.push(ACTION_INSERT_FLOWCHART)
     ids.push(ACTION_TOGGLE_INK)
-    ids.push(ACTION_TOGGLE_VIEW_MODE)
     ids.push(ACTION_AUTO_ORGANIZE)
     ids.push(ACTION_EXPORT_MD)
     ids.push(ACTION_STOP_READING)
@@ -227,7 +223,6 @@ pub fn compute_toolbar_buttons_v2(
     labels.push(mic_label)
     labels.push("Flowchart")
     labels.push("Ink")
-    labels.push(view_label)
     labels.push("Organize")
     labels.push("Export .md")
     labels.push("Stop TTS")
@@ -254,7 +249,6 @@ pub fn compute_toolbar_buttons_v2(
 pub enum SettingsHitAction {
     None,
     ToggleTheme,
-    ToggleViewMode,
     ToggleReplay,
     ClosePopover,
 }
@@ -262,7 +256,6 @@ pub enum SettingsHitAction {
 pub struct SettingsPopoverLayout {
     pub panel_rect: ChromeRect,
     pub theme_row_rect: ChromeRect,
-    pub view_mode_row_rect: ChromeRect,
     pub replay_row_rect: ChromeRect,
     pub voice_status_rect: ChromeRect,
     pub onnx_status_rect: ChromeRect,
@@ -287,10 +280,9 @@ pub fn compute_settings_popover(toolbar: ChromeRect) -> SettingsPopoverLayout {
     SettingsPopoverLayout {
         panel_rect: ChromeRect { x: px, y: py, w: pw, h: ph },
         theme_row_rect: ChromeRect { x: row_x, y: py + 42i32, w: row_w, h: row_h },
-        view_mode_row_rect: ChromeRect { x: row_x, y: py + 84i32, w: row_w, h: row_h },
-        replay_row_rect: ChromeRect { x: row_x, y: py + 126i32, w: row_w, h: row_h },
-        voice_status_rect: ChromeRect { x: row_x, y: py + 178i32, w: row_w, h: 28i32 },
-        onnx_status_rect: ChromeRect { x: row_x, y: py + 214i32, w: row_w, h: 28i32 },
+        replay_row_rect: ChromeRect { x: row_x, y: py + 84i32, w: row_w, h: row_h },
+        voice_status_rect: ChromeRect { x: row_x, y: py + 136i32, w: row_w, h: 28i32 },
+        onnx_status_rect: ChromeRect { x: row_x, y: py + 172i32, w: row_w, h: 28i32 },
     }
 }
 
@@ -300,9 +292,6 @@ pub fn hit_test_settings_popover(layout: SettingsPopoverLayout, x: i32, y: i32) 
     }
     if rib_point_in_rect(layout.theme_row_rect, x, y) {
         return .ToggleTheme
-    }
-    if rib_point_in_rect(layout.view_mode_row_rect, x, y) {
-        return .ToggleViewMode
     }
     if rib_point_in_rect(layout.replay_row_rect, x, y) {
         return .ToggleReplay
@@ -343,7 +332,6 @@ pub fn draw_settings_popover(
     colors: ChromeColors,
     layout: SettingsPopoverLayout,
     is_dark: bool,
-    is_canvas_mode: bool,
     replay_armed: bool,
     sapi_status: str,
     onnx_status: str,
@@ -358,15 +346,13 @@ pub fn draw_settings_popover(
     rib_draw_line(hdc, p.x + 12i32, p.y + 35i32, p.x + p.w - 12i32, p.y + 35i32, 1i32, colors.border)
 
     let theme_pill = if is_dark { "Night" } else { "Day" }
-    let view_pill = if is_canvas_mode { "Canvas" } else { "Doc" }
     let replay_pill = if replay_armed { "ON" } else { "OFF" }
 
     draw_settings_toggle_row(hdc, cache, colors, layout.theme_row_rect, "Night / Day Theme", theme_pill, is_dark, is_dark)
-    draw_settings_toggle_row(hdc, cache, colors, layout.view_mode_row_rect, "View Mode", view_pill, is_canvas_mode, is_dark)
     draw_settings_toggle_row(hdc, cache, colors, layout.replay_row_rect, "Replay Buffer", replay_pill, replay_armed, is_dark)
 
     // Divider above status readouts
-    rib_draw_line(hdc, p.x + 12i32, p.y + 169i32, p.x + p.w - 12i32, p.y + 169i32, 1i32, colors.border)
+    rib_draw_line(hdc, p.x + 12i32, p.y + 127i32, p.x + p.w - 12i32, p.y + 127i32, 1i32, colors.border)
 
     let vs = layout.voice_status_rect
     rib_fill_round_box(hdc, vs.x, vs.y, vs.w, vs.h, 5i32, colors.bg, colors.border, 1i32)

@@ -88,7 +88,6 @@ pub const BN_ACTION_GLOBAL_INSIGHT: i32 = 18i32 // Ctrl+Shift+I
 pub const BN_ACTION_GLOBAL_SEARCH: i32  = 19i32 // Ctrl+Shift+S
 pub const BN_ACTION_GLOBAL_OPEN: i32    = 20i32 // Ctrl+Shift+O
 pub const BN_ACTION_COPY: i32          = 21i32 // Ctrl+C
-pub const BN_ACTION_TOGGLE_VIEW_MODE: i32 = 22i32 // Ctrl+Shift+V
 
 // ---- Mailbox Layout (HeapAlloc zeroed block stored in GWLP_USERDATA) ----
 // Zero Blood heap allocations or struct aliasing inside @export WndProc.
@@ -406,7 +405,6 @@ priv fn map_keyboard_shortcut(vk: u64, ctrl: bool, shift: bool) -> i32 {
         if vk == BN_VK_I { return BN_ACTION_GLOBAL_INSIGHT }
         if vk == BN_VK_T { return BN_ACTION_TOGGLE_THEME }
         if vk == BN_VK_E { return BN_ACTION_EXPORT_MD }
-        if vk == BN_VK_V { return BN_ACTION_TOGGLE_VIEW_MODE }
         return BN_ACTION_NONE
     }
     if vk == BN_VK_N { return BN_ACTION_NEW_TAB }
@@ -602,13 +600,11 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
             action_dispatch(hwnd, mut ui, ACTION_STOP_READING)
         } else if action == BN_ACTION_GLOBAL_INSIGHT {
             action_dispatch(hwnd, mut ui, ACTION_TOGGLE_INK)
-        } else if action == BN_ACTION_TOGGLE_VIEW_MODE {
-            action_dispatch(hwnd, mut ui, ACTION_TOGGLE_VIEW_MODE)
         }
         return
     }
 
-    if vk == BN_VK_SPACE && ui_is_canvas_mode(ui) && ui.selected_card_id == "" && !ui.find_focused && !ui.replace_focused {
+    if vk == BN_VK_SPACE && ui.selected_card_id == "" && !ui.find_focused && !ui.replace_focused {
         ui.space_held = true
         return
     }

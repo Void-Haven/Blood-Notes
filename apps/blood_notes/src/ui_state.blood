@@ -133,6 +133,18 @@ pub struct RuntimeUiState {
     pub space_held: bool
     pub connect_from_card_id: str
     pub onnx_status_label: str
+    pub image_cache: blood_win_text.PerCardBgraCache
+    pub active_video_card_id: str
+    pub active_video_ctx: u64
+    pub active_video_playing: bool
+    pub active_video_frame_seq: u64
+    pub fullscreen_card_id: str
+    pub rec_ctx: u64
+    pub editing_caret_byte: u64
+    pub editing_sel_anchor: u64
+    pub armed_click_active: bool
+    pub armed_world_x: f64
+    pub armed_world_y: f64
     pub last_edit_kind: u32
 }
 
@@ -161,7 +173,6 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
 
     let init_note = vitae_doc.doc_to_note_json(app.tabs[0u64].doc)
     let init_board = vitae_doc.canvas_from_note_json(init_note)
-    init_board.view_mode = vitae_doc.CanvasViewMode.Canvas
 
     RuntimeUiState {
         app: app,
@@ -228,18 +239,23 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         space_held: false,
         connect_from_card_id: "",
         onnx_status_label: "Unknown",
+        image_cache: blood_win_text.per_card_bgra_cache_new(blood_win_text.PER_CARD_BGRA_DEFAULT_MAX_BYTES),
+        active_video_card_id: "",
+        active_video_ctx: 0u64,
+        active_video_playing: false,
+        active_video_frame_seq: 0u64,
+        fullscreen_card_id: "",
+        rec_ctx: 0u64,
+        editing_caret_byte: 0u64,
+        editing_sel_anchor: 0u64,
+        armed_click_active: false,
+        armed_world_x: 0.0,
+        armed_world_y: 0.0,
         last_edit_kind: LAST_EDIT_TEXT,
     }
 }
 
 // ---- Wave B Helper Predicates & Geometry ----
-
-pub fn ui_is_canvas_mode(ui: RuntimeUiState) -> bool {
-    match ui.canvas_board.view_mode {
-        .Canvas => true
-        .Doc => false
-    }
-}
 
 pub fn ui_ribbon_open(ui: RuntimeUiState) -> bool {
     ui.flowchart_ribbon_open || ui.ink_ribbon_open
@@ -342,10 +358,8 @@ pub fn ui_sync_canvas_from_active_tab(mut ui: RuntimeUiState) {
         ui.canvas_board = vitae_doc.canvas_board_new()
         return
     }
-    let keep_mode = ui.canvas_board.view_mode
     let note = vitae_doc.doc_to_note_json(ui.app.tabs[ui.app.active_tab].doc)
     let board = vitae_doc.canvas_from_note_json(note)
-    board.view_mode = keep_mode
     ui.canvas_board = board
     ui.selected_card_id = ""
     ui.selected_conn_id = ""
@@ -370,27 +384,6 @@ pub fn ui_sync_active_tab_from_canvas(mut ui: RuntimeUiState) {
     ui_rebuild_flowchart_cache(mut ui)
 }
 
-pub fn ui_toggle_view_mode(mut ui: RuntimeUiState) -> bool {
-    if ui_is_canvas_mode(ui) {
-        ui_sync_active_tab_from_canvas(mut ui)
-        ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Doc
-        ui.flowchart_ribbon_open = false
-        ui.ink_ribbon_open = false
-        ui.app.canvas.ink_mode = false
-        ui.active_flow_tool = FlowRibbonTool.Select
-        ui.selected_card_id = ""
-        ui.selected_conn_id = ""
-        ui.editing_card_id = ""
-        false
-    } else {
-        if ui.canvas_board.cards.len() == 0u64 {
-            ui_sync_canvas_from_active_tab(mut ui)
-        }
-        ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
-        true
-    }
-}
-
 pub fn ui_auto_organize_canvas(mut ui: RuntimeUiState) {
     vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
     let next_mode = match ui.canvas_board.layout_mode {
@@ -399,7 +392,6 @@ pub fn ui_auto_organize_canvas(mut ui: RuntimeUiState) {
         .Free => vitae_doc.FlowLayoutMode.Spine
     }
     vitae_doc.canvas_auto_organize(mut ui.canvas_board, next_mode)
-    ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
     ui.last_edit_kind = LAST_EDIT_CANVAS
     if ui_has_active_tab(ui) {
         ui.app.tabs[ui.app.active_tab].dirty = true
@@ -481,7 +473,7 @@ priv fn ui_card_is_text_body(kind: vitae_doc.CanvasCardKind) -> bool {
 }
 
 priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> bool {
-    if ui.selected_card_id == "" || !ui_is_canvas_mode(ui) {
+    if ui.selected_card_id == "" {
         return false
     }
     match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
@@ -504,7 +496,7 @@ priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> 
 }
 
 priv fn ui_canvas_backspace_selected_card(mut ui: RuntimeUiState) -> bool {
-    if ui.selected_card_id == "" || !ui_is_canvas_mode(ui) {
+    if ui.selected_card_id == "" {
         return false
     }
     match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
@@ -619,7 +611,7 @@ pub fn ui_canvas_pointer_up(mut ui: RuntimeUiState) {
 pub fn ui_canvas_rbuttondown(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
     let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
     let vp = ui_canvas_viewport_rect(layout, ui)
-    if ui_is_canvas_mode(ui) && rect_hit(vp, x, y) {
+    if rect_hit(vp, x, y) {
         if ui.ink_ribbon_open {
             let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
             let rad = 14.0 / ui.canvas_board.camera.zoom
@@ -673,7 +665,7 @@ pub fn ui_canvas_rbuttondown(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
 }
 
 pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_held: bool) {
-    if ui_is_canvas_mode(ui) && ctrl_held {
+    if ctrl_held {
         let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
         let vp = ui_canvas_viewport_rect(layout, ui)
         let factor = if delta > 0i32 { 1.12 } else { 0.8928571428571429 }
@@ -689,7 +681,7 @@ pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_
         ui.app.status_message = "Zoom ${pct}%"
         return
     }
-    if ui_is_canvas_mode(ui) {
+    {
         let step_y = (delta / 120i32).to_f64() * 48.0
         ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
         return
@@ -810,7 +802,7 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
         ui.app.find.replacement = "${ui.app.find.replacement}${text}"
         return
     }
-    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+    if ui.selected_card_id != "" {
         if ui_canvas_append_to_selected_card(mut ui, text) {
             return
         }
@@ -855,12 +847,12 @@ pub fn ui_handle_enter(mut ui: RuntimeUiState) {
         ui_show_toast(mut ui, "Replace All", "Replaced ${count} occurrence(s)")
         return
     }
-    if ui_is_canvas_mode(ui) && ui.selected_conn_id != "" {
+    if ui.selected_conn_id != "" {
         let lbl = vitae_doc.canvas_cycle_connector_label(mut ui.canvas_board, ui.selected_conn_id)
         ui.app.status_message = if lbl == "" { "Connector label cleared" } else { "Connector label: ${lbl}" }
         return
     }
-    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+    if ui.selected_card_id != "" {
         let _ = ui_canvas_append_to_selected_card(mut ui, "\n")
         return
     }
@@ -891,7 +883,7 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
         ui.app.find.replacement = pop_last_utf8_char(ui.app.find.replacement)
         return
     }
-    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+    if ui.selected_card_id != "" {
         if ui_canvas_backspace_selected_card(mut ui) {
             return
         }
@@ -924,7 +916,7 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
 }
 
 pub fn ui_handle_delete(mut ui: RuntimeUiState) {
-    if ui_is_canvas_mode(ui) && (ui.selected_card_id != "" || ui.selected_conn_id != "") {
+    if (ui.selected_card_id != "" || ui.selected_conn_id != "") {
         let _ = ui_canvas_delete_selected(mut ui)
         return
     }
@@ -1017,8 +1009,6 @@ pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
     if ui.last_edit_kind == LAST_EDIT_CANVAS && ui.canvas_undo.snapshots.len() > 0u64 {
         match vitae_doc.canvas_undo_pop(mut ui.canvas_undo) {
             .Some(restored) => {
-                let keep_mode = ui.canvas_board.view_mode
-                restored.view_mode = keep_mode
                 ui.canvas_board = restored
                 ui.selected_card_id = ""
                 ui.selected_conn_id = ""
@@ -1268,16 +1258,13 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
         if hit == .ToggleTheme {
             return .RunToolbarAction(ACTION_TOGGLE_THEME)
         }
-        if hit == .ToggleViewMode {
-            return .RunToolbarAction(ACTION_TOGGLE_VIEW_MODE)
-        }
         if hit == .ToggleReplay {
             return .RunToolbarAction(ACTION_TOGGLE_REPLAY)
         }
         if hit == .ClosePopover {
             ui.settings_open = false
             // If user clicked directly on the Settings button, just close without re-opening.
-            let btns_check = compute_toolbar_buttons_v2(layout.toolbar, ui_is_canvas_mode(ui), ui.app.media.recording_active, ui.app.shell.dictation_active, ui.app.shell.mic_kill_switch_active)
+            let btns_check = compute_toolbar_buttons_v2(layout.toolbar, ui.app.media.recording_active, ui.app.shell.dictation_active, ui.app.shell.mic_kill_switch_active)
             if hit_test_toolbar(btns_check.view_of(), x, y) == .Some(ACTION_TOGGLE_SETTINGS) {
                 return .Handled
             }
@@ -1332,11 +1319,10 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
         return .Handled
     }
 
-    // 3. Toolbar v2 (13 decluttered buttons — NO Theme button, Settings at right end)
+    // 3. Toolbar v2 (12 decluttered buttons — NO Theme button, NO Doc/Canvas toggle, Settings at right end)
     if rect_hit(layout.toolbar, x, y) {
         let buttons = compute_toolbar_buttons_v2(
             layout.toolbar,
-            ui_is_canvas_mode(ui),
             ui.app.media.recording_active,
             ui.app.shell.dictation_active,
             ui.app.shell.mic_kill_switch_active,
@@ -1463,7 +1449,7 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
         }
 
         // 6a. Infinite 2D Canvas Mode
-        if ui_is_canvas_mode(ui) {
+        {
             let vp = ui_canvas_viewport_rect(layout, ui)
             if ui.space_held {
                 ui_canvas_pan_begin(mut ui, x, y)

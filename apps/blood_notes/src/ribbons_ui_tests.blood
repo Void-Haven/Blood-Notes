@@ -25,11 +25,10 @@ test "toolbar_v2_decluttered_and_fits_960_and_1280" {
     let wi: u64 = 0u64
     while wi < widths.len() {
         let bar = ChromeRect { x: 0i32, y: 36i32, w: widths[wi], h: 36i32 }
-        let btns = compute_toolbar_buttons_v2(bar, true, false, false, false)
-        assert(btns.len() == 13u64)
+        let btns = compute_toolbar_buttons_v2(bar, false, false, false)
+        assert(btns.len() == 12u64)
 
         let has_settings = false
-        let has_view_mode = false
         let has_organize = false
 
         let i: u64 = 0u64
@@ -38,9 +37,10 @@ test "toolbar_v2_decluttered_and_fits_960_and_1280" {
             assert(b.action_id != ACTION_TOGGLE_THEME)
             assert(b.action_id != ACTION_TOGGLE_REPLAY)
             assert(b.label != "Theme")
+            assert(b.label != "Canvas")
+            assert(b.label != "Doc")
             assert(rib_test_rect_inside(b.rect, bar))
             if b.action_id == ACTION_TOGGLE_SETTINGS { has_settings = true }
-            if b.action_id == ACTION_TOGGLE_VIEW_MODE { has_view_mode = true }
             if b.action_id == ACTION_AUTO_ORGANIZE { has_organize = true }
 
             let j: u64 = i + 1u64
@@ -51,20 +51,17 @@ test "toolbar_v2_decluttered_and_fits_960_and_1280" {
             i = i + 1u64
         }
         assert(has_settings)
-        assert(has_view_mode)
         assert(has_organize)
-        assert(btns[12u64].action_id == ACTION_TOGGLE_SETTINGS)
-        assert(btns[12u64].label == "Settings")
-        assert(btns[8u64].label == "Canvas")
+        assert(btns[11u64].action_id == ACTION_TOGGLE_SETTINGS)
+        assert(btns[11u64].label == "Settings")
         wi = wi + 1u64
     }
 
     let doc_bar = ChromeRect { x: 0i32, y: 36i32, w: 1280i32, h: 36i32 }
-    let doc_btns = compute_toolbar_buttons_v2(doc_bar, false, true, true, true)
+    let doc_btns = compute_toolbar_buttons_v2(doc_bar, true, true, true)
     assert(doc_btns[3u64].label == "Dictate ON")
     assert(doc_btns[4u64].label == "REC")
     assert(doc_btns[5u64].label == "Unmute")
-    assert(doc_btns[8u64].label == "Doc")
 }
 
 test "settings_popover_layout_and_hit_testing" {
@@ -77,7 +74,6 @@ test "settings_popover_layout_and_hit_testing" {
     assert(pop.panel_rect.y >= bar.y + bar.h)
 
     assert(hit_test_settings_popover(pop, pop.theme_row_rect.x + 10i32, pop.theme_row_rect.y + 10i32) == .ToggleTheme)
-    assert(hit_test_settings_popover(pop, pop.view_mode_row_rect.x + 10i32, pop.view_mode_row_rect.y + 10i32) == .ToggleViewMode)
     assert(hit_test_settings_popover(pop, pop.replay_row_rect.x + 10i32, pop.replay_row_rect.y + 10i32) == .ToggleReplay)
     assert(hit_test_settings_popover(pop, pop.voice_status_rect.x + 10i32, pop.voice_status_rect.y + 10i32) == .None)
     assert(hit_test_settings_popover(pop, 4i32, 4i32) == .ClosePopover)

@@ -223,3 +223,40 @@ test "canvas_note_sync_and_sidecar_roundtrip" {
     assert(synced.title == "My Note")
     assert(synced.blocks.len() == 2u64)
 }
+
+test "canvas_schema_v2_stack_migration_and_helpers" {
+    let blocks = Vec.new<Block>()
+    blocks.push(Block.Text(TextBlockData { id: "t1", text: "First" }))
+    blocks.push(Block.Image(ImageBlockData { id: "i1", asset_sha256: "sha", width: 1920u32, height: 1080u32, alt: "a", caption: "c" }))
+    let v1_note = NoteJson {
+        schema_version: 1u32,
+        title: "Old Note",
+        theme: "night",
+        blocks: blocks,
+    }
+    let raw_v1 = encode_note_json(v1_note)
+    let migrated = match migrate_note_json(raw_v1) {
+        .Ok(n) => n
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(migrated.schema_version == 2u32)
+    let board = canvas_from_note_json(migrated)
+    assert(board.schema_version == 2u32)
+    assert(board.cards.len() == 2u64)
+    assert(approx_eq(board.cards[0u64].x, 0.0, 0.001))
+    assert(approx_eq(board.cards[0u64].y, 0.0, 0.001))
+    assert(approx_eq(board.cards[1u64].x, 0.0, 0.001))
+    assert(approx_eq(board.cards[1u64].y, DEFAULT_TEXT_CARD_H + 24.0, 0.001))
+
+    // Placement point beside focused card
+    let (px, py) = canvas_placement_point(board, board.cards[0u64].id, 300.0, 200.0, 1280.0, 800.0)
+    assert(approx_eq(px, DEFAULT_TEXT_CARD_W + 24.0, 0.001))
+    assert(approx_eq(py, 0.0, 0.001))
+
+    // Scroll into view & visibility
+    canvas_scroll_card_into_view(mut board, board.cards[1u64].id, 1280.0, 800.0)
+    assert(canvas_is_card_visible(board, board.cards[1u64].id, 1280.0, 800.0))
+}

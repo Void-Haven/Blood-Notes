@@ -925,11 +925,6 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
         }
         return
     }
-    if action_id == ACTION_TOGGLE_VIEW_MODE {
-        let is_canvas = ui_toggle_view_mode(mut ui)
-        ui_show_toast(mut ui, "View Mode", if is_canvas { "Infinite 2D Canvas" } else { "Structured Doc View" })
-        return
-    }
     if action_id == ACTION_AUTO_ORGANIZE {
         ui_auto_organize_canvas(mut ui)
         return
@@ -940,7 +935,6 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
         if ui.flowchart_ribbon_open {
             ui.ink_ribbon_open = false
             ui.app.canvas.ink_mode = false
-            ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
             ui.active_flow_tool = FlowRibbonTool.Select
             ui.app.status_message = "Flowchart ribbon — pick a shape and click anywhere"
         } else {
@@ -957,7 +951,6 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
             ui.flowchart_ribbon_open = false
             ui.active_flow_tool = FlowRibbonTool.Select
             ui.connect_from_card_id = ""
-            ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
             ui.app.status_message = "Ink ribbon — pick color, size, tool & draw"
         } else {
             ui.world_ink_dragging = false

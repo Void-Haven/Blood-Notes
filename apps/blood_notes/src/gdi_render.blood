@@ -420,7 +420,6 @@ priv fn render_toolbar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area
 
     let buttons = compute_toolbar_buttons_v2(
         area,
-        ui_is_canvas_mode(ui),
         ui.app.media.recording_active,
         ui.app.shell.dictation_active,
         ui.app.shell.mic_kill_switch_active,
@@ -431,7 +430,6 @@ priv fn render_toolbar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area
         let is_on = (btn.action_id == ACTION_TOGGLE_INK && (ui.ink_ribbon_open || ui.app.canvas.ink_mode))
             || (btn.action_id == ACTION_INSERT_FLOWCHART && ui.flowchart_ribbon_open)
             || (btn.action_id == ACTION_TOGGLE_SETTINGS && ui.settings_open)
-            || (btn.action_id == ACTION_TOGGLE_VIEW_MODE && ui_is_canvas_mode(ui))
             || (btn.action_id == ACTION_TOGGLE_DICTATION && ui.app.shell.dictation_active)
             || (btn.action_id == ACTION_TOGGLE_RECORDING && ui.app.media.recording_active)
             || (btn.action_id == ACTION_MIC_KILL_SWITCH && ui.app.shell.mic_kill_switch_active)
@@ -1133,7 +1131,6 @@ priv fn render_status_bar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, a
 
     let is_dark = ui_is_dark(ui)
     let theme_lbl = if is_dark { "Night" } else { "Day" }
-    let view_lbl = if ui_is_canvas_mode(ui) { "Canvas" } else { "Doc" }
     let pct = (ui.canvas_board.camera.zoom * 100.0 + 0.5).to_i32()
     let mode_lbl = if ui_has_active_tab(ui) && ui.app.tabs[ui.app.active_tab].is_vitae { "Vitae" } else { "Plain" }
     let enc_lbl = if ui_has_active_tab(ui) { ui.app.tabs[ui.app.active_tab].encoding.clone() } else { "UTF-8" }
@@ -1141,7 +1138,7 @@ priv fn render_status_bar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, a
     let ink_tag = if ui.ink_ribbon_open || ui.app.canvas.ink_mode { " | INK ON" } else { "" }
     let ln = ui.caret_line + 1u64
     let col = ui.caret_col + 1u64
-    let badge = "${mode_lbl} (${view_lbl} ${pct}%)  |  Ln ${ln}, Col ${col}  |  ${enc_lbl}  |  ${eol_lbl}  |  ${theme_lbl}${ink_tag}  |  ${ui.app.mic_status}  |  ${ui.app.status_message}"
+    let badge = "v${APP_VERSION}  |  ${mode_lbl} (${pct}%)  |  Ln ${ln}, Col ${col}  |  ${enc_lbl}  |  ${eol_lbl}  |  ${theme_lbl}${ink_tag}  |  ${ui.app.mic_status}  |  ${ui.app.status_message}"
     draw_text_rect(hdc, cache.font_small, badge, area.x + 12i32, area.y, area.w - 24i32, area.h, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
 }
 
@@ -1180,7 +1177,7 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
     fill_solid(hdc, 0i32, 0i32, w, h, colors.bg)
     // 2. Tab Strip
     render_tab_strip(hdc, cache, mut ui, layout.tab_strip, colors)
-    // 3. Toolbar v2 (13 decluttered buttons; NO Theme button, Settings at right)
+    // 3. Toolbar v2 (12 decluttered buttons; NO Theme button, NO Doc/Canvas toggle, Settings at right)
     render_toolbar(hdc, cache, ui, layout.toolbar, colors)
     // 4. Collapsible Notes / Open Tabs / Vault Sidebar (100% preserved)
     render_sidebar(hdc, cache, mut ui, layout.sidebar, colors)
@@ -1189,13 +1186,9 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
     // 6. Contextual 42px Ribbon Band (Flowchart or Ink)
     let rib = ui_ribbon_rect(layout, ui)
     render_contextual_ribbon(hdc, cache, ui, rib, colors)
-    // 7. Editor Viewport (Infinite 2D Canvas OR Structured Doc View)
+    // 7. Editor Viewport (Single Infinite 2D Canvas)
     let vp = ui_canvas_viewport_rect(layout, ui)
-    if ui_is_canvas_mode(ui) {
-        render_canvas_viewport(hdc, cache, ui, vp, colors)
-    } else {
-        render_editor_viewport(hdc, cache, mut ui, vp, colors)
-    }
+    render_canvas_viewport(hdc, cache, ui, vp, colors)
     // 8. Status Bar
     render_status_bar(hdc, cache, ui, layout.status_bar, colors)
     // 9. Live Edge Pill & Corner Toast
@@ -1210,7 +1203,7 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
         } else {
             "Ready (inproc)"
         }
-        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui_is_canvas_mode(ui), ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
+        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
     }
 }
 
@@ -1344,91 +1337,74 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbon
         .None => "DLL missing"
     }
 
-    // Proof 1: Infinite Canvas + Word-Style Flowchart Ribbon + 560x315 Screenshot + Selection Chrome
-    let ui1 = runtime_ui_state_new()
-    action_refresh_vault_sidebar(mut ui1)
-    ui1.onnx_status_label = onnx_lbl.clone()
-    ui1.flowchart_ribbon_open = true
-    ui1.active_flow_tool = FlowRibbonTool.DecisionDiamond
-    ui1.canvas_board = vitae_doc.canvas_board_new()
-    ui1.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
-    ui1.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
-    ui1.cached_thumb_w = 560i32
-    ui1.cached_thumb_h = 315i32
-    ui1.cached_thumb_bgra = make_sample_screenshot_bgra(560i32, 315i32)
+    // Unified Single-Canvas Visual Proof: live_one_canvas_media.png (1280x800)
+    let ui = runtime_ui_state_new()
+    action_refresh_vault_sidebar(mut ui)
+    ui.onnx_status_label = onnx_lbl
+    ui.flowchart_ribbon_open = true
+    ui.active_flow_tool = FlowRibbonTool.Select
+    ui.canvas_board = vitae_doc.canvas_board_new()
+    ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
+    ui.cached_thumb_w = 560i32
+    ui.cached_thumb_h = 315i32
+    ui.cached_thumb_bgra = make_sample_screenshot_bgra(560i32, 315i32)
 
-    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 40.0, 48.0, "Start")
-    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 270.0, 48.0, "Capture Note")
-    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 500.0, 48.0, "Valid?")
-    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 760.0, 48.0, "Save Vitae")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_start, id_step, "")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_step, id_dec, "")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_dec, id_end, "YES")
-    let _ = vitae_doc.canvas_add_text_card_at(mut ui1.canvas_board, 40.0, 180.0, "Click anywhere to type or dictate!\n\n- Drag cards or corner grip to resize\n- Ctrl+Wheel to zoom (0.25x..3.0x)")
-    let id_img = vitae_doc.canvas_add_image_card(mut ui1.canvas_board, 400.0, 180.0, 1920u32, 1080u32, "sha256:dogfood_preview", "Screenshot (560x315 default)")
-    ui1.selected_card_id = id_img
-    ui1.app.status_message = "Zoom 85%"
+    // 1. Flowchart shapes & connector arrow
+    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 36.0, 32.0, "Start")
+    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 260.0, 32.0, "Capture Media")
+    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 490.0, 32.0, "Valid?")
+    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 730.0, 32.0, "Save Vitae")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_start, id_step, "")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_step, id_dec, "")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_dec, id_end, "YES")
 
-    let path1 = "${out_dir}\\live_canvas_flowchart_ribbon.png"
-    let ok1 = render_ui_to_png_file(mut ui1, 1280i32, 800i32, path1.clone())
-    proof_writeln("${if ok1 { "PASS" } else { "FAIL" }} proof1: ${path1}")
+    // 2. Editable Text Card
+    let id_txt = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, 36.0, 148.0, "One Canvas v26.00.2\n\nClick anywhere to type or dictate!\n- Live Image Card (WIC + EXIF)\n- Live Video Card (in-place controls)")
+    ui.editing_card_id = id_txt
 
-    // Proof 2: Rich Ink Ribbon (8 swatches, 4 sizes, 7 tools) + World-Space Strokes + Settings Popover
-    let ui2 = runtime_ui_state_new()
-    action_refresh_vault_sidebar(mut ui2)
-    ui2.onnx_status_label = onnx_lbl
-    ui2.ink_ribbon_open = true
-    ui2.settings_open = true
-    ui2.canvas_board = vitae_doc.canvas_board_new()
-    ui2.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
-    ui2.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 1.0 }
-    let _ = vitae_doc.canvas_add_text_card_at(mut ui2.canvas_board, 60.0, 60.0, "Rich Ink Canvas (#68)\n\n8 color swatches, 4 brush sizes, 7 tools.\nWorld-space strokes zoom & pan with cards.")
+    // 3. Live Image Card (560x315 default)
+    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 620.0, 148.0, 1920u32, 1080u32, "sha256:dogfood_preview", "Screenshot (WIC live)")
+    ui.selected_card_id = id_img
 
-    // Draw multi-color Pen, Highlighter, Arrow, Box, Circle strokes
-    ui2.world_ink.active_color_index = 0u32 // Cyan Pen
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Pen
-    let spen = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 80.0, 260.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 140.0, 230.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 210.0, 280.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 290.0, 240.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, spen)
+    // 4. Video Clip Card
+    let _id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 36.0, 300.0, 16u32, 9u32, 4200u64, "", "clip_demo.mp4", "Live Video Clip")
 
-    ui2.world_ink.active_color_index = 1u32 // Yellow Highlighter
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Thick
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Highlighter
-    let shi = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 80.0, 340.0)
-    blood_win_canvas.world_ink_extend_stroke(mut shi, 340.0, 340.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, shi)
+    // 5. Multi-color Ink Strokes (Pen, Highlighter, Arrow, Circle)
+    ui.world_ink.active_color_index = 0u32 // Cyan Pen
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Pen
+    let spen = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 500.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 690.0, 470.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 760.0, 520.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 840.0, 480.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, spen)
 
-    ui2.world_ink.active_color_index = 2u32 // Red Arrow
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
-    let sarr = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 360.0, 280.0)
-    blood_win_canvas.world_ink_extend_stroke(mut sarr, 520.0, 210.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, sarr)
+    ui.world_ink.active_color_index = 1u32 // Yellow Highlighter
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Thick
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Highlighter
+    let shi = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 560.0)
+    blood_win_canvas.world_ink_extend_stroke(mut shi, 860.0, 560.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, shi)
 
-    ui2.world_ink.active_color_index = 3u32 // Green Box
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Box
-    let sbox = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 460.0, 300.0)
-    blood_win_canvas.world_ink_extend_stroke(mut sbox, 640.0, 420.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, sbox)
+    ui.world_ink.active_color_index = 2u32 // Red Arrow
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
+    let sarr = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 870.0, 530.0)
+    blood_win_canvas.world_ink_extend_stroke(mut sarr, 970.0, 470.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, sarr)
 
-    ui2.world_ink.active_color_index = 4u32 // Purple Circle
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Circle
-    let scir = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 110.0, 410.0)
-    blood_win_canvas.world_ink_extend_stroke(mut scir, 280.0, 560.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, scir)
+    ui.world_ink.active_color_index = 4u32 // Purple Circle
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Circle
+    let scir = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 960.0, 490.0)
+    blood_win_canvas.world_ink_extend_stroke(mut scir, 1080.0, 590.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, scir)
 
-    ui2.world_ink.active_color_index = 0u32
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
-    ui2.app.status_message = "Ink: Arrow | Settings Open"
+    ui.app.status_message = "One Canvas | Zoom 85%"
 
-    let path2 = "${out_dir}\\live_ink_settings.png"
-    let ok2 = render_ui_to_png_file(mut ui2, 1280i32, 800i32, path2.clone())
-    proof_writeln("${if ok2 { "PASS" } else { "FAIL" }} proof2: ${path2}")
+    let path_main = "${out_dir}\\live_one_canvas_media.png"
+    let ok = render_ui_to_png_file(mut ui, 1280i32, 800i32, path_main.clone())
+    proof_writeln("${if ok { "PASS" } else { "FAIL" }} live_one_canvas_media: ${path_main}")
 
-    if ok1 && ok2 { 0u8 } else { 1u8 }
+    if ok { 0u8 } else { 1u8 }
 }
