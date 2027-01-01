@@ -193,11 +193,26 @@ priv fn ensure_ppocr_loaded(mut state: WorkerState) -> Result<(), u16> needs { s
     if state.config.ppocr_dir.len() == 0u64 {
         return Result.Err(STATUS_MODEL_MISSING)
     }
-    let det_path = join_path(state.config.ppocr_dir, "det_model.onnx")
-    let rec_path = join_path(state.config.ppocr_dir, "rec_model.onnx")
+    let det_official = join_path(state.config.ppocr_dir, "det/inference.onnx")
+    let det_fallback = join_path(state.config.ppocr_dir, "det_model.onnx")
+    let det_path = if blood_win_onnx.file_exists(det_official) {
+        det_official
+    } else {
+        det_fallback
+    }
+    let rec_official = join_path(state.config.ppocr_dir, "rec/inference.onnx")
+    let rec_fallback = join_path(state.config.ppocr_dir, "rec_model.onnx")
+    let rec_path = if blood_win_onnx.file_exists(rec_official) {
+        rec_official
+    } else {
+        rec_fallback
+    }
+    let dict_official = join_path(state.config.ppocr_dir, "rec/inference.yml")
     let dict_path_a = join_path(state.config.ppocr_dir, "dict.yaml")
     let dict_path_b = join_path(state.config.ppocr_dir, "ppocrv6_dict.yaml")
-    let dict_path = if blood_win_onnx.file_exists(dict_path_a) {
+    let dict_path = if blood_win_onnx.file_exists(dict_official) {
+        dict_official
+    } else if blood_win_onnx.file_exists(dict_path_a) {
         dict_path_a
     } else {
         dict_path_b

@@ -26,14 +26,14 @@ Command:
 Verbatim output (`E2E_EXIT=0`):
 ```text
 === BNOX v1 LIVE E2E RECEIPT ===
-parent_private_bytes_before=2273280
+parent_private_bytes_before=2285568
 PING status=0 body=PONG elapsed_ms=16
-OCR_BGRA status=2 elapsed_ms=0 body=PP-OCRv6 model missing
-TTS_SPEAK status=0 sample_rate=24000 pcm16_samples=45600 elapsed_ms=2172
-STT_PCM16 status=2 elapsed_ms=15
+OCR_BGRA status=0 elapsed_ms=265 body={"text":"","lang_hint":"en","foreign":false,"box_count":0,"elapsed_ms":0}
+TTS_SPEAK status=0 sample_rate=24000 pcm16_samples=45600 elapsed_ms=1953
+STT_PCM16 status=2 elapsed_ms=0
 SHUTDOWN status=0 elapsed_ms=16
 child_exit_code=0
-parent_private_bytes_after=2486272
+parent_private_bytes_after=2510848
 E2E_EXIT=0
 ```
 
@@ -42,13 +42,13 @@ E2E_EXIT=0
 | Operation | Status | Result | Latency | Notes |
 |---|---:|---|---:|---|
 | `PING` | `0` (`OK`) | `PONG` | `16 ms` | Binary `BNOX v1` pipe round-trip |
-| `OCR_BGRA` | `2` (`MODEL_MISSING`) | `PP-OCRv6 model missing` | `0 ms` | Graceful fallback when expected PP-OCRv6 files are absent |
-| `TTS_SPEAK` | `0` (`OK`) | `45,600` PCM16 samples @ `24 kHz` (`1.900 s`) | `2,172 ms` | Local `kokoro-v1.0.onnx` + `voices-v1.0.bin` via `OrtApi(17)` (`RTF = 1.143`) |
-| `STT_PCM16` | `2` (`MODEL_MISSING`) | Empty transcript | `15 ms` | Graceful fallback when Moonshine weights are absent |
+| `OCR_BGRA` | `0` (`OK`) | `{"text":"","lang_hint":"en","foreign":false,"box_count":0,"elapsed_ms":0}` | `265 ms` | Live `PP-OCRv6` (`det/inference.onnx`, `rec/inference.onnx`, `rec/inference.yml`) via `OrtApi(17)` |
+| `TTS_SPEAK` | `0` (`OK`) | `45,600` PCM16 samples @ `24 kHz` (`1.900 s`) | `1,953 ms` | Local `kokoro-v1.0.onnx` + `voices-v1.0.bin` via `OrtApi(17)` (`RTF = 1.028`) |
+| `STT_PCM16` | `2` (`MODEL_MISSING`) | Empty transcript | `0 ms` | Graceful fallback when Moonshine weights are absent |
 | `SHUTDOWN` | `0` (`OK`) | Clean exit `0` | `16 ms` | Child exited cleanly; parent RAM unchanged |
 
 ## Parent Process RAM Isolation (`K32GetProcessMemoryInfo` / `PrivateUsage`)
 
-- Before spawning child: `2,273,280` bytes (`2.17 MiB`)
-- After child exit (`SHUTDOWN`): `2,486,272` bytes (`2.37 MiB`)
-- Delta: `+212,992` bytes (`+0.20 MiB`) — all ONNX Runtime allocations remained isolated inside the ephemeral child process.
+- Before spawning child: `2,285,568` bytes (`2.18 MiB`)
+- After child exit (`SHUTDOWN`): `2,510,848` bytes (`2.39 MiB`)
+- Delta: `+225,280` bytes (`+0.21 MiB`) — all ONNX Runtime allocations remained isolated inside the ephemeral child process.
