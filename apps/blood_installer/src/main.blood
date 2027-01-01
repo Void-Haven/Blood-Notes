@@ -4,7 +4,9 @@
 namespace blood_installer
 
 pub const APP_NAME: str = "Blood Notes"
-pub const APP_VERSION: str = "26.00.2"
+pub const APP_VERSION: str = "26.00.3"
+pub const EMBEDDED_PAYLOAD_RES_ID: u32 = 101u32
+const MAX_PAYLOAD_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 pub const APP_PUBLISHER: str = "Void-Haven"
 pub const UNINSTALL_KEY: str = "BloodNotes"
 pub const MAIN_EXE: str = "blood-notes.exe"
@@ -34,6 +36,8 @@ extern service InstallerWin32 {
 pub struct InstallerOptions {
     pub source_dir: str
     pub install_dir: str
+    pub pack_from_dir: str
+    pub out_path: str
     pub silent: bool
     pub uninstall: bool
     pub dry_run: bool
@@ -47,6 +51,8 @@ pub fn default_options() -> InstallerOptions {
     InstallerOptions {
         source_dir: "",
         install_dir: "",
+        pack_from_dir: "",
+        out_path: "",
         silent: false,
         uninstall: false,
         dry_run: false,
@@ -88,6 +94,22 @@ pub fn parse_args(args: [str]) -> InstallerOptions {
                 opts.install_dir = args[i].clone()
             } else {
                 opts.invalid_arg = "Missing value for --install-dir"
+                return opts
+            }
+        } else if a == "--pack-from-dir" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.pack_from_dir = args[i].clone()
+            } else {
+                opts.invalid_arg = "Missing value for --pack-from-dir"
+                return opts
+            }
+        } else if a == "--out" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.out_path = args[i].clone()
+            } else {
+                opts.invalid_arg = "Missing value for --out"
                 return opts
             }
         } else if a.starts_with("-") {
@@ -198,7 +220,7 @@ pub fn build_uninstall_entry(
     total_bytes: u64,
 ) -> blood_win_installer_kit.UninstallEntry {
     let bin_dir = install_bin_dir(install_dir)
-    let main_exe = join_win_path(bin_dir, MAIN_EXE)
+    let display_icon = join_win_path(bin_dir, MAIN_ICO)
     let uninst_cmd = if uninstaller_exe.is_empty() {
         "\"${join_win_path(bin_dir, "blood-notes-setup.exe")}\" --uninstall"
     } else {
@@ -210,7 +232,7 @@ pub fn build_uninstall_entry(
         display_version: APP_VERSION,
         publisher: APP_PUBLISHER,
         install_location: trim_trailing_sep(install_dir),
-        display_icon: main_exe,
+        display_icon: display_icon,
         uninstall_string: uninst_cmd,
         estimated_size_kb: blood_win_installer_kit.compute_estimated_size_kb(total_bytes),
         no_modify: true,
@@ -224,6 +246,8 @@ pub fn format_usage() -> str {
     out.push("Options:\n")
     out.push("  --source-dir <dir>   Directory containing blood-notes.exe (and optional worker/ORT DLL)\n")
     out.push("  --install-dir <dir>  Target root directory (default: %LOCALAPPDATA%\\BloodNotes)\n")
+    out.push("  --pack-from-dir <d>  Pack payload files from <d> into a self-extracting installer EXE\n")
+    out.push("  --out <path>         Output EXE path for --pack-from-dir\n")
     out.push("  --silent             Run without interactive MessageBox prompts\n")
     out.push("  --uninstall          Remove shortcuts, registry entry, and <install-dir>\\bin\\\n")
     out.push("  --no-shortcuts       Skip Desktop and Start Menu shortcut creation/removal\n")
@@ -445,23 +469,118 @@ priv fn run_uninstall(
     0u8
 }
 
+priv fn read_file_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, MAX_PAYLOAD_FILE_BYTES)?))
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to read file: ${path}"),
+    }
+}
+
+priv fn write_file_bytes(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write file: ${path}"),
+    }
+}
+
+priv fn run_pack_from_dir(
+    pack_dir: str,
+    out_path: str,
+) -> u8 needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi, blood_win_pe_builder.pe.Kernel32, blood_win_pe_builder.pe.ImageHlp, std.sys.Stdio, std.sys.Fs, std.Unsafe } {
+    let dir = trim_trailing_sep(pack_dir)
+    if dir.is_empty() {
+        print_out("Error: --pack-from-dir requires a directory path.\n")
+        return 1u8
+    }
+    if out_path.is_empty() {
+        print_out("Error: --pack-from-dir requires --out <path>.\n")
+        return 1u8
+    }
+
+    let entries = Vec.with_capacity<vitae_doc.ZipEntryInput>(3u64)
+
+    let main_path = join_win_path(dir, MAIN_EXE)
+    if !file_exists_w(main_path) {
+        print_out("Error: required file not found: ${main_path}\n")
+        return 2u8
+    }
+    let main_data = match read_file_bytes(main_path) {
+        .Ok(d) => d,
+        .Err(e) => {
+            print_out("Error: ${e}\n")
+            return 2u8
+        },
+    }
+    entries.push(vitae_doc.ZipEntryInput {
+        name: MAIN_EXE,
+        data: main_data,
+        compress: true,
+    })
+
+    let ico_path = join_win_path(dir, MAIN_ICO)
+    if file_exists_w(ico_path) {
+        match read_file_bytes(ico_path) {
+            .Ok(d) => entries.push(vitae_doc.ZipEntryInput {
+                name: MAIN_ICO,
+                data: d,
+                compress: true,
+            }),
+            .Err(e) => print_out("Warning: skipped ${MAIN_ICO}: ${e}\n"),
+        }
+    }
+
+    let worker_path = join_win_path(dir, WORKER_EXE)
+    if file_exists_w(worker_path) {
+        match read_file_bytes(worker_path) {
+            .Ok(d) => entries.push(vitae_doc.ZipEntryInput {
+                name: WORKER_EXE,
+                data: d,
+                compress: true,
+            }),
+            .Err(e) => print_out("Warning: skipped ${WORKER_EXE}: ${e}\n"),
+        }
+    }
+
+    let zip_bytes = match vitae_doc.encode_vitae_archive(entries.view_of()) {
+        .Ok(z) => z,
+        .Err(e) => {
+            print_out("Error: failed to encode ZIP payload: ${e}\n")
+            return 3u8
+        },
+    }
+
+    let self_exe = blood_win_installer_kit.get_self_exe_path_w()
+    if self_exe.is_empty() || !file_exists_w(self_exe) {
+        print_out("Error: could not locate running installer executable.\n")
+        return 4u8
+    }
+    if !copy_file_w(self_exe, out_path) {
+        print_out("Error: failed to copy installer stub ${self_exe} -> ${out_path}\n")
+        return 4u8
+    }
+
+    match blood_win_pe_builder.pe.embed_rcdata_and_verify(out_path, EMBEDDED_PAYLOAD_RES_ID.to_u64(), zip_bytes.view_of()) {
+        .Ok(sha_hex) => {
+            print_out("OK packed ${out_path} res_id=${EMBEDDED_PAYLOAD_RES_ID} bytes=${zip_bytes.len()} sha256=${sha_hex}\n")
+            0u8
+        },
+        .Err(e) => {
+            print_out("Error: embed_rcdata_and_verify failed: ${e}\n")
+            5u8
+        },
+    }
+}
+
 priv fn run_install(
     opts: InstallerOptions,
     source_dir: str,
     install_dir: str,
     desktop_lnk: str,
     start_menu_lnk: str,
-) -> u8 needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi, std.sys.Stdio, std.sys.Fs, std.Unsafe } {
-    let src_main = join_win_path(source_dir, MAIN_EXE)
-    if !file_exists_w(src_main) {
-        let err = "Could not find ${MAIN_EXE} in source directory: ${source_dir}\n"
-        print_out("Error: ${err}")
-        if !opts.silent {
-            let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
-        }
-        return 2u8
-    }
-
+) -> u8 needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi, blood_win_pe_builder.pe.Kernel32, std.sys.Stdio, std.sys.Fs, std.Unsafe } {
     let bin_dir = install_bin_dir(install_dir)
     if !ensure_dir_recursive(bin_dir) {
         let err = "Failed to create installation directory: ${bin_dir}\n"
@@ -472,48 +591,119 @@ priv fn run_install(
         return 3u8
     }
 
+    let self_exe = blood_win_installer_kit.get_self_exe_path_w()
     let dst_main = join_win_path(bin_dir, MAIN_EXE)
     let staged_main = join_win_path(bin_dir, STAGED_MAIN_EXE)
-    let total_bytes: u64 = file_size_bytes(src_main)
+    let dst_ico = join_win_path(bin_dir, MAIN_ICO)
+    let total_bytes: u64 = 0u64
     let staged = false
+    let installed_from_embedded = false
 
-    if !copy_file_w(src_main, dst_main) {
-        // Destination may be locked/running; stage instead of force-killing user's open notes.
-        if !copy_file_w(src_main, staged_main) {
-            let err = "Failed to copy ${MAIN_EXE} into ${bin_dir}\n"
+    // Try 1-click self-extracting RT_RCDATA payload when --source-dir was not explicitly passed.
+    if opts.source_dir.is_empty() && !self_exe.is_empty() {
+        match blood_win_pe_builder.pe.read_rcdata_resource(self_exe, EMBEDDED_PAYLOAD_RES_ID.to_u64()) {
+            .Ok(zip_bytes) => {
+                if zip_bytes.len() > 0u64 {
+                    match vitae_doc.decode_vitae_archive(zip_bytes.view_of(), vitae_doc.default_zip_limits()) {
+                        .Ok(archive) => {
+                            match try { Option.Some(archive.entries.get(MAIN_EXE)?) } catch { std.NotFound { .. } => Option.None<Vec<u8>> } {
+                                .Some(main_data) => {
+                                    total_bytes += main_data.len()
+                                    match write_file_bytes(dst_main, main_data) {
+                                        .Ok(_) => {},
+                                        .Err(_) => {
+                                            match write_file_bytes(staged_main, main_data) {
+                                                .Ok(_) => {
+                                                    staged = true
+                                                    print_out("Note: ${MAIN_EXE} is currently running. Staged update to ${staged_main}\n")
+                                                },
+                                                .Err(e) => {
+                                                    let err = "Failed to extract ${MAIN_EXE} into ${bin_dir}: ${e}\n"
+                                                    print_out("Error: ${err}")
+                                                    if !opts.silent {
+                                                        let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
+                                                    }
+                                                    return 4u8
+                                                },
+                                            }
+                                        },
+                                    }
+                                    match try { Option.Some(archive.entries.get(MAIN_ICO)?) } catch { std.NotFound { .. } => Option.None<Vec<u8>> } {
+                                        .Some(ico_data) => {
+                                            total_bytes += ico_data.len()
+                                            let _ = write_file_bytes(dst_ico, ico_data)
+                                        },
+                                        .None => {},
+                                    }
+                                    match try { Option.Some(archive.entries.get(WORKER_EXE)?) } catch { std.NotFound { .. } => Option.None<Vec<u8>> } {
+                                        .Some(worker_data) => {
+                                            total_bytes += worker_data.len()
+                                            let _ = write_file_bytes(join_win_path(bin_dir, WORKER_EXE), worker_data)
+                                        },
+                                        .None => {},
+                                    }
+                                    installed_from_embedded = true
+                                },
+                                .None => print_out("Warning: embedded payload missing ${MAIN_EXE}; falling back to directory copy.\n"),
+                            }
+                        },
+                        .Err(e) => print_out("Warning: embedded payload decode failed (${e}); falling back to directory copy.\n"),
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    if !installed_from_embedded {
+        let src_main = join_win_path(source_dir, MAIN_EXE)
+        if !file_exists_w(src_main) {
+            let err = "Could not find ${MAIN_EXE} in source directory: ${source_dir}\n"
             print_out("Error: ${err}")
             if !opts.silent {
                 let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
             }
-            return 4u8
+            return 2u8
         }
-        staged = true
-        print_out("Note: ${MAIN_EXE} is currently running. Staged update to ${staged_main}\n")
+
+        total_bytes = file_size_bytes(src_main)
+        if !copy_file_w(src_main, dst_main) {
+            // Destination may be locked/running; stage instead of force-killing user's open notes.
+            if !copy_file_w(src_main, staged_main) {
+                let err = "Failed to copy ${MAIN_EXE} into ${bin_dir}\n"
+                print_out("Error: ${err}")
+                if !opts.silent {
+                    let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
+                }
+                return 4u8
+            }
+            staged = true
+            print_out("Note: ${MAIN_EXE} is currently running. Staged update to ${staged_main}\n")
+        }
+
+        // Copy optional companion binaries when present.
+        let src_worker = join_win_path(source_dir, WORKER_EXE)
+        if file_exists_w(src_worker) {
+            total_bytes += file_size_bytes(src_worker)
+            let _ = copy_file_w(src_worker, join_win_path(bin_dir, WORKER_EXE))
+        }
+        let src_ort = join_win_path(source_dir, ORT_DLL)
+        if file_exists_w(src_ort) {
+            total_bytes += file_size_bytes(src_ort)
+            let _ = copy_file_w(src_ort, join_win_path(bin_dir, ORT_DLL))
+        }
+
+        // Copy companion icon file if present alongside payload.
+        let src_ico = join_win_path(source_dir, MAIN_ICO)
+        if file_exists_w(src_ico) {
+            total_bytes += file_size_bytes(src_ico)
+            let _ = copy_file_w(src_ico, dst_ico)
+        }
     }
 
-    // Copy optional companion binaries when present.
-    let src_worker = join_win_path(source_dir, WORKER_EXE)
-    if file_exists_w(src_worker) {
-        total_bytes += file_size_bytes(src_worker)
-        let _ = copy_file_w(src_worker, join_win_path(bin_dir, WORKER_EXE))
-    }
-    let src_ort = join_win_path(source_dir, ORT_DLL)
-    if file_exists_w(src_ort) {
-        total_bytes += file_size_bytes(src_ort)
-        let _ = copy_file_w(src_ort, join_win_path(bin_dir, ORT_DLL))
-    }
-
-    // Copy companion icon file if present alongside payload.
-    let dst_ico = join_win_path(bin_dir, MAIN_ICO)
-    let src_ico = join_win_path(source_dir, MAIN_ICO)
-    if file_exists_w(src_ico) {
-        total_bytes += file_size_bytes(src_ico)
-        let _ = copy_file_w(src_ico, dst_ico)
-    }
     let shortcut_icon = if file_exists_w(dst_ico) { dst_ico.clone() } else { dst_main.clone() }
 
     // Copy installer itself into bin dir so Apps & Features uninstall works cleanly.
-    let self_exe = blood_win_installer_kit.get_self_exe_path_w()
     let dst_uninstaller = join_win_path(bin_dir, "blood-notes-setup.exe")
     if !self_exe.is_empty() && file_exists_w(self_exe) {
         let _ = copy_file_w(self_exe, dst_uninstaller)
@@ -580,7 +770,7 @@ priv fn run_install(
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, InstallerWin32, blood_win_installer_kit.WinInstallerApi } {
+        provide { std.sys.Host, InstallerWin32, blood_win_installer_kit.WinInstallerApi, blood_win_pe_builder.pe.Kernel32, blood_win_pe_builder.pe.ImageHlp } {
             let args = std.os.args()
             let opts = parse_args(args.view_of())
             if !opts.invalid_arg.is_empty() {
@@ -591,6 +781,9 @@ pub fn main() -> u8 {
             if opts.help {
                 print_out(format_usage())
                 return 0u8
+            }
+            if !opts.pack_from_dir.is_empty() {
+                return run_pack_from_dir(opts.pack_from_dir, opts.out_path)
             }
 
             let install_dir = resolve_install_dir(opts.install_dir)

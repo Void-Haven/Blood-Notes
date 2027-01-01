@@ -5,7 +5,7 @@
 <p><em>Native Windows 11 infinite-canvas notes, live in-place media, offline dictation, OCR translate, and freehand ink — written in 100% pure Blood.</em></p>
 
 <p>
-  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v26.00.2" src="https://img.shields.io/badge/release-v26.00.2-2ea44f?style=flat-square" /></a>
+  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v26.00.3" src="https://img.shields.io/badge/release-v26.00.3-2ea44f?style=flat-square" /></a>
   <a href="https://github.com/Void-Haven/Blood-Notes"><img alt="100% Pure Blood 0.0.26" src="https://img.shields.io/badge/100%25_pure_Blood-0.0.26-8B0000?style=flat-square" /></a>
   <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows_11-x64-0078D4?style=flat-square" /></a>
   <a href="#benchmarks"><img alt="Idle RAM ~3.55 MB" src="https://img.shields.io/badge/idle_RAM-~3.55_MB-1f6feb?style=flat-square" /></a>
