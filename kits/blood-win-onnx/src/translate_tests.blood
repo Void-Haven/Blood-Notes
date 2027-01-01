@@ -1,0 +1,495 @@
+/// Offline mocked unit tests for `blood_win_onnx` translation chain and cache.
+namespace blood_win_onnx
+
+priv fn mock_sleep_noop(_ms: u32) {
+}
+
+priv fn mock_transport_gtx_ok(req: TranslateRequest, _cfg: TranslateConfig) -> TranslateHttpResponse {
+    match req.provider {
+        TranslateProvider.GoogleGtx => TranslateHttpResponse {
+            ok: true,
+            status: 200u32,
+            body: "[[[\"Hello from gtx\",\"hola\",null,null,10]],null,\"es\"]",
+            error: "",
+        },
+        _ => TranslateHttpResponse {
+            ok: false,
+            status: 500u32,
+            body: "",
+            error: "unexpected provider",
+        },
+    }
+}
+
+priv fn mock_transport_clients5_ok(req: TranslateRequest, _cfg: TranslateConfig) -> TranslateHttpResponse {
+    match req.provider {
+        TranslateProvider.GoogleGtx => TranslateHttpResponse {
+            ok: false,
+            status: 429u32,
+            body: "",
+            error: "rate limited",
+        },
+        TranslateProvider.GoogleClients5 => TranslateHttpResponse {
+            ok: true,
+            status: 200u32,
+            body: "[[\"Hello from clients5\",\"es\"]]",
+            error: "",
+        },
+        TranslateProvider.MyMemory => TranslateHttpResponse {
+            ok: false,
+            status: 500u32,
+            body: "",
+            error: "unexpected provider",
+        },
+    }
+}
+
+priv fn mock_transport_mymemory_ok(req: TranslateRequest, _cfg: TranslateConfig) -> TranslateHttpResponse {
+    match req.provider {
+        TranslateProvider.GoogleGtx => TranslateHttpResponse {
+            ok: false,
+            status: 500u32,
+            body: "",
+            error: "gtx down",
+        },
+        TranslateProvider.GoogleClients5 => TranslateHttpResponse {
+            ok: false,
+            status: 503u32,
+            body: "",
+            error: "clients5 down",
+        },
+        TranslateProvider.MyMemory => TranslateHttpResponse {
+            ok: true,
+            status: 200u32,
+            body: "{\"responseData\":{\"translatedText\":\"Hello from mymemory\"},\"responseStatus\":200}",
+            error: "",
+        },
+    }
+}
+
+priv fn mock_transport_all_fail(_req: TranslateRequest, _cfg: TranslateConfig) -> TranslateHttpResponse {
+    TranslateHttpResponse {
+        ok: false,
+        status: 503u32,
+        body: "",
+        error: "service unavailable",
+    }
+}
+
+priv fn mock_transport_must_not_run(_req: TranslateRequest, _cfg: TranslateConfig) -> TranslateHttpResponse {
+    assert(false)
+    TranslateHttpResponse {
+        ok: false,
+        status: 500u32,
+        body: "",
+        error: "transport should not have been called",
+    }
+}
+
+priv fn test_translate_cfg_fast() -> TranslateConfig {
+    TranslateConfig {
+        source_lang: "es",
+        target_lang: "en",
+        resolve_timeout_ms: 1000i32,
+        connect_timeout_ms: 1000i32,
+        send_timeout_ms: 1000i32,
+        receive_timeout_ms: 1000i32,
+        max_retries_per_provider: 1u32,
+        base_backoff_ms: 10u32,
+        max_backoff_ms: 50u32,
+    }
+}
+
+// ============================================================================
+// 1. url_encode_utf8
+// ============================================================================
+
+test "url_encode_utf8 unreserved spaces punctuation and utf8" {
+    assert(url_encode_utf8("AZaz09-_.~") == "AZaz09-_.~")
+    assert(url_encode_utf8("hello world") == "hello%20world")
+    assert(url_encode_utf8("?&=/|") == "%3F%26%3D%2F%7C")
+    assert(url_encode_utf8("café") == "caf%C3%A9")
+    assert(url_encode_utf8("hola mundo") == "hola%20mundo")
+    assert(url_encode_utf8("日本語") == "%E6%97%A5%E6%9C%AC%E8%AA%9E")
+    assert(url_encode_utf8("") == "")
+}
+
+// ============================================================================
+// 2. build_translate_request
+// ============================================================================
+
+test "build_translate_request hosts paths and mymemory auto" {
+    let gtx = build_translate_request(TranslateProvider.GoogleGtx, "es", "en", "hola mundo")
+    assert(gtx.host == TRANSLATE_HOST_GTX)
+    assert(gtx.path == "/translate_a/single?client=gtx&sl=es&tl=en&dt=t&q=hola%20mundo")
+    assert(gtx.source_lang == "es")
+    assert(gtx.target_lang == "en")
+
+    let c5 = build_translate_request(TranslateProvider.GoogleClients5, "es", "en", "hola mundo")
+    assert(c5.host == TRANSLATE_HOST_CLIENTS5)
+    assert(c5.path == "/translate_a/t?client=dict-chrome-ex&sl=es&tl=en&q=hola%20mundo")
+
+    let mm = build_translate_request(TranslateProvider.MyMemory, "es", "en", "hola mundo")
+    assert(mm.host == TRANSLATE_HOST_MYMEMORY)
+    assert(mm.path == "/get?q=hola%20mundo&langpair=es|en")
+
+    assert(normalize_mymemory_lang("auto") == "Autodetect")
+    assert(normalize_mymemory_lang("es") == "es")
+
+    let gtx_auto = build_translate_request(TranslateProvider.GoogleGtx, "auto", "en", "hola")
+    assert(gtx_auto.path == "/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=hola")
+
+    let c5_auto = build_translate_request(TranslateProvider.GoogleClients5, "auto", "en", "hola")
+    assert(c5_auto.path == "/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=hola")
+
+    let mm_auto = build_translate_request(TranslateProvider.MyMemory, "auto", "en", "hola")
+    assert(mm_auto.path == "/get?q=hola&langpair=Autodetect|en")
+}
+
+// ============================================================================
+// 3. json_unescape_string
+// ============================================================================
+
+test "json_unescape_string escapes unicode and surrogate pairs" {
+    match json_unescape_string("a\\\"b\\\\c\\nd\\te\\rf\\/g") {
+        Result.Ok(s) => assert(s == "a\"b\\c\nd\te\rf/g"),
+        Result.Err(_) => assert(false),
+    }
+    match json_unescape_string("caf\\u00e9") {
+        Result.Ok(s) => assert(s == "café"),
+        Result.Err(_) => assert(false),
+    }
+    match json_unescape_string("\\u00a1hola!") {
+        Result.Ok(s) => assert(s == "¡hola!"),
+        Result.Err(_) => assert(false),
+    }
+    match json_unescape_string("\\uD83D\\uDE00") {
+        Result.Ok(s) => assert(s == "😀"),
+        Result.Err(_) => assert(false),
+    }
+}
+
+// ============================================================================
+// 4. parse_gtx_response
+// ============================================================================
+
+test "parse_gtx_response multi segment escaped and malformed" {
+    let multi = "[[[\"Hello, \",\"Hola, \",null,null,10],[\"world!\",\"mundo!\",null,null,10]],null,\"es\"]"
+    match parse_gtx_response(multi) {
+        Result.Ok(s) => assert(s == "Hello, world!"),
+        Result.Err(_) => assert(false),
+    }
+
+    let escaped = "[[[\"Say \\\"hi\\\"\\nnow\",\"Di \\\"hola\\\"\\nahora\",null,null,10]],null,\"es\"]"
+    match parse_gtx_response(escaped) {
+        Result.Ok(s) => assert(s == "Say \"hi\"\nnow"),
+        Result.Err(_) => assert(false),
+    }
+
+    assert(parse_gtx_response("").is_err())
+    assert(parse_gtx_response("{}").is_err())
+    assert(parse_gtx_response("[[[").is_err())
+    assert(parse_gtx_response("null").is_err())
+}
+
+// ============================================================================
+// 5. parse_clients5_response
+// ============================================================================
+
+test "parse_clients5_response flat nested and malformed" {
+    match parse_clients5_response("[\"Hello world\"]") {
+        Result.Ok(s) => assert(s == "Hello world"),
+        Result.Err(_) => assert(false),
+    }
+
+    match parse_clients5_response("[[\"Hello world\",\"es\"]]") {
+        Result.Ok(s) => assert(s == "Hello world"),
+        Result.Err(_) => assert(false),
+    }
+
+    assert(parse_clients5_response("").is_err())
+    assert(parse_clients5_response("{}").is_err())
+    assert(parse_clients5_response("[]").is_err())
+}
+
+// ============================================================================
+// 6. parse_mymemory_response
+// ============================================================================
+
+test "parse_mymemory_response ok non200 and missing field" {
+    let ok_body = "{\"responseData\":{\"translatedText\":\"Hello world\"},\"responseStatus\":200}"
+    match parse_mymemory_response(ok_body) {
+        Result.Ok(s) => assert(s == "Hello world"),
+        Result.Err(_) => assert(false),
+    }
+
+    let err_status = "{\"responseData\":{\"translatedText\":\"err\"},\"responseStatus\":403}"
+    assert(parse_mymemory_response(err_status).is_err())
+
+    let missing_text = "{\"responseData\":{},\"responseStatus\":200}"
+    assert(parse_mymemory_response(missing_text).is_err())
+
+    let missing_data = "{\"responseStatus\":200}"
+    assert(parse_mymemory_response(missing_data).is_err())
+}
+
+// ============================================================================
+// 7. Fallback chain (translate_with_transport)
+// ============================================================================
+
+test "translate_with_transport fallback chain" {
+    let cfg = test_translate_cfg_fast()
+    let tok = cancel_token_new()
+
+    match translate_with_transport("hola", cfg, tok, mock_transport_gtx_ok, mock_sleep_noop) {
+        Result.Ok(r) => {
+            assert(r.text == "Hello from gtx")
+            assert(translate_provider_name(r.provider) == translate_provider_name(TranslateProvider.GoogleGtx))
+            assert(r.attempts == 1u32)
+            assert(!r.from_cache)
+            assert(r.http_status == 200u32)
+        },
+        Result.Err(_) => assert(false),
+    }
+
+    match translate_with_transport("hola", cfg, tok, mock_transport_clients5_ok, mock_sleep_noop) {
+        Result.Ok(r) => {
+            assert(r.text == "Hello from clients5")
+            assert(translate_provider_name(r.provider) == translate_provider_name(TranslateProvider.GoogleClients5))
+            assert(r.attempts > 1u32)
+            assert(!r.from_cache)
+        },
+        Result.Err(_) => assert(false),
+    }
+
+    match translate_with_transport("hola", cfg, tok, mock_transport_mymemory_ok, mock_sleep_noop) {
+        Result.Ok(r) => {
+            assert(r.text == "Hello from mymemory")
+            assert(translate_provider_name(r.provider) == translate_provider_name(TranslateProvider.MyMemory))
+            assert(r.attempts > 2u32)
+            assert(!r.from_cache)
+        },
+        Result.Err(_) => assert(false),
+    }
+
+    match translate_with_transport("hola", cfg, tok, mock_transport_all_fail, mock_sleep_noop) {
+        Result.Ok(_) => assert(false),
+        Result.Err(err) => {
+            assert(!err.cancelled)
+            assert(err.attempts > 0u32)
+        },
+    }
+}
+
+// ============================================================================
+// 8. Retry / backoff helpers
+// ============================================================================
+
+test "is_retryable_status and compute_backoff_ms" {
+    assert(is_retryable_status(0u32))
+    assert(is_retryable_status(429u32))
+    assert(is_retryable_status(500u32))
+    assert(is_retryable_status(503u32))
+
+    assert(!is_retryable_status(200u32))
+    assert(!is_retryable_status(400u32))
+    assert(!is_retryable_status(404u32))
+
+    assert(compute_backoff_ms(0u32, 150u32, 1200u32) == 150u32)
+    assert(compute_backoff_ms(1u32, 150u32, 1200u32) == 300u32)
+    assert(compute_backoff_ms(2u32, 150u32, 1200u32) == 600u32)
+    assert(compute_backoff_ms(3u32, 150u32, 1200u32) == 1200u32)
+    assert(compute_backoff_ms(4u32, 150u32, 1200u32) == 1200u32)
+    assert(compute_backoff_ms(10u32, 150u32, 1200u32) == 1200u32)
+}
+
+// ============================================================================
+// 9. Cancellation token
+// ============================================================================
+
+test "translate_with_transport pre cancelled token" {
+    let cfg = test_translate_cfg_fast()
+    let tok = cancel_token_new()
+    cancel_token_cancel(mut tok)
+    assert(cancel_token_is_cancelled(tok))
+
+    match translate_with_transport("hola", cfg, tok, mock_transport_must_not_run, mock_sleep_noop) {
+        Result.Ok(_) => assert(false),
+        Result.Err(err) => {
+            assert(err.cancelled)
+            assert(err.attempts == 0u32)
+        },
+    }
+}
+
+// ============================================================================
+// 10. SHA-256 (bcrypt.dll) NIST vectors and cache key
+// ============================================================================
+
+test "translate_sha256_hex nist vectors and cache key" {
+    provide { TranslateBCrypt } {
+        match translate_sha256_hex(std.bytes.of_str("")) {
+            Result.Ok(h) => assert(h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            Result.Err(_) => assert(false),
+        }
+
+        match translate_sha256_hex(std.bytes.of_str("abc")) {
+            Result.Ok(h) => assert(h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            Result.Err(_) => assert(false),
+        }
+
+        let k1 = match translate_cache_key("es", "en", "hola") {
+            Result.Ok(k) => k,
+            Result.Err(_) => {
+                assert(false)
+                ""
+            },
+        }
+        let k2 = match translate_cache_key("es", "en", "hola") {
+            Result.Ok(k) => k,
+            Result.Err(_) => {
+                assert(false)
+                ""
+            },
+        }
+        let k_src = match translate_cache_key("fr", "en", "hola") {
+            Result.Ok(k) => k,
+            Result.Err(_) => {
+                assert(false)
+                ""
+            },
+        }
+        let k_dst = match translate_cache_key("es", "de", "hola") {
+            Result.Ok(k) => k,
+            Result.Err(_) => {
+                assert(false)
+                ""
+            },
+        }
+        let k_txt = match translate_cache_key("es", "en", "adios") {
+            Result.Ok(k) => k,
+            Result.Err(_) => {
+                assert(false)
+                ""
+            },
+        }
+
+        assert(k1 == k2)
+        assert(k1 != k_src)
+        assert(k1 != k_dst)
+        assert(k1 != k_txt)
+    }
+}
+
+// ============================================================================
+// 11. TranslateCache LRU and translate_with_cache
+// ============================================================================
+
+test "translate_cache hit miss lru eviction disabled and translate_with_cache" {
+    provide { TranslateBCrypt, std.sys.Host } {
+        // Hit / miss tracking
+        let cache = match translate_cache_new(4u64) {
+            Result.Ok(c) => c,
+            Result.Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        assert(translate_cache_len(cache) == 0u64)
+
+        match translate_cache_get(mut cache, "missing") {
+            Option.Some(_) => assert(false),
+            Option.None => assert(true),
+        }
+        assert(cache.misses == 1u64)
+        assert(cache.hits == 0u64)
+
+        translate_cache_put(mut cache, "k1", "v1")
+        assert(translate_cache_len(cache) == 1u64)
+
+        match translate_cache_get(mut cache, "k1") {
+            Option.Some(v) => assert(v == "v1"),
+            Option.None => assert(false),
+        }
+        assert(cache.hits == 1u64)
+        assert(cache.misses == 1u64)
+
+        // LRU eviction: capacity 2, insert A, B, get A, insert C -> B evicted
+        let lru = match translate_cache_new(2u64) {
+            Result.Ok(c) => c,
+            Result.Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        translate_cache_put(mut lru, "A", "valA")
+        translate_cache_put(mut lru, "B", "valB")
+        assert(translate_cache_len(lru) == 2u64)
+
+        match translate_cache_get(mut lru, "A") {
+            Option.Some(v) => assert(v == "valA"),
+            Option.None => assert(false),
+        }
+
+        translate_cache_put(mut lru, "C", "valC")
+        assert(translate_cache_len(lru) == 2u64)
+        assert(lru.evictions == 1u64)
+
+        match translate_cache_get(mut lru, "B") {
+            Option.Some(_) => assert(false),
+            Option.None => assert(true),
+        }
+        match translate_cache_get(mut lru, "A") {
+            Option.Some(v) => assert(v == "valA"),
+            Option.None => assert(false),
+        }
+        match translate_cache_get(mut lru, "C") {
+            Option.Some(v) => assert(v == "valC"),
+            Option.None => assert(false),
+        }
+
+        // Disabled cache (max_entries == 0u64) never stores
+        let disabled = match translate_cache_new(0u64) {
+            Result.Ok(c) => c,
+            Result.Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        translate_cache_put(mut disabled, "k", "v")
+        assert(translate_cache_len(disabled) == 0u64)
+        match translate_cache_get(mut disabled, "k") {
+            Option.Some(_) => assert(false),
+            Option.None => assert(true),
+        }
+
+        // translate_with_cache hits cache on second call without invoking transport
+        let twc = match translate_cache_new(8u64) {
+            Result.Ok(c) => c,
+            Result.Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        let cfg = test_translate_cfg_fast()
+        let tok = cancel_token_new()
+
+        match translate_with_cache(mut twc, "hola", cfg, tok, mock_transport_gtx_ok, mock_sleep_noop) {
+            Result.Ok(r1) => {
+                assert(!r1.from_cache)
+                assert(r1.text == "Hello from gtx")
+                assert(r1.attempts == 1u32)
+            },
+            Result.Err(_) => assert(false),
+        }
+
+        match translate_with_cache(mut twc, "hola", cfg, tok, mock_transport_must_not_run, mock_sleep_noop) {
+            Result.Ok(r2) => {
+                assert(r2.from_cache)
+                assert(r2.text == "Hello from gtx")
+                assert(r2.attempts == 0u32)
+            },
+            Result.Err(_) => assert(false),
+        }
+    }
+}

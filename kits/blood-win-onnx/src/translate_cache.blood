@@ -1,0 +1,334 @@
+namespace blood_win_onnx
+
+// ---- Windows CNG BCrypt FFI Service (SHA-256 only; never use std.crypto) ----
+extern service TranslateBCrypt {
+    fn BCryptOpenAlgorithmProvider(mut alg: u64, @ptr alg_id: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn BCryptCloseAlgorithmProvider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    fn BCryptCreateHash(alg: u64, mut hhash: u64, obj: u64, obj_len: u32, secret: u64, secret_len: u32, flags: u32) -> i32 = "BCryptCreateHash";
+    fn BCryptHashData(hhash: u64, @ptr input: [u8], input_len: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn BCryptFinishHash(hhash: u64, @ptr mut out: [u8], out_len: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn BCryptDestroyHash(hhash: u64) -> i32 = "BCryptDestroyHash";
+}
+
+// ---- Lifetime Keep Helper ----
+priv fn translate_keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+// ---- UTF-8 -> UTF-16LE (null-terminated) ----
+priv fn translate_utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+// ---- SHA-256 via Windows CNG (bcrypt.dll) ----
+@derive(Copy)
+priv struct TranslateSha256State {
+    alg: u64
+    hhash: u64
+}
+
+priv fn translate_new_sha256() -> Result<TranslateSha256State, str> needs { TranslateBCrypt } {
+    let alg: u64 = 0u64
+    let alg_name = translate_utf8_to_utf16_z("SHA256")
+    let st = TranslateBCrypt.BCryptOpenAlgorithmProvider(mut alg, alg_name.view_of(), 0u64, 0u32)
+    translate_keep_u16(alg_name)
+    if st != 0i32 || alg == 0u64 {
+        return .Err("BCryptOpenAlgorithmProvider(SHA256) failed: ${st}")
+    }
+    let hhash: u64 = 0u64
+    let st2 = TranslateBCrypt.BCryptCreateHash(alg, mut hhash, 0u64, 0u32, 0u64, 0u32, 0u32)
+    if st2 != 0i32 || hhash == 0u64 {
+        let _ = TranslateBCrypt.BCryptCloseAlgorithmProvider(alg, 0u32)
+        return .Err("BCryptCreateHash(SHA256) failed: ${st2}")
+    }
+    .Ok(TranslateSha256State { alg: alg, hhash: hhash })
+}
+
+priv fn translate_sha256_update(st: TranslateSha256State, data: [u8]) -> Result<(), str> needs { TranslateBCrypt } {
+    if data.len() == 0u64 {
+        return .Ok(())
+    }
+    let off: u64 = 0u64
+    let total = data.len()
+    while off < total {
+        let rem = total - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let sl = data[off..(off + chunk.to_u64())]
+        let rc = TranslateBCrypt.BCryptHashData(st.hhash, sl, chunk, 0u32)
+        if rc != 0i32 {
+            return .Err("BCryptHashData failed: ${rc}")
+        }
+        off += chunk.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn translate_sha256_finish(st: TranslateSha256State) -> Result<Vec<u8>, str> needs { TranslateBCrypt } {
+    let out = Vec.filled<u8>(32u64, 0u8)
+    let rc = TranslateBCrypt.BCryptFinishHash(st.hhash, mut out.items.slice_mut(0u64, 32u64), 32u32, 0u32)
+    let _ = TranslateBCrypt.BCryptDestroyHash(st.hhash)
+    let _ = TranslateBCrypt.BCryptCloseAlgorithmProvider(st.alg, 0u32)
+    if rc != 0i32 {
+        return .Err("BCryptFinishHash failed: ${rc}")
+    }
+    .Ok(out)
+}
+
+priv fn translate_sha256_abort(st: TranslateSha256State) needs { TranslateBCrypt } {
+    if st.hhash != 0u64 {
+        let _ = TranslateBCrypt.BCryptDestroyHash(st.hhash)
+    }
+    if st.alg != 0u64 {
+        let _ = TranslateBCrypt.BCryptCloseAlgorithmProvider(st.alg, 0u32)
+    }
+}
+
+pub fn translate_sha256_bytes(data: [u8]) -> Result<Vec<u8>, str> needs { TranslateBCrypt } {
+    let st = match translate_new_sha256() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match translate_sha256_update(st, data) {
+        .Ok(()) => ()
+        .Err(e) => {
+            translate_sha256_abort(st)
+            return .Err(e)
+        }
+    }
+    translate_sha256_finish(st)
+}
+
+priv fn translate_hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 0x30u8 + v } else { 0x61u8 + (v - 10u8) }
+}
+
+priv fn translate_to_hex_lower(bytes: [u8]) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(translate_hex_nibble((b >> 4) & 0x0Fu8))
+        out.push_byte(translate_hex_nibble(b & 0x0Fu8))
+    }
+    try {
+        Result.Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Result.Err("hex encoding produced invalid UTF-8")
+    }
+}
+
+pub fn translate_sha256_hex(data: [u8]) -> Result<str, str> needs { TranslateBCrypt } {
+    let digest = match translate_sha256_bytes(data) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    translate_to_hex_lower(digest.view_of())
+}
+
+pub fn translate_cache_key(src_lang: str, dst_lang: str, text_utf8: str) -> Result<str, str> needs { TranslateBCrypt } {
+    let payload = "${src_lang}|${dst_lang}|${text_utf8}"
+    let raw = std.bytes.of_str(payload)
+    translate_sha256_hex(raw.view_of())
+}
+
+// ---- Bounded LRU Translation Cache (std.SecureMap-backed) ----
+pub struct TranslateCacheEntry {
+    pub key: str
+    pub value: str
+    pub last_used: u64
+    pub occupied: bool
+}
+
+pub struct TranslateCache {
+    pub map: std.SecureMap<str, u64>
+    pub entries: Vec<TranslateCacheEntry>
+    pub max_entries: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+priv fn translate_new_secure_map() -> Result<std.SecureMap<str, u64>, str> needs { std.sys.Random } {
+    try {
+        Result.Ok(std.SecureMap.new<str, u64>()?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("failed to initialize std.SecureMap")
+    }
+}
+
+priv fn translate_cache_lookup_slot(c: TranslateCache, key: str) -> Option<u64> {
+    let idx_opt = try {
+        Option.Some(c.map.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option.None<u64>
+    }
+    match idx_opt {
+        .Some(idx) => {
+            if idx < c.entries.len() {
+                let entry = c.entries[idx]
+                if entry.occupied && entry.key == key {
+                    return .Some(idx)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn translate_cache_new(max_entries: u64) -> Result<TranslateCache, str> needs { std.sys.Random } {
+    let map = translate_new_secure_map()?
+    .Ok(TranslateCache {
+        map: map,
+        entries: Vec.new<TranslateCacheEntry>(),
+        max_entries: max_entries,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    })
+}
+
+pub fn translate_cache_len(c: TranslateCache) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].occupied {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn translate_cache_get(mut c: TranslateCache, key: str) -> Option<str> {
+    if c.max_entries == 0u64 {
+        c.misses += 1u64
+        return .None
+    }
+    match translate_cache_lookup_slot(c, key) {
+        .Some(idx) => {
+            c.tick += 1u64
+            let entry = c.entries[idx]
+            let val = entry.value.clone()
+            c.entries[idx] = TranslateCacheEntry {
+                key: entry.key.clone(),
+                value: val.clone(),
+                last_used: c.tick,
+                occupied: true,
+            }
+            c.hits += 1u64
+            .Some(val)
+        }
+        .None => {
+            c.misses += 1u64
+            .None
+        }
+    }
+}
+
+pub fn translate_cache_put(mut c: TranslateCache, key: str, value: str) {
+    if c.max_entries == 0u64 {
+        return
+    }
+    c.tick += 1u64
+    let now = c.tick
+
+    // Existing live entry: update in place and refresh recency.
+    match translate_cache_lookup_slot(c, key) {
+        .Some(idx) => {
+            c.entries[idx] = TranslateCacheEntry {
+                key: key.clone(),
+                value: value.clone(),
+                last_used: now,
+                occupied: true,
+            }
+            return
+        }
+        .None => ()
+    }
+
+    // Reuse an unoccupied slot if one exists.
+    for i in 0u64..c.entries.len() {
+        if !c.entries[i].occupied {
+            c.entries[i] = TranslateCacheEntry {
+                key: key.clone(),
+                value: value.clone(),
+                last_used: now,
+                occupied: true,
+            }
+            c.map.insert(key.clone(), i)
+            return
+        }
+    }
+
+    // Append a new slot if under capacity.
+    if c.entries.len() < c.max_entries {
+        let slot = c.entries.len()
+        c.entries.push(TranslateCacheEntry {
+            key: key.clone(),
+            value: value.clone(),
+            last_used: now,
+            occupied: true,
+        })
+        c.map.insert(key.clone(), slot)
+        return
+    }
+
+    // Evict least-recently-used occupied entry.
+    let victim: u64 = 0u64
+    let min_used: u64 = c.entries[0u64].last_used
+    for i in 1u64..c.entries.len() {
+        if c.entries[i].last_used < min_used {
+            min_used = c.entries[i].last_used
+            victim = i
+        }
+    }
+    c.entries[victim] = TranslateCacheEntry {
+        key: key.clone(),
+        value: value.clone(),
+        last_used: now,
+        occupied: true,
+    }
+    c.map.insert(key.clone(), victim)
+    c.evictions += 1u64
+}
+
+pub fn translate_cache_get_text(mut c: TranslateCache, src_lang: str, dst_lang: str, text_utf8: str) -> Result<Option<str>, str> needs { TranslateBCrypt } {
+    let key = translate_cache_key(src_lang, dst_lang, text_utf8)?
+    .Ok(translate_cache_get(mut c, key))
+}
+
+pub struct TranslateCacheKeyInput {
+    pub src_lang: str
+    pub dst_lang: str
+    pub text_utf8: str
+}
+
+pub fn translate_cache_put_text(mut c: TranslateCache, key_in: TranslateCacheKeyInput, translated: str) -> Result<(), str> needs { TranslateBCrypt } {
+    let key = translate_cache_key(key_in.src_lang, key_in.dst_lang, key_in.text_utf8)?
+    translate_cache_put(mut c, key, translated)
+    .Ok(())
+}
+
+pub fn translate_cache_clear(mut c: TranslateCache) -> Result<(), str> needs { std.sys.Random } {
+    let map = translate_new_secure_map()?
+    c.map = map
+    c.entries = Vec.new<TranslateCacheEntry>()
+    c.tick = 0u64
+    c.hits = 0u64
+    c.misses = 0u64
+    c.evictions = 0u64
+    .Ok(())
+}
