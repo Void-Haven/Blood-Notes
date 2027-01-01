@@ -60,7 +60,7 @@ priv fn test_read_text(path: str) -> str needs { WinStorageIo } {
 // ============================================================================
 
 test "sha256 NIST test vectors" {
-    provide { WinBCrypt } {
+    provide { WinBCrypt, crypto.awslc.Sys, crypto.awslc.Live } {
         let h_empty = match sha256_hex(std.bytes.of_str("")) {
             .Ok(h) => h,
             .Err(_) => {
@@ -92,7 +92,7 @@ test "sha256 NIST test vectors" {
 }
 
 test "sha256 streaming matches one-shot" {
-    provide { WinBCrypt } {
+    provide { WinBCrypt, crypto.awslc.Sys, crypto.awslc.Live } {
         let full = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         let expected = match sha256_hex(std.bytes.of_str(full)) {
             .Ok(h) => h,
@@ -132,7 +132,7 @@ test "sha256 streaming matches one-shot" {
 }
 
 test "sha256_file_hex multi-chunk matches sha256_hex" {
-    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+    provide { WinStorageIo, WinBCrypt, crypto.awslc.Sys, crypto.awslc.Live } {
         let dir = make_test_dir("sha256_file")
         let path = "${dir}\\large_payload.bin"
 
@@ -173,7 +173,7 @@ test "sha256_file_hex multi-chunk matches sha256_hex" {
 // ============================================================================
 
 test "atomic_write_text create and replace without leftover temp files" {
-    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+    provide { WinStorageIo, WinBCrypt } {
         let dir = make_test_dir("atomic_io")
         let target = "${dir}\\doc.vitae"
 
@@ -215,7 +215,7 @@ test "atomic_write_text create and replace without leftover temp files" {
 // ============================================================================
 
 test "wal append replay and torn tail recovery" {
-    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+    provide { WinStorageIo, WinBCrypt, crypto.awslc.Sys, crypto.awslc.Live } {
         let dir = make_test_dir("wal_io")
         let wal_path = "${dir}\\journal.wal"
 
@@ -341,7 +341,7 @@ test "to_long_path and is_safe_note_name" {
 }
 
 test "vault create list rename and default_vault_root" {
-    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+    provide { WinStorageIo, WinBCrypt } {
         let dir = make_test_dir("vault_ops")
         let vault = match new_vault(dir) {
             .Ok(v) => v,
@@ -409,7 +409,7 @@ test "vault create list rename and default_vault_root" {
 // ============================================================================
 
 test "backup snapshot dedup restore prune and conflict copy" {
-    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+    provide { WinStorageIo, WinBCrypt, std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
         let root = make_test_dir("backup_ops")
         let vault_dir = "${root}\\vault"
         let backup_dir = "${root}\\backup"
@@ -510,5 +510,24 @@ test "backup snapshot dedup restore prune and conflict copy" {
         }
         assert(cpath.ends_with("notes.conflict-20270101T000000Z.vitae"))
         assert(test_read_text(cpath) == "conflicting content")
+    }
+}
+
+test "crypto.awslc.Live hmac_sha256 integrity check" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key = std.bytes.of_str("blood-notes-storage-hmac-key-001")
+        let wrong_key = std.bytes.of_str("blood-notes-storage-hmac-key-999")
+        let msg = std.bytes.of_str("wal-frame-integrity-payload")
+        let tampered = std.bytes.of_str("wal-frame-integrity-payloaD")
+
+        let tag1 = crypto.Crypto.hmac_sha256(key, msg)?
+        let tag2 = crypto.Crypto.hmac_sha256(key, msg)?
+        let tag_tampered = crypto.Crypto.hmac_sha256(key, tampered)?
+        let tag_wrong_key = crypto.Crypto.hmac_sha256(wrong_key, msg)?
+
+        assert(tag1.len() == 32u64)
+        assert(tag1 == tag2)
+        assert(tag1 != tag_tampered)
+        assert(tag1 != tag_wrong_key)
     }
 }

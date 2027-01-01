@@ -32,7 +32,7 @@ pub struct WalReplayResult {
     pub had_torn_tail: bool
 }
 
-pub fn encode_wal_frame(seq: u64, payload: [u8]) -> Vec<u8> {
+pub fn encode_wal_frame(seq: u64, payload: [u8]) -> Vec<u8> needs { crypto.Crypto } {
     let body = std.bytes.Bytes.with_capacity(WAL_FRAME_OVERHEAD + payload.len())
     body.push_u32_le(WAL_MAGIC)
     body.push_u64_le(seq)
@@ -52,7 +52,7 @@ pub fn open_wal_append(path: str) -> u64 needs { WinStorageIo } {
     h
 }
 
-pub fn append_wal_frame_buffered(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo } {
+pub fn append_wal_frame_buffered(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo, crypto.Crypto } {
     let freq = qpc_freq()
     let t0 = qpc_now()
     let frame = encode_wal_frame(seq, payload)
@@ -75,7 +75,7 @@ pub fn wal_checkpoint_flush(h: u64) -> Result<(), str> needs { WinStorageIo } {
     .Ok(())
 }
 
-pub fn append_wal_frame(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo } {
+pub fn append_wal_frame(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo, crypto.Crypto } {
     let freq = qpc_freq()
     let t0 = qpc_now()
     let frame = encode_wal_frame(seq, payload)
@@ -94,7 +94,7 @@ pub fn append_wal_frame(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResu
     })
 }
 
-pub fn replay_wal_file(path: str) -> Result<WalReplayResult, str> needs { WinStorageIo } {
+pub fn replay_wal_file(path: str) -> Result<WalReplayResult, str> needs { WinStorageIo, crypto.Crypto } {
     let h = open_read(path)
     if h == INVALID_HANDLE_VALUE {
         return .Err("failed opening WAL file for replay: ${path}")
