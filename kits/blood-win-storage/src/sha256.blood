@@ -6,7 +6,7 @@ pub struct Sha256State {
     hhash: u64
 }
 
-pub fn new_sha256() -> Result<Sha256State, str> needs { WinBCrypt } {
+pub fn new_sha256() -> Result<Sha256State, str> needs { WinBCrypt, crypto.Crypto } {
     let alg: u64 = 0u64
     let alg_name = utf8_to_utf16_z("SHA256")
     let st = WinBCrypt.BCryptOpenAlgorithmProvider(mut alg, alg_name.view_of(), 0u64, 0u32)
@@ -23,7 +23,7 @@ pub fn new_sha256() -> Result<Sha256State, str> needs { WinBCrypt } {
     .Ok(Sha256State { alg: alg, hhash: hhash })
 }
 
-pub fn sha256_update(st: Sha256State, data: [u8]) -> Result<(), str> needs { WinBCrypt } {
+pub fn sha256_update(st: Sha256State, data: [u8]) -> Result<(), str> needs { WinBCrypt, crypto.Crypto } {
     if data.len() == 0u64 {
         return .Ok(())
     }
@@ -42,7 +42,7 @@ pub fn sha256_update(st: Sha256State, data: [u8]) -> Result<(), str> needs { Win
     .Ok(())
 }
 
-pub fn sha256_finish(st: Sha256State) -> Result<Vec<u8>, str> needs { WinBCrypt } {
+pub fn sha256_finish(st: Sha256State) -> Result<Vec<u8>, str> needs { WinBCrypt, crypto.Crypto } {
     let out = Vec.filled<u8>(32u64, 0u8)
     let rc = WinBCrypt.BCryptFinishHash(st.hhash, mut out.items.slice_mut(0u64, 32u64), 32u32, 0u32)
     let _ = WinBCrypt.BCryptDestroyHash(st.hhash)
@@ -53,7 +53,7 @@ pub fn sha256_finish(st: Sha256State) -> Result<Vec<u8>, str> needs { WinBCrypt 
     .Ok(out)
 }
 
-pub fn sha256_abort(st: Sha256State) needs { WinBCrypt } {
+pub fn sha256_abort(st: Sha256State) needs { WinBCrypt, crypto.Crypto } {
     if st.hhash != 0u64 {
         let _ = WinBCrypt.BCryptDestroyHash(st.hhash)
     }
@@ -62,7 +62,7 @@ pub fn sha256_abort(st: Sha256State) needs { WinBCrypt } {
     }
 }
 
-pub fn sha256_bytes(data: [u8]) -> Result<Vec<u8>, str> needs { WinBCrypt } {
+pub fn sha256_bytes(data: [u8]) -> Result<Vec<u8>, str> needs { WinBCrypt, crypto.Crypto } {
     let st = match new_sha256() {
         .Ok(s) => s
         .Err(e) => return .Err(e)
@@ -95,7 +95,7 @@ pub fn to_hex_lower(bytes: [u8]) -> Result<str, str> {
     }
 }
 
-pub fn sha256_hex(data: [u8]) -> Result<str, str> needs { WinBCrypt } {
+pub fn sha256_hex(data: [u8]) -> Result<str, str> needs { WinBCrypt, crypto.Crypto } {
     let digest = match sha256_bytes(data) {
         .Ok(d) => d
         .Err(e) => return .Err(e)
@@ -103,7 +103,7 @@ pub fn sha256_hex(data: [u8]) -> Result<str, str> needs { WinBCrypt } {
     to_hex_lower(digest.view_of())
 }
 
-pub fn sha256_file_hex(path: str) -> Result<str, str> needs { WinStorageIo, WinBCrypt } {
+pub fn sha256_file_hex(path: str) -> Result<str, str> needs { WinStorageIo, WinBCrypt, crypto.Crypto } {
     let h = open_read(path)
     if h == INVALID_HANDLE_VALUE {
         return .Err("failed to open file for sha256: ${path}")

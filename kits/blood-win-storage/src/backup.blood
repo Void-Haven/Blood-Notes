@@ -141,7 +141,7 @@ pub fn create_snapshot(
     backup_root: str,
     snapshot_id: str,
     created_ts: u64
-) -> Result<BackupResult, str> needs { WinStorageIo, WinBCrypt, std.sys.Random } {
+) -> Result<BackupResult, str> needs { WinStorageIo, WinBCrypt, std.sys.Random, crypto.Crypto } {
     if !is_safe_note_name(snapshot_id) {
         return .Err("unsafe snapshot_id: ${snapshot_id}")
     }
@@ -206,7 +206,7 @@ pub fn restore_snapshot(
     backup_root: str,
     snapshot_id: str,
     target_dir: str
-) -> Result<u64, str> needs { WinStorageIo, WinBCrypt, std.sys.Random } {
+) -> Result<u64, str> needs { WinStorageIo, WinBCrypt, std.sys.Random, crypto.Crypto } {
     if !is_safe_note_name(snapshot_id) {
         return .Err("unsafe snapshot_id: ${snapshot_id}")
     }
