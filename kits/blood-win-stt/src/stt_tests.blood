@@ -368,9 +368,11 @@ test "deepgram disabled without key wipes key buffer" {
     key.push(67u8)
     key.push(68u8)
 
-    match build_ws_config_with_key_bytes(cfg, mut key) {
-        .Err(DeepgramError.DisabledNoKey) => {},
-        _ => assert(false),
+    provide { tls.Disabled } {
+        match build_ws_config_with_key_bytes(cfg, mut key) {
+            .Err(DeepgramError.DisabledNoKey) => {},
+            _ => assert(false),
+        }
     }
 
     let i: u64 = 0u64

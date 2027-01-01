@@ -59,7 +59,7 @@ pub struct DeepgramWsConfig {
 pub fn build_ws_config_with_key_bytes(
     cfg: DeepgramConfig,
     mut key_bytes: Vec<u8>
-) -> Result<DeepgramWsConfig, DeepgramError> {
+) -> Result<DeepgramWsConfig, DeepgramError> needs { tls.Tls } {
     if !cfg.is_enabled() {
         if key_bytes.len() > 0u64 {
             wipe_bytes_local(mut key_bytes.items.slice_mut(0u64, key_bytes.len()))

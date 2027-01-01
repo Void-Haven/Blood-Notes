@@ -32,8 +32,8 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 
 ## 3. Project-Specific Rules
 
-### Supreme Law: 100% Pure Blood `0.0.26`
-- All committed source code in this repository MUST be 100% pure **Blood `0.0.26`** (`.blood` sources and `package.blood`/`workspace.blood` manifests).
+### Supreme Law: 100% Pure Blood `0.0.30`
+- All committed source code in this repository MUST be 100% pure **Blood `0.0.30`** (`.blood` sources and `package.blood`/`workspace.blood` manifests).
 - **Zero non-Blood source files or helper scripts** (no `.c`, `.cpp`, `.rs`, `.py`, `.ps1`, `.sh`, `.bat`, `.js`, `.ts`) may be committed to the repository.
 
 ### Build, Check, Test, and Lint Commands (Isolated `--db`)
@@ -50,7 +50,7 @@ blood --db .blood_db_<slot> build --release
 - Run `blood cache prune` (and remove `.blood_db_<slot>`) before removing any worktree.
 - **BANNED on Windows:** NEVER run `blood doctor` on Windows (it exits with status code `2`).
 
-### Blood `0.0.26` Win64 / Single-EXE Hazard Guards (All 10 Mandatory)
+### Blood `0.0.30` Win64 / Single-EXE Hazard Guards (All 12 Mandatory)
 1. **COM/Win32 Callbacks (`@export` + `@c_symbol` + `CFn.raw()`):** NEVER call `com_callback_alloc_from_exports` in single-`.exe` builds (`GetProcAddress` returns `0` -> `0xC0000005` on first dispatch). Always export callbacks with `@export("<name>")`, bind them via `extern service { @c_symbol("<name>") fn sym() -> std.ffi.CFn<...> }`, and pass `.raw()` to `com_callback_alloc`.
 2. **Separate `@indirect` from `@c_fn`:** Keep `@indirect` `extern service` vtable/function-pointer declarations strictly separate from `@c_fn` callback definitions.
 3. **Guard Against `#7593` (Trapped `@export` Returns `0` == `S_OK`):** A trap inside an `@export` function returns `0`, which COM interprets as `S_OK`. Validate all inputs/pointers defensively and never rely on traps to signal COM failure.
@@ -61,3 +61,5 @@ blood --db .blood_db_<slot> build --release
 8. **Isolated `--db` + `blood cache prune`:** Every worktree/lane must use its own `--db .blood_db_<slot>` and run `blood cache prune` before worktree teardown.
 9. **Zero Committed Binaries, Weights, Local Paths, or Secrets:** Never commit `.exe`/`.dll`/`.onnx`/`.bin` binaries, model weights, machine-local absolute drive or user-profile paths, local usernames, or secrets. Use relative paths or generic placeholders (`<blood-win-kits>`, `%LOCALAPPDATA%`).
 10. **Vendored Kits Are Strictly Read-Only:** `vendor/blood-win-kits/**` is strictly read-only. Never edit vendored kit files; wrap or extend them in workspace packages.
+11. **Explicit `tls.Tls` and `crypto.Crypto` Capabilities:** Declare explicit `tls.Tls` and `crypto.Crypto` capabilities in `needs` and provide AWS-LC `tls.awslc.Live` / `crypto.awslc.Live` cleanly at root `main()` and background `@export` threads — never inside helper functions.
+12. **Zero Blanket `caps` & Zero Wildcard `ffi.symbols`:** Every `package.blood` MUST declare explicit minimal `caps: [...]` and `test_caps: [...]` (never omitted/blanket `caps`), and `ffi: Ffi { symbols: [...] }` MUST list exact imported Win32/C symbols (never `"*"`).

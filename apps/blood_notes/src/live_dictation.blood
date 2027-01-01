@@ -2,7 +2,7 @@ namespace blood_notes
 
 // ============================================================================
 // Live Windows SAPI5 Mic Dictation & Global 9-Command Recognizer
-// (Pure Blood 0.0.26 — Single-EXE Safe)
+// (Pure Blood 0.0.30 — Single-EXE Safe)
 //
 // Hazard Guards:
 //   - Guard #1: CreateThread uses @export("bn_dictation_thread") +

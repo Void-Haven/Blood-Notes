@@ -50,7 +50,7 @@ pub fn WinHttpWsTransport.connect(
     url: WsUrl,
     headers: std.SecureMap<str, str>,
     timeout_ms: i32
-) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs, tls.Tls } {
     t.handle.connect(url, headers, timeout_ms)
 }
 
@@ -289,7 +289,7 @@ priv fn clone_headers(src: std.SecureMap<str, str>) -> std.SecureMap<str, str> {
     out
 }
 
-pub fn WsClient.connect_live(mut c: WsClient, now_ms: u64) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+pub fn WsClient.connect_live(mut c: WsClient, now_ms: u64) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs, tls.Tls } {
     if c.cancel_token.is_cancelled() {
         return .Err(.Cancelled)
     }

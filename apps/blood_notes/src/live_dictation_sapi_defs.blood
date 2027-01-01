@@ -2,7 +2,7 @@ namespace blood_notes
 
 // ============================================================================
 // Live Windows SAPI5 Dictation — Constants, GUIDs, Memory Helpers & Ring Queue
-// (Pure Blood 0.0.26 — Single-EXE Safe)
+// (Pure Blood 0.0.30 — Single-EXE Safe)
 // ============================================================================
 
 pub const BN_WM_APP_VOICE_EVENT: u32 = 0x8002u32

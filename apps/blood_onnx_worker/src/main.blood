@@ -1,4 +1,4 @@
-/// Standalone ephemeral pure-Blood 0.0.26 ONNX worker EXE.
+/// Standalone ephemeral pure-Blood 0.0.30 ONNX worker EXE.
 /// Speaks binary BNOX v1 frames over stdin/stdout anonymous pipes.
 /// Supports `--self-test-e2e` for live parent-child pipe verification and RAM accounting.
 namespace blood_onnx_worker
@@ -494,7 +494,7 @@ priv fn run_pipe_server(move cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { std.sys.Host, std.mem.Arena, Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl } {
+        provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Random.Live, std.mem.Arena, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl } {
             let (cfg, self_test) = resolve_default_config()
             if self_test {
                 run_self_test_e2e(cfg)

@@ -327,7 +327,7 @@ test "translate_with_transport pre cancelled token" {
 // ============================================================================
 
 test "translate_sha256_hex nist vectors and cache key" {
-    provide { TranslateBCrypt } {
+    provide { TranslateBCrypt, crypto.awslc.Sys, crypto.awslc.Live } {
         match translate_sha256_hex(std.bytes.of_str("")) {
             Result.Ok(h) => assert(h == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
             Result.Err(_) => assert(false),
@@ -386,7 +386,7 @@ test "translate_sha256_hex nist vectors and cache key" {
 // ============================================================================
 
 test "translate_cache hit miss lru eviction disabled and translate_with_cache" {
-    provide { TranslateBCrypt, std.sys.Host } {
+    provide { TranslateBCrypt, crypto.awslc.Sys, crypto.awslc.Live, std.sys.Random.Live } {
         // Hit / miss tracking
         let cache = match translate_cache_new(4u64) {
             Result.Ok(c) => c,

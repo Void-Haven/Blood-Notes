@@ -1,4 +1,4 @@
-/// Pure Blood 0.0.26 3-tier free cancellable HTTPS translation chain
+/// Pure Blood 0.0.30 3-tier free cancellable HTTPS translation chain
 /// (`translate.googleapis.com` gtx -> `clients5.google.com` -> `api.mymemory.translated.net`)
 /// using Windows `winhttp.dll` and `kernel32.dll` directly.
 /// Zero dependency on Blood Suite.
@@ -65,7 +65,7 @@ pub fn winhttp_translate_get(
     req: TranslateRequest,
     cfg: TranslateConfig,
     tok: CancelToken,
-) -> TranslateHttpResponse needs { TranslateWinHttp } {
+) -> TranslateHttpResponse needs { TranslateWinHttp, tls.Tls } {
     if tok.cancelled {
         return TranslateHttpResponse {
             ok: false,
@@ -399,7 +399,7 @@ pub fn translate_with_cache(
     tok: CancelToken,
     transport: fn(TranslateRequest, TranslateConfig) -> TranslateHttpResponse,
     sleep_ms: fn(u32),
-) -> Result<TranslateResult, TranslateError> needs { TranslateBCrypt } {
+) -> Result<TranslateResult, TranslateError> needs { TranslateBCrypt, crypto.Crypto } {
     if tok.cancelled {
         return Result.Err(TranslateError {
             cancelled: true,
@@ -448,7 +448,7 @@ pub fn translate_text(
     text_utf8: str,
     cfg: TranslateConfig,
     tok: CancelToken,
-) -> Result<TranslateResult, TranslateError> needs { TranslateWinHttp, TranslateKernel32 } {
+) -> Result<TranslateResult, TranslateError> needs { TranslateWinHttp, TranslateKernel32, tls.Tls } {
     if tok.cancelled {
         return Result.Err(TranslateError {
             cancelled: true,
@@ -550,7 +550,7 @@ pub fn translate_text_cached(
     text_utf8: str,
     cfg: TranslateConfig,
     tok: CancelToken,
-) -> Result<TranslateResult, TranslateError> needs { TranslateWinHttp, TranslateKernel32, TranslateBCrypt } {
+) -> Result<TranslateResult, TranslateError> needs { TranslateWinHttp, TranslateKernel32, TranslateBCrypt, tls.Tls, crypto.Crypto } {
     if tok.cancelled {
         return Result.Err(TranslateError {
             cancelled: true,
