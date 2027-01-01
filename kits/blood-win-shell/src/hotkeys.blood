@@ -1,0 +1,674 @@
+/// Global Win32 Hotkeys (`RegisterHotKey` / `UnregisterHotKey` + `MOD_NOREPEAT`),
+/// chord parser/formatter, conflict detection, runtime rebinding, and dedicated
+/// global microphone kill-switch state machine.
+namespace blood_win_shell
+
+// ---- Win32 Direct FFI (strictly non-@indirect) ----
+
+pub extern service HotkeyWinApi {
+    fn RegisterHotKey(hwnd: u64, id: i32, fs_modifiers: u32, vk: u32) -> i32 = "RegisterHotKey"
+    fn UnregisterHotKey(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+    fn GetLastError() -> u32 = "GetLastError"
+}
+
+// ---- Win32 Modifier & Error Constants ----
+
+pub const MOD_ALT: u32      = 0x0001u32
+pub const MOD_CONTROL: u32  = 0x0002u32
+pub const MOD_SHIFT: u32    = 0x0004u32
+pub const MOD_WIN: u32      = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+/// Mask of the 4 physical modifier bits (excluding `MOD_NOREPEAT`) for chord equality.
+pub const MOD_MASK_KEYS: u32 = 0x000Fu32
+
+/// Win32 `GetLastError()` code when another window/app owns the hotkey.
+pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32
+
+/// Win32 message posted when a registered hotkey is pressed.
+pub const WM_HOTKEY: u32 = 0x0312u32
+
+// ---- Common Virtual Key Codes (WinUser.h) ----
+
+pub const VK_BACK: u32   = 0x08u32
+pub const VK_TAB: u32    = 0x09u32
+pub const VK_RETURN: u32 = 0x0Du32
+pub const VK_ESCAPE: u32 = 0x1Bu32
+pub const VK_SPACE: u32  = 0x20u32
+pub const VK_PRIOR: u32  = 0x21u32
+pub const VK_NEXT: u32   = 0x22u32
+pub const VK_END: u32    = 0x23u32
+pub const VK_HOME: u32   = 0x24u32
+pub const VK_LEFT: u32   = 0x25u32
+pub const VK_UP: u32     = 0x26u32
+pub const VK_RIGHT: u32  = 0x27u32
+pub const VK_DOWN: u32   = 0x28u32
+pub const VK_INSERT: u32 = 0x2Du32
+pub const VK_DELETE: u32 = 0x2Eu32
+
+pub const VK_0: u32 = 0x30u32
+pub const VK_9: u32 = 0x39u32
+pub const VK_A: u32 = 0x41u32
+pub const VK_Z: u32 = 0x5Au32
+
+pub const VK_F1: u32  = 0x70u32
+pub const VK_F2: u32  = 0x71u32
+pub const VK_F3: u32  = 0x72u32
+pub const VK_F4: u32  = 0x73u32
+pub const VK_F5: u32  = 0x74u32
+pub const VK_F6: u32  = 0x75u32
+pub const VK_F7: u32  = 0x76u32
+pub const VK_F8: u32  = 0x77u32
+pub const VK_F9: u32  = 0x78u32
+pub const VK_F10: u32 = 0x79u32
+pub const VK_F11: u32 = 0x7Au32
+pub const VK_F12: u32 = 0x7Bu32
+
+// ---- Types ----
+
+@derive(Copy, Eq)
+pub struct HotkeyChord {
+    pub modifiers: u32
+    pub vk: u32
+}
+
+pub fn hotkey_chord(modifiers: u32, vk: u32) -> HotkeyChord {
+    HotkeyChord {
+        modifiers: modifiers,
+        vk: vk,
+    }
+}
+
+pub fn chord_equals(a: HotkeyChord, b: HotkeyChord) -> bool {
+    (a.modifiers & MOD_MASK_KEYS) == (b.modifiers & MOD_MASK_KEYS) && a.vk == b.vk
+}
+
+@derive(Copy, Eq)
+pub enum HotkeyStatus {
+    Ok
+    Conflict
+    AlreadyRegisteredOs
+    NotFound
+    InvalidChord
+    OsError
+}
+
+@derive(Copy, Eq)
+pub struct HotkeyBinding {
+    pub id: i32
+    pub modifiers: u32
+    pub vk: u32
+    pub action_id: u32
+    pub is_mic_kill_switch: bool
+    pub active: bool
+}
+
+@derive(Copy, Eq)
+pub struct HotkeyDispatchResult {
+    pub handled: bool
+    pub action_id: u32
+    pub is_mic_kill_switch: bool
+    pub mic_muted: bool
+}
+
+pub struct HotkeyRegistry {
+    pub bindings: Vec<HotkeyBinding>
+    pub next_id: i32
+    pub mic_muted: bool
+    pub mic_kill_switch_id: i32
+}
+
+// ---- ASCII Helpers for Chord Parsing / Formatting ----
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn token_eq_ci(bytes: [u8], start: u64, end: u64, target: str) -> bool {
+    let t = std.bytes.of_str(target)
+    let len = end - start
+    if len != t.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if ascii_upper(bytes[start + i]) != ascii_upper(t[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_modifier_token(bytes: [u8], start: u64, end: u64) -> u32 {
+    if token_eq_ci(bytes, start, end, "CTRL") || token_eq_ci(bytes, start, end, "CONTROL") {
+        return MOD_CONTROL
+    }
+    if token_eq_ci(bytes, start, end, "ALT") {
+        return MOD_ALT
+    }
+    if token_eq_ci(bytes, start, end, "SHIFT") {
+        return MOD_SHIFT
+    }
+    if token_eq_ci(bytes, start, end, "WIN") || token_eq_ci(bytes, start, end, "SUPER") || token_eq_ci(bytes, start, end, "META") {
+        return MOD_WIN
+    }
+    if token_eq_ci(bytes, start, end, "NOREPEAT") {
+        return MOD_NOREPEAT
+    }
+    0u32
+}
+
+priv fn parse_vk_token(bytes: [u8], start: u64, end: u64) -> u32 {
+    let len = end - start
+    if len == 0u64 {
+        return 0u32
+    }
+    if len == 1u64 {
+        let ch = ascii_upper(bytes[start])
+        if (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8) {
+            return ch.to_u32()
+        }
+        return 0u32
+    }
+    if token_eq_ci(bytes, start, end, "F1")  { return VK_F1 }
+    if token_eq_ci(bytes, start, end, "F2")  { return VK_F2 }
+    if token_eq_ci(bytes, start, end, "F3")  { return VK_F3 }
+    if token_eq_ci(bytes, start, end, "F4")  { return VK_F4 }
+    if token_eq_ci(bytes, start, end, "F5")  { return VK_F5 }
+    if token_eq_ci(bytes, start, end, "F6")  { return VK_F6 }
+    if token_eq_ci(bytes, start, end, "F7")  { return VK_F7 }
+    if token_eq_ci(bytes, start, end, "F8")  { return VK_F8 }
+    if token_eq_ci(bytes, start, end, "F9")  { return VK_F9 }
+    if token_eq_ci(bytes, start, end, "F10") { return VK_F10 }
+    if token_eq_ci(bytes, start, end, "F11") { return VK_F11 }
+    if token_eq_ci(bytes, start, end, "F12") { return VK_F12 }
+    if token_eq_ci(bytes, start, end, "SPACE") { return VK_SPACE }
+    if token_eq_ci(bytes, start, end, "ESC") || token_eq_ci(bytes, start, end, "ESCAPE") { return VK_ESCAPE }
+    if token_eq_ci(bytes, start, end, "ENTER") || token_eq_ci(bytes, start, end, "RETURN") { return VK_RETURN }
+    if token_eq_ci(bytes, start, end, "TAB") { return VK_TAB }
+    if token_eq_ci(bytes, start, end, "BACK") || token_eq_ci(bytes, start, end, "BACKSPACE") { return VK_BACK }
+    if token_eq_ci(bytes, start, end, "DEL") || token_eq_ci(bytes, start, end, "DELETE") { return VK_DELETE }
+    if token_eq_ci(bytes, start, end, "INS") || token_eq_ci(bytes, start, end, "INSERT") { return VK_INSERT }
+    if token_eq_ci(bytes, start, end, "HOME") { return VK_HOME }
+    if token_eq_ci(bytes, start, end, "END") { return VK_END }
+    if token_eq_ci(bytes, start, end, "PGUP") || token_eq_ci(bytes, start, end, "PAGEUP") { return VK_PRIOR }
+    if token_eq_ci(bytes, start, end, "PGDN") || token_eq_ci(bytes, start, end, "PAGEDOWN") { return VK_NEXT }
+    if token_eq_ci(bytes, start, end, "LEFT") { return VK_LEFT }
+    if token_eq_ci(bytes, start, end, "UP") { return VK_UP }
+    if token_eq_ci(bytes, start, end, "RIGHT") { return VK_RIGHT }
+    if token_eq_ci(bytes, start, end, "DOWN") { return VK_DOWN }
+    0u32
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(b[i])
+        i += 1u64
+    }
+}
+
+/// Parse a human-readable hotkey chord (e.g. `"Ctrl+Shift+M"`, `"Alt+F9"`, `"Ctrl+Alt+Space"`).
+/// Returns `Option.None` on empty input, unknown tokens, missing key, or multiple keys.
+pub fn parse_chord(s: str) -> Option<HotkeyChord> {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if n == 0u64 {
+        return Option.None
+    }
+
+    let mods: u32 = 0u32
+    let vk: u32 = 0u32
+    let i: u64 = 0u64
+    let token_count: u64 = 0u64
+
+    while i <= n {
+        let seg_start = i
+        while i < n && bytes[i] != 43u8 { // '+'
+            i += 1u64
+        }
+        let seg_end = i
+        while seg_start < seg_end && is_ascii_space(bytes[seg_start]) {
+            seg_start += 1u64
+        }
+        while seg_end > seg_start && is_ascii_space(bytes[seg_end - 1u64]) {
+            seg_end -= 1u64
+        }
+        if seg_start == seg_end {
+            return Option.None
+        }
+        token_count += 1u64
+
+        let m = parse_modifier_token(bytes, seg_start, seg_end)
+        if m != 0u32 {
+            mods = mods | m
+        } else {
+            let k = parse_vk_token(bytes, seg_start, seg_end)
+            if k == 0u32 || vk != 0u32 {
+                return Option.None
+            }
+            vk = k
+        }
+
+        if i == n {
+            break
+        }
+        i += 1u64 // skip '+'
+    }
+
+    if token_count == 0u64 || vk == 0u32 {
+        return Option.None
+    }
+    Option.Some(HotkeyChord {
+        modifiers: mods,
+        vk: vk,
+    })
+}
+
+/// Format a `HotkeyChord` into canonical display form (e.g. `"Ctrl+Shift+M"`).
+pub fn format_chord(c: HotkeyChord) -> str {
+    let out = Vec.with_capacity<u8>(32u64)
+    let has_prev = false
+
+    if (c.modifiers & MOD_CONTROL) != 0u32 {
+        push_str_bytes(mut out, "Ctrl")
+        has_prev = true
+    }
+    if (c.modifiers & MOD_ALT) != 0u32 {
+        if has_prev { out.push(43u8) }
+        push_str_bytes(mut out, "Alt")
+        has_prev = true
+    }
+    if (c.modifiers & MOD_SHIFT) != 0u32 {
+        if has_prev { out.push(43u8) }
+        push_str_bytes(mut out, "Shift")
+        has_prev = true
+    }
+    if (c.modifiers & MOD_WIN) != 0u32 {
+        if has_prev { out.push(43u8) }
+        push_str_bytes(mut out, "Win")
+        has_prev = true
+    }
+
+    if c.vk != 0u32 {
+        if has_prev { out.push(43u8) }
+        if (c.vk >= VK_A && c.vk <= VK_Z) || (c.vk >= VK_0 && c.vk <= VK_9) {
+            out.push(c.vk.to_u8())
+        } else if c.vk == VK_F1  { push_str_bytes(mut out, "F1") }
+        else if c.vk == VK_F2    { push_str_bytes(mut out, "F2") }
+        else if c.vk == VK_F3    { push_str_bytes(mut out, "F3") }
+        else if c.vk == VK_F4    { push_str_bytes(mut out, "F4") }
+        else if c.vk == VK_F5    { push_str_bytes(mut out, "F5") }
+        else if c.vk == VK_F6    { push_str_bytes(mut out, "F6") }
+        else if c.vk == VK_F7    { push_str_bytes(mut out, "F7") }
+        else if c.vk == VK_F8    { push_str_bytes(mut out, "F8") }
+        else if c.vk == VK_F9    { push_str_bytes(mut out, "F9") }
+        else if c.vk == VK_F10   { push_str_bytes(mut out, "F10") }
+        else if c.vk == VK_F11   { push_str_bytes(mut out, "F11") }
+        else if c.vk == VK_F12   { push_str_bytes(mut out, "F12") }
+        else if c.vk == VK_SPACE { push_str_bytes(mut out, "Space") }
+        else if c.vk == VK_ESCAPE { push_str_bytes(mut out, "Esc") }
+        else if c.vk == VK_RETURN { push_str_bytes(mut out, "Enter") }
+        else if c.vk == VK_TAB   { push_str_bytes(mut out, "Tab") }
+        else if c.vk == VK_BACK  { push_str_bytes(mut out, "Backspace") }
+        else if c.vk == VK_DELETE { push_str_bytes(mut out, "Delete") }
+        else if c.vk == VK_INSERT { push_str_bytes(mut out, "Insert") }
+        else if c.vk == VK_HOME  { push_str_bytes(mut out, "Home") }
+        else if c.vk == VK_END   { push_str_bytes(mut out, "End") }
+        else if c.vk == VK_PRIOR { push_str_bytes(mut out, "PageUp") }
+        else if c.vk == VK_NEXT  { push_str_bytes(mut out, "PageDown") }
+        else if c.vk == VK_LEFT  { push_str_bytes(mut out, "Left") }
+        else if c.vk == VK_UP    { push_str_bytes(mut out, "Up") }
+        else if c.vk == VK_RIGHT { push_str_bytes(mut out, "Right") }
+        else if c.vk == VK_DOWN  { push_str_bytes(mut out, "Down") }
+        else { push_str_bytes(mut out, "Unknown") }
+    }
+
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => "Unknown"
+    }
+}
+
+// ---- Pure Registry & Mic Kill-Switch Logic ----
+
+pub fn hotkey_registry_new() -> HotkeyRegistry {
+    HotkeyRegistry {
+        bindings: Vec.with_capacity<HotkeyBinding>(16u64),
+        next_id: 1i32,
+        mic_muted: false,
+        mic_kill_switch_id: 0i32,
+    }
+}
+
+/// Returns true if any active binding (other than `exclude_id`) uses the same modifier+vk chord.
+pub fn has_chord_conflict(reg: HotkeyRegistry, chord: HotkeyChord, exclude_id: i32) -> bool {
+    let n = reg.bindings.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = reg.bindings[i]
+        if b.active && b.id != exclude_id {
+            if chord_equals(hotkey_chord(b.modifiers, b.vk), chord) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_index_by_id(reg: HotkeyRegistry, id: i32) -> Option<u64> {
+    let n = reg.bindings.len()
+    let i: u64 = 0u64
+    while i < n {
+        if reg.bindings[i].id == id && reg.bindings[i].active {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn find_binding_by_id(reg: HotkeyRegistry, id: i32) -> Option<HotkeyBinding> {
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => Option.Some(reg.bindings[idx]),
+        Option.None => Option.None,
+    }
+}
+
+pub fn active_binding_count(reg: HotkeyRegistry) -> u64 {
+    let count: u64 = 0u64
+    let n = reg.bindings.len()
+    let i: u64 = 0u64
+    while i < n {
+        if reg.bindings[i].active {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Register a chord in the pure registry. Checks for invalid chord and duplicate conflicts.
+pub fn register_hotkey(mut reg: HotkeyRegistry, chord: HotkeyChord, action_id: u32) -> (HotkeyStatus, i32) {
+    if chord.vk == 0u32 {
+        return (HotkeyStatus.InvalidChord, 0i32)
+    }
+    if has_chord_conflict(reg, chord, 0i32) {
+        return (HotkeyStatus.Conflict, 0i32)
+    }
+    let id = reg.next_id
+    reg.next_id = reg.next_id + 1i32
+    reg.bindings.push(HotkeyBinding {
+        id: id,
+        modifiers: chord.modifiers,
+        vk: chord.vk,
+        action_id: action_id,
+        is_mic_kill_switch: false,
+        active: true,
+    })
+    (HotkeyStatus.Ok, id)
+}
+
+/// Unregister an active hotkey by ID.
+pub fn unregister_hotkey(mut reg: HotkeyRegistry, id: i32) -> HotkeyStatus {
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => {
+            let b = reg.bindings[idx]
+            reg.bindings[idx] = HotkeyBinding {
+                id: b.id,
+                modifiers: b.modifiers,
+                vk: b.vk,
+                action_id: b.action_id,
+                is_mic_kill_switch: b.is_mic_kill_switch,
+                active: false,
+            }
+            if reg.mic_kill_switch_id == id {
+                reg.mic_kill_switch_id = 0i32
+            }
+            HotkeyStatus.Ok
+        },
+        Option.None => HotkeyStatus.NotFound,
+    }
+}
+
+/// Rebind an existing active hotkey ID to `new_chord` in place without leaking IDs.
+pub fn rebind(mut reg: HotkeyRegistry, id: i32, new_chord: HotkeyChord) -> HotkeyStatus {
+    if new_chord.vk == 0u32 {
+        return HotkeyStatus.InvalidChord
+    }
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => {
+            if has_chord_conflict(reg, new_chord, id) {
+                return HotkeyStatus.Conflict
+            }
+            let b = reg.bindings[idx]
+            reg.bindings[idx] = HotkeyBinding {
+                id: b.id,
+                modifiers: new_chord.modifiers,
+                vk: new_chord.vk,
+                action_id: b.action_id,
+                is_mic_kill_switch: b.is_mic_kill_switch,
+                active: true,
+            }
+            HotkeyStatus.Ok
+        },
+        Option.None => HotkeyStatus.NotFound,
+    }
+}
+
+/// Register (or rebind) the dedicated global microphone kill-switch hotkey.
+pub fn register_mic_kill_switch(mut reg: HotkeyRegistry, chord: HotkeyChord, action_id: u32) -> (HotkeyStatus, i32) {
+    if chord.vk == 0u32 {
+        return (HotkeyStatus.InvalidChord, 0i32)
+    }
+    let existing_id = reg.mic_kill_switch_id
+    if existing_id != 0i32 {
+        if has_chord_conflict(reg, chord, existing_id) {
+            return (HotkeyStatus.Conflict, 0i32)
+        }
+        match find_index_by_id(reg, existing_id) {
+            Option.Some(idx) => {
+                reg.bindings[idx] = HotkeyBinding {
+                    id: existing_id,
+                    modifiers: chord.modifiers,
+                    vk: chord.vk,
+                    action_id: action_id,
+                    is_mic_kill_switch: true,
+                    active: true,
+                }
+                return (HotkeyStatus.Ok, existing_id)
+            },
+            Option.None => {},
+        }
+    }
+    if has_chord_conflict(reg, chord, 0i32) {
+        return (HotkeyStatus.Conflict, 0i32)
+    }
+    let id = reg.next_id
+    reg.next_id = reg.next_id + 1i32
+    reg.bindings.push(HotkeyBinding {
+        id: id,
+        modifiers: chord.modifiers,
+        vk: chord.vk,
+        action_id: action_id,
+        is_mic_kill_switch: true,
+        active: true,
+    })
+    reg.mic_kill_switch_id = id
+    (HotkeyStatus.Ok, id)
+}
+
+/// Toggle the global microphone kill-switch mute state and return the new state.
+pub fn toggle_mic_kill_switch(mut reg: HotkeyRegistry) -> bool {
+    reg.mic_muted = !reg.mic_muted
+    reg.mic_muted
+}
+
+pub fn set_mic_muted(mut reg: HotkeyRegistry, muted: bool) {
+    reg.mic_muted = muted
+}
+
+pub fn is_mic_muted(reg: HotkeyRegistry) -> bool {
+    reg.mic_muted
+}
+
+/// Dispatch a received `WM_HOTKEY` `wParam` ID against the registry.
+/// If the ID belongs to the dedicated mic kill-switch, toggles `mic_muted` atomically.
+pub fn dispatch_hotkey_id(mut reg: HotkeyRegistry, id: i32) -> HotkeyDispatchResult {
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => {
+            let b = reg.bindings[idx]
+            if b.is_mic_kill_switch {
+                reg.mic_muted = !reg.mic_muted
+            }
+            HotkeyDispatchResult {
+                handled: true,
+                action_id: b.action_id,
+                is_mic_kill_switch: b.is_mic_kill_switch,
+                mic_muted: reg.mic_muted,
+            }
+        },
+        Option.None => HotkeyDispatchResult {
+            handled: false,
+            action_id: 0u32,
+            is_mic_kill_switch: false,
+            mic_muted: reg.mic_muted,
+        },
+    }
+}
+
+// ---- Win32 OS Wrappers ----
+
+/// Register a global hotkey with Win32 `RegisterHotKey` and record it in `reg`.
+/// Gracefully handles `ERROR_HOTKEY_ALREADY_REGISTERED` (1409) without mutating `reg`.
+pub fn register_os_hotkey(
+    mut reg: HotkeyRegistry,
+    hwnd: u64,
+    chord: HotkeyChord,
+    action_id: u32,
+    with_norepeat: bool
+) -> (HotkeyStatus, i32) needs { HotkeyWinApi } {
+    if chord.vk == 0u32 {
+        return (HotkeyStatus.InvalidChord, 0i32)
+    }
+    if has_chord_conflict(reg, chord, 0i32) {
+        return (HotkeyStatus.Conflict, 0i32)
+    }
+    let mods = if with_norepeat {
+        chord.modifiers | MOD_NOREPEAT
+    } else {
+        chord.modifiers
+    }
+    let id = reg.next_id
+    let ok = HotkeyWinApi.RegisterHotKey(hwnd, id, mods, chord.vk)
+    if ok == 0i32 {
+        let err = HotkeyWinApi.GetLastError()
+        if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+            return (HotkeyStatus.AlreadyRegisteredOs, 0i32)
+        }
+        return (HotkeyStatus.OsError, 0i32)
+    }
+    reg.next_id = reg.next_id + 1i32
+    reg.bindings.push(HotkeyBinding {
+        id: id,
+        modifiers: mods,
+        vk: chord.vk,
+        action_id: action_id,
+        is_mic_kill_switch: false,
+        active: true,
+    })
+    (HotkeyStatus.Ok, id)
+}
+
+/// Unregister a global hotkey from Win32 `UnregisterHotKey` and deactivate it in `reg`.
+pub fn unregister_os_hotkey(
+    mut reg: HotkeyRegistry,
+    hwnd: u64,
+    id: i32
+) -> HotkeyStatus needs { HotkeyWinApi } {
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => {
+            let ok = HotkeyWinApi.UnregisterHotKey(hwnd, id)
+            let b = reg.bindings[idx]
+            reg.bindings[idx] = HotkeyBinding {
+                id: b.id,
+                modifiers: b.modifiers,
+                vk: b.vk,
+                action_id: b.action_id,
+                is_mic_kill_switch: b.is_mic_kill_switch,
+                active: false,
+            }
+            if reg.mic_kill_switch_id == id {
+                reg.mic_kill_switch_id = 0i32
+            }
+            if ok == 0i32 {
+                return HotkeyStatus.OsError
+            }
+            HotkeyStatus.Ok
+        },
+        Option.None => HotkeyStatus.NotFound,
+    }
+}
+
+/// Runtime rebind on Win32: unregisters the old hotkey ID first, then registers `new_chord`
+/// under the same ID (zero ID leak). Rolls back to the previous chord if OS registration fails.
+pub fn rebind_os_hotkey(
+    mut reg: HotkeyRegistry,
+    hwnd: u64,
+    id: i32,
+    new_chord: HotkeyChord,
+    with_norepeat: bool
+) -> HotkeyStatus needs { HotkeyWinApi } {
+    if new_chord.vk == 0u32 {
+        return HotkeyStatus.InvalidChord
+    }
+    match find_index_by_id(reg, id) {
+        Option.Some(idx) => {
+            if has_chord_conflict(reg, new_chord, id) {
+                return HotkeyStatus.Conflict
+            }
+            let old_b = reg.bindings[idx]
+            let new_mods = if with_norepeat {
+                new_chord.modifiers | MOD_NOREPEAT
+            } else {
+                new_chord.modifiers
+            }
+
+            let _ = HotkeyWinApi.UnregisterHotKey(hwnd, id)
+            let ok = HotkeyWinApi.RegisterHotKey(hwnd, id, new_mods, new_chord.vk)
+            if ok == 0i32 {
+                let err = HotkeyWinApi.GetLastError()
+                // Best-effort rollback to previous chord on the same ID.
+                let _ = HotkeyWinApi.RegisterHotKey(hwnd, id, old_b.modifiers, old_b.vk)
+                if err == ERROR_HOTKEY_ALREADY_REGISTERED {
+                    return HotkeyStatus.AlreadyRegisteredOs
+                }
+                return HotkeyStatus.OsError
+            }
+
+            reg.bindings[idx] = HotkeyBinding {
+                id: old_b.id,
+                modifiers: new_mods,
+                vk: new_chord.vk,
+                action_id: old_b.action_id,
+                is_mic_kill_switch: old_b.is_mic_kill_switch,
+                active: true,
+            }
+            HotkeyStatus.Ok
+        },
+        Option.None => HotkeyStatus.NotFound,
+    }
+}

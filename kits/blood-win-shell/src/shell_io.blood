@@ -1,0 +1,592 @@
+/// Pure-Blood 0.0.26 Shell IO: Clipboard, Drag-and-Drop (`WM_DROPFILES` + `IDropTarget`),
+/// File Dialogs (`IFileOpenDialog` / `IFileSaveDialog`), and Safe `ShellExecuteW` Launcher.
+///
+/// Strictly enforces all Blood 0.0.26 Win64 / Single-EXE ABI guards:
+///   - `ShellComVtbl` holds ONLY `@indirect` COM vtable calls.
+///   - `ShellIoWinApi` holds ONLY direct Win32/Shell32/OLE32 imports (zero `@indirect`).
+///   - `IDropTarget` callbacks use `@export` + `@c_symbol` + `std.ffi.CFn.raw()` (NEVER `com_callback_alloc_from_exports`).
+///   - Every `@export` callback defensively validates pointers to guard against `#7593` (trap returning `0 == S_OK`).
+namespace blood_win_shell
+
+// ---- Core HRESULT & Win32 Constants ----
+
+pub const S_OK: i32 = 0i32
+pub const E_POINTER: i32 = -2147467261i32
+pub const E_NOINTERFACE: i32 = -2147467262i32
+pub const E_INVALIDARG: i32 = -2147024809i32
+pub const E_FAIL: i32 = -2147467259i32
+
+pub const CLSCTX_INPROC_SERVER: u32 = 1u32
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+pub const SW_SHOWNORMAL: i32 = 1i32
+
+// Clipboard formats
+pub const CF_UNICODETEXT: u32 = 13u32
+pub const CF_HDROP: u32 = 15u32
+pub const CF_DIBV5: u32 = 17u32
+pub const MAX_CLIPBOARD_RETRIES: u32 = 8u32
+
+// Drag-and-Drop constants
+pub const WM_DROPFILES: u32 = 0x0233u32
+pub const DROPEFFECT_NONE: u32 = 0u32
+pub const DROPEFFECT_COPY: u32 = 1u32
+pub const DROPEFFECT_MOVE: u32 = 2u32
+pub const DROPEFFECT_LINK: u32 = 4u32
+
+// COM vtable slot indices (Windows SDK 10.0.26100.0)
+pub const VTBL_IUNKNOWN_RELEASE: u64 = 2u64
+pub const VTBL_IMODALWINDOW_SHOW: u64 = 3u64
+pub const VTBL_IFILEDIALOG_SET_FILE_TYPES: u64 = 4u64
+pub const VTBL_IFILEDIALOG_SET_TITLE: u64 = 17u64
+pub const VTBL_IFILEDIALOG_GET_RESULT: u64 = 20u64
+pub const VTBL_ISHELLITEM_GET_DISPLAY_NAME: u64 = 5u64
+pub const SIGDN_FILESYSPATH: u32 = 0x80058000u32
+
+// ---- COM GUIDs ----
+
+@repr(C) @derive(Copy)
+pub struct ShellGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+pub fn shell_guid(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8
+) -> ShellGuid {
+    ShellGuid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: [b0, b1, b2, b3, b4, b5, b6, b7],
+    }
+}
+
+pub fn clsid_file_open_dialog() -> ShellGuid {
+    // {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    shell_guid(0xDC1C5A9Cu32, 0xE88Au16, 0x4DDEu16, 0xA5u8, 0xA1u8, 0x60u8, 0xF8u8, 0x2Au8, 0x20u8, 0xAEu8, 0xF7u8)
+}
+
+pub fn clsid_file_save_dialog() -> ShellGuid {
+    // {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+    shell_guid(0xC0B4E2F3u32, 0xBA21u16, 0x4773u16, 0x8Du8, 0xBAu8, 0x33u8, 0x5Eu8, 0xC9u8, 0x46u8, 0xEBu8, 0x8Bu8)
+}
+
+pub fn iid_ifile_open_dialog() -> ShellGuid {
+    // {D57C7288-D4AD-4768-BE02-9D969532D960}
+    shell_guid(0xD57C7288u32, 0xD4ADu16, 0x4768u16, 0xBEu8, 0x02u8, 0x9Du8, 0x96u8, 0x95u8, 0x32u8, 0xD9u8, 0x60u8)
+}
+
+pub fn iid_ifile_save_dialog() -> ShellGuid {
+    // {84BCCD23-5FDE-4CDB-AEA4-AF64B83D78AB}
+    shell_guid(0x84BCCD23u32, 0x5FDEu16, 0x4CDBu16, 0xAEu8, 0xA4u8, 0xAFu8, 0x64u8, 0xB8u8, 0x3Du8, 0x78u8, 0xABu8)
+}
+
+pub fn iid_iunknown_shell() -> ShellGuid {
+    // {00000000-0000-0000-C000-000000000046}
+    shell_guid(0x00000000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+}
+
+pub fn iid_idrop_target() -> ShellGuid {
+    // {00000122-0000-0000-C000-000000000046}
+    shell_guid(0x00000122u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+}
+
+// ---- Strictly Separated @indirect COM Vtable Service ----
+
+pub extern service ShellComVtbl {
+    @indirect fn iunknown_release(fp: u64, obj: u64) -> u32
+    @indirect fn modal_window_show(fp: u64, obj: u64, hwnd_owner: u64) -> i32
+    @indirect fn file_dialog_set_file_types(fp: u64, obj: u64, count: u32, specs_ptr: u64) -> i32
+    @indirect fn file_dialog_set_title(fp: u64, obj: u64, @ptr title: [u16]) -> i32
+    @indirect fn file_dialog_get_result(fp: u64, obj: u64, mut out_item: u64) -> i32
+    @indirect fn shell_item_get_display_name(fp: u64, obj: u64, sigdn: u32, mut out_psz: u64) -> i32
+}
+
+// ---- Strictly Separated Direct Win32 / Shell32 / OLE32 Service (Zero @indirect) ----
+
+pub extern service ShellIoWinApi {
+    // User32 Clipboard
+    fn OpenClipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn CloseClipboard() -> i32 = "CloseClipboard"
+    fn EmptyClipboard() -> i32 = "EmptyClipboard"
+    fn GetClipboardData(format: u32) -> u64 = "GetClipboardData"
+    fn SetClipboardData(format: u32, hmem: u64) -> u64 = "SetClipboardData"
+    fn RegisterClipboardFormatW(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn IsClipboardFormatAvailable(format: u32) -> i32 = "IsClipboardFormatAvailable"
+
+    // Kernel32 Global Memory & Sleep
+    fn GlobalAlloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn GlobalLock(hmem: u64) -> u64 = "GlobalLock"
+    fn GlobalUnlock(hmem: u64) -> i32 = "GlobalUnlock"
+    fn GlobalSize(hmem: u64) -> u64 = "GlobalSize"
+    fn GlobalFree(hmem: u64) -> u64 = "GlobalFree"
+    fn Sleep(ms: u32) = "Sleep"
+
+    // Shell32 Drag-and-Drop & ShellExecuteW
+    fn DragAcceptFiles(hwnd: u64, accept: i32) = "DragAcceptFiles"
+    fn DragQueryFileW(hdrop: u64, file_index: u32, buf_ptr: u64, buf_chars: u32) -> u32 = "DragQueryFileW"
+    fn DragFinish(hdrop: u64) = "DragFinish"
+    fn ShellExecuteW(
+        hwnd: u64,
+        @ptr operation: [u16],
+        @ptr file: [u16],
+        params_ptr: u64,
+        dir_ptr: u64,
+        show_cmd: i32
+    ) -> u64 = "ShellExecuteW"
+
+    // OLE32 COM
+    fn CoCreateInstance(
+        clsid: ShellGuid,
+        outer: u64,
+        clsctx: u32,
+        iid: ShellGuid,
+        mut out_ppv: u64
+    ) -> i32 = "CoCreateInstance"
+    fn CoTaskMemFree(ptr: u64) = "CoTaskMemFree"
+}
+
+// ---- UTF-8 -> UTF-16 Helper ----
+
+priv fn shell_to_wstr(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u16>(raw.len() + 2u64)
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b0 = raw[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = raw[i + 1u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x1Fu32) << 6u32) | b1
+            out.push(cp.to_u16())
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = raw[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = raw[i + 2u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2
+            out.push(cp.to_u16())
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = raw[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = raw[i + 2u64].to_u32() & 0x3Fu32
+            let b3 = raw[i + 3u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+            if cp >= 0x10000u32 {
+                let v = cp - 0x10000u32
+                out.push((0xD800u32 + (v >> 10u32)).to_u16())
+                out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            }
+            i += 4u64
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn shell_rd_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(base + off))
+}
+
+priv fn shell_wr_u64(base: u64, off: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(base + off), val)
+}
+
+priv fn shell_wr_u32(base: u64, off: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(base + off), val)
+}
+
+// ---- 1. Clipboard ----
+
+@derive(Copy, Eq)
+pub enum ClipboardFormatKind {
+    UnicodeText
+    DibV5
+    HDrop
+    Png
+    Unknown
+}
+
+pub fn clipboard_format_name(kind: ClipboardFormatKind) -> str {
+    match kind {
+        .UnicodeText => "CF_UNICODETEXT",
+        .DibV5 => "CF_DIBV5",
+        .HDrop => "CF_HDROP",
+        .Png => "PNG",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+/// Bounded exponential backoff in milliseconds for `OpenClipboard` retries.
+/// Attempt 0 -> 5ms, 1 -> 10ms, 2 -> 20ms, 3 -> 40ms, 4 -> 80ms, >=5 -> 160ms.
+pub fn clipboard_backoff_ms(attempt: u32) -> u32 {
+    if attempt >= 5u32 {
+        return 160u32
+    }
+    5u32 << attempt
+}
+
+/// Open the Win32 clipboard with bounded retry/backoff (`MAX_CLIPBOARD_RETRIES` = 8).
+/// Never spins infinitely if another process holds the clipboard lock.
+pub fn open_clipboard_bounded(hwnd: u64) -> bool needs { ShellIoWinApi } {
+    let attempt: u32 = 0u32
+    while attempt < MAX_CLIPBOARD_RETRIES {
+        if ShellIoWinApi.OpenClipboard(hwnd) != 0i32 {
+            return true
+        }
+        ShellIoWinApi.Sleep(clipboard_backoff_ms(attempt))
+        attempt += 1u32
+    }
+    false
+}
+
+/// Register the standard `"PNG"` clipboard format with Win32.
+pub fn register_png_clipboard_format() -> u32 needs { ShellIoWinApi } {
+    let name_w = shell_to_wstr("PNG")
+    ShellIoWinApi.RegisterClipboardFormatW(name_w.view_of())
+}
+
+/// Query whether a given Win32 clipboard format is currently available.
+pub fn clipboard_has_format(format: u32) -> bool needs { ShellIoWinApi } {
+    if format == 0u32 {
+        return false
+    }
+    ShellIoWinApi.IsClipboardFormatAvailable(format) != 0i32
+}
+
+// ---- 2. Drag-and-Drop (`WM_DROPFILES` + `IDropTarget` Single-EXE Scaffolding) ----
+
+pub fn drag_accept_files(hwnd: u64, accept: bool) needs { ShellIoWinApi } {
+    if hwnd == 0u64 {
+        return
+    }
+    let flag: i32 = if accept { 1i32 } else { 0i32 }
+    ShellIoWinApi.DragAcceptFiles(hwnd, flag)
+}
+
+pub fn drag_query_file_count(hdrop: u64) -> u32 needs { ShellIoWinApi } {
+    if hdrop == 0u64 {
+        return 0u32
+    }
+    ShellIoWinApi.DragQueryFileW(hdrop, 0xFFFFFFFFu32, 0u64, 0u32)
+}
+
+pub fn drag_finish(hdrop: u64) needs { ShellIoWinApi } {
+    if hdrop == 0u64 {
+        return
+    }
+    ShellIoWinApi.DragFinish(hdrop)
+}
+
+// `IDropTarget` COM callbacks exported with `@export` and bound via `@c_symbol` + `CFn.raw()`.
+// Every callback defensively validates pointers against `#7593` (where a trap returns `0 == S_OK`).
+
+@export("bws_drop_qi")
+pub fn bws_drop_qi(this: u64, riid_ptr: u64, ppv_ptr: u64) -> i32 {
+    if ppv_ptr == 0u64 {
+        return E_POINTER
+    }
+    provide { std.Unsafe } {
+        shell_wr_u64(ppv_ptr, 0u64, 0u64)
+        if this == 0u64 || riid_ptr == 0u64 {
+            return E_POINTER
+        }
+        E_NOINTERFACE
+    }
+}
+
+@export("bws_drop_addref")
+pub fn bws_drop_addref(this: u64) -> u32 {
+    if this == 0u64 {
+        return 0u32
+    }
+    1u32
+}
+
+@export("bws_drop_release")
+pub fn bws_drop_release(this: u64) -> u32 {
+    if this == 0u64 {
+        return 0u32
+    }
+    0u32
+}
+
+@export("bws_drop_enter")
+pub fn bws_drop_enter(this: u64, data_obj: u64, _key_state: u32, _pt: u64, effect_ptr: u64) -> i32 {
+    if this == 0u64 || data_obj == 0u64 || effect_ptr == 0u64 {
+        return E_POINTER
+    }
+    provide { std.Unsafe } {
+        shell_wr_u32(effect_ptr, 0u64, DROPEFFECT_COPY)
+        S_OK
+    }
+}
+
+@export("bws_drop_over")
+pub fn bws_drop_over(this: u64, _key_state: u32, _pt: u64, effect_ptr: u64) -> i32 {
+    if this == 0u64 || effect_ptr == 0u64 {
+        return E_POINTER
+    }
+    provide { std.Unsafe } {
+        shell_wr_u32(effect_ptr, 0u64, DROPEFFECT_COPY)
+        S_OK
+    }
+}
+
+@export("bws_drop_leave")
+pub fn bws_drop_leave(this: u64) -> i32 {
+    if this == 0u64 {
+        return E_POINTER
+    }
+    S_OK
+}
+
+@export("bws_drop_drop")
+pub fn bws_drop_drop(this: u64, data_obj: u64, _key_state: u32, _pt: u64, effect_ptr: u64) -> i32 {
+    if this == 0u64 || data_obj == 0u64 || effect_ptr == 0u64 {
+        return E_POINTER
+    }
+    provide { std.Unsafe } {
+        shell_wr_u32(effect_ptr, 0u64, DROPEFFECT_COPY)
+        S_OK
+    }
+}
+
+pub extern service DropTargetSyms {
+    @c_symbol("bws_drop_qi") fn qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bws_drop_addref") fn addref() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bws_drop_release") fn release() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bws_drop_enter") fn drag_enter() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+    @c_symbol("bws_drop_over") fn drag_over() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("bws_drop_leave") fn drag_leave() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bws_drop_drop") fn drop() -> std.ffi.CFn<fn(u64, u64, u32, u64, u64) -> i32>
+}
+
+@repr(C) @derive(Copy)
+pub struct DropTargetVtblPtrs {
+    pub qi: u64
+    pub addref: u64
+    pub release: u64
+    pub drag_enter: u64
+    pub drag_over: u64
+    pub drag_leave: u64
+    pub drop: u64
+}
+
+/// Build the 7-slot `IDropTarget` COM vtable pointer table using link-time `@c_symbol` addresses.
+/// Safe in single-`.exe` builds (never uses `GetProcAddress` / `com_callback_alloc_from_exports`).
+pub fn drop_target_vtbl_ptrs() -> DropTargetVtblPtrs needs { DropTargetSyms } {
+    DropTargetVtblPtrs {
+        qi: DropTargetSyms.qi().raw(),
+        addref: DropTargetSyms.addref().raw(),
+        release: DropTargetSyms.release().raw(),
+        drag_enter: DropTargetSyms.drag_enter().raw(),
+        drag_over: DropTargetSyms.drag_over().raw(),
+        drag_leave: DropTargetSyms.drag_leave().raw(),
+        drop: DropTargetSyms.drop().raw(),
+    }
+}
+
+// ---- 3. File Dialogs (`IFileOpenDialog` / `IFileSaveDialog`) ----
+
+pub struct FileFilterSpec {
+    pub label: str
+    pub pattern: str
+}
+
+pub fn shell_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let vtbl = shell_rd_u64(obj, 0u64)
+    if vtbl == 0u64 {
+        return 0u64
+    }
+    shell_rd_u64(vtbl, slot * 8u64)
+}
+
+pub fn shell_com_release(obj: u64) needs { ShellComVtbl, std.Unsafe } {
+    if obj == 0u64 {
+        return
+    }
+    let fp = shell_vtbl_slot(obj, VTBL_IUNKNOWN_RELEASE)
+    if fp != 0u64 {
+        let _ = ShellComVtbl.iunknown_release(fp, obj)
+    }
+}
+
+pub fn file_dialog_create_open() -> u64 needs { ShellIoWinApi } {
+    let out: u64 = 0u64
+    let hr = ShellIoWinApi.CoCreateInstance(
+        clsid_file_open_dialog(),
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid_ifile_open_dialog(),
+        mut out
+    )
+    if hr < 0i32 { 0u64 } else { out }
+}
+
+pub fn file_dialog_create_save() -> u64 needs { ShellIoWinApi } {
+    let out: u64 = 0u64
+    let hr = ShellIoWinApi.CoCreateInstance(
+        clsid_file_save_dialog(),
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid_ifile_save_dialog(),
+        mut out
+    )
+    if hr < 0i32 { 0u64 } else { out }
+}
+
+pub fn file_dialog_set_title(dialog: u64, title: str) -> i32 needs { ShellComVtbl, std.Unsafe } {
+    if dialog == 0u64 {
+        return E_POINTER
+    }
+    let fp = shell_vtbl_slot(dialog, VTBL_IFILEDIALOG_SET_TITLE)
+    if fp == 0u64 {
+        return E_FAIL
+    }
+    let title_w = shell_to_wstr(title)
+    ShellComVtbl.file_dialog_set_title(fp, dialog, title_w.view_of())
+}
+
+pub fn file_dialog_show(dialog: u64, hwnd_owner: u64) -> i32 needs { ShellComVtbl, std.Unsafe } {
+    if dialog == 0u64 {
+        return E_POINTER
+    }
+    let fp = shell_vtbl_slot(dialog, VTBL_IMODALWINDOW_SHOW)
+    if fp == 0u64 {
+        return E_FAIL
+    }
+    ShellComVtbl.modal_window_show(fp, dialog, hwnd_owner)
+}
+
+pub fn file_dialog_get_result(dialog: u64) -> u64 needs { ShellComVtbl, std.Unsafe } {
+    if dialog == 0u64 {
+        return 0u64
+    }
+    let fp = shell_vtbl_slot(dialog, VTBL_IFILEDIALOG_GET_RESULT)
+    if fp == 0u64 {
+        return 0u64
+    }
+    let item: u64 = 0u64
+    let hr = ShellComVtbl.file_dialog_get_result(fp, dialog, mut item)
+    if hr < 0i32 { 0u64 } else { item }
+}
+
+// ---- 4. Safe `ShellExecuteW` File-Link Launcher ----
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn starts_with_ci(bytes: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if bytes.len() < p.len() {
+        return false
+    }
+    for i in 0..p.len() {
+        if ascii_lower(bytes[i]) != ascii_lower(p[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Pure validator for `ShellExecuteW` targets.
+/// Rejects empty strings, embedded NUL bytes, ASCII control characters, and dangerous URI schemes.
+/// Allows `http://`, `https://`, `file://`, Windows drive paths (`C:\...` / `C:/...`), and local paths.
+pub fn validate_shell_launch_target(target: str) -> bool {
+    let bytes = std.bytes.of_str(target)
+    let n = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+
+    // Reject NUL bytes and ASCII control characters (0x00..0x1F, 0x7F).
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+
+    // Check if there is a colon before the first path separator (`/` or `\`).
+    let colon_idx: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b == 47u8 || b == 92u8 {
+            break
+        }
+        if b == 58u8 {
+            colon_idx = i
+            break
+        }
+        i += 1u64
+    }
+
+    if colon_idx < n {
+        // Windows drive-letter path: e.g. `C:\...` or `C:/...`
+        if colon_idx == 1u64 && is_ascii_alpha(bytes[0u64]) && n >= 3u64 {
+            let sep = bytes[2u64]
+            if sep == 47u8 || sep == 92u8 {
+                return true
+            }
+        }
+        // Otherwise must be an explicitly allowed URI scheme.
+        if starts_with_ci(bytes.view_of(), "https://") && n > 8u64 {
+            return true
+        }
+        if starts_with_ci(bytes.view_of(), "http://") && n > 7u64 {
+            return true
+        }
+        if starts_with_ci(bytes.view_of(), "file://") && n > 7u64 {
+            return true
+        }
+        return false
+    }
+
+    true
+}
+
+/// Safely open a URL or local file path via `ShellExecuteW("open", ...)`.
+/// Returns `false` without invoking Win32 if `validate_shell_launch_target(target)` fails.
+pub fn shell_open_safe(hwnd: u64, target: str) -> bool needs { ShellIoWinApi } {
+    if !validate_shell_launch_target(target) {
+        return false
+    }
+    let verb_w = shell_to_wstr("open")
+    let target_w = shell_to_wstr(target)
+    let res = ShellIoWinApi.ShellExecuteW(
+        hwnd,
+        verb_w.view_of(),
+        target_w.view_of(),
+        0u64,
+        0u64,
+        SW_SHOWNORMAL
+    )
+    res > 32u64
+}

@@ -1,0 +1,15 @@
+/// `blood_win_shell` — Pure Blood 0.0.26 Win64 Shell, Hotkeys, Zero-Focus Overlays & Window Snapping Kit.
+///
+/// Modules (all in `namespace blood_win_shell`):
+///   - `hotkeys.blood`     : Global Win32 hotkeys (`RegisterHotKey`/`UnregisterHotKey`, `MOD_NOREPEAT`), conflict detection, runtime rebinding, and dedicated mic kill-switch.
+///   - `overlay.blood`     : Zero-focus-steal corner pill toast (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `WDA_EXCLUDEFROMCAPTURE`, single one-shot fade timer), 6px live mic/capture edge pill, and multi-monitor virtual-desktop physical-pixel region-selection overlay (strictly zero `SetForegroundWindow`).
+///   - `shell_io.blood`    : Clipboard (`CF_UNICODETEXT`, `CF_DIBV5`, `CF_HDROP`, registered `"PNG"`) with bounded retry/backoff, `WM_DROPFILES` + `IDropTarget` COM vtable scaffolding (`@export` + `@c_symbol` + `CFn.raw()`), `IFileOpenDialog`/`IFileSaveDialog` (`@indirect`), and safe `ShellExecuteW` file-link launcher.
+///   - `snap.blood`        : Mixed-DPI window snapping (`EnumWindows`, `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`, `MonitorFromWindow`/`GetMonitorInfoW`, `SetWindowPos`) and pure multi-monitor geometry calculator.
+///   - `shell_tests.blood` : Comprehensive 100% offline/headless unit tests.
+namespace blood_win_shell
+
+pub const BLOOD_WIN_SHELL_VERSION: str = "0.1.0"
+
+pub fn blood_win_shell_version() -> str {
+    BLOOD_WIN_SHELL_VERSION
+}

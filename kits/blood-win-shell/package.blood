@@ -1,0 +1,21 @@
+Package {
+    name: "blood_win_shell",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "user32",
+                "kernel32",
+                "gdi32",
+                "dwmapi",
+                "shell32",
+                "ole32",
+                "uuid",
+            ],
+        },
+    },
+}

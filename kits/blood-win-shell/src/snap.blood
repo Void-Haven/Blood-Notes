@@ -1,0 +1,311 @@
+/// Mixed-DPI Win32 window snapping, DWM extended frame compensation,
+/// and pure multi-monitor geometry math for `blood_win_shell`.
+namespace blood_win_shell
+
+// ---- Win32 / DWM Constants ----
+
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9u32
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOOWNERZORDER: u32 = 0x0200u32
+pub const STANDARD_DPI: u32 = 96u32
+
+const WINRECT_SIZE_BYTES: u32 = 16u32
+const MONITORINFO_SIZE_BYTES: u32 = 40u32
+
+// ---- `@repr(C)` Win32 Structs ----
+
+@repr(C) @derive(Eq, Copy)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Eq, Copy)
+pub struct MonitorInfo {
+    pub cb_size: u32
+    pub rc_monitor: WinRect
+    pub rc_work: WinRect
+    pub flags: u32
+}
+
+pub fn win_rect_new(left: i32, top: i32, right: i32, bottom: i32) -> WinRect {
+    WinRect {
+        left: left,
+        top: top,
+        right: right,
+        bottom: bottom,
+    }
+}
+
+pub fn win_rect_width(r: WinRect) -> i32 {
+    if r.right > r.left { r.right - r.left } else { 0i32 }
+}
+
+pub fn win_rect_height(r: WinRect) -> i32 {
+    if r.bottom > r.top { r.bottom - r.top } else { 0i32 }
+}
+
+// ---- Snap Layout Enum ----
+
+@derive(Eq, Copy)
+pub enum SnapLayout {
+    LeftHalf,
+    RightHalf,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Center,
+    DockLeftOfTarget,
+    DockRightOfTarget,
+}
+
+// ---- Direct Win32 / DWM FFI Service (Strictly Non-`@indirect`) ----
+
+pub extern service SnapWinApi {
+    fn EnumWindows(callback: u64, lparam: i64) -> i32 = "EnumWindows"
+    fn IsWindowVisible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn GetWindowRect(hwnd: u64, mut out_rect: WinRect) -> i32 = "GetWindowRect"
+    fn DwmGetWindowAttribute(
+        hwnd: u64,
+        attr: u32,
+        mut out_rect: WinRect,
+        cb_attr: u32
+    ) -> i32 = "DwmGetWindowAttribute"
+    fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn GetMonitorInfoW(hmonitor: u64, mut out_info: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn SetWindowPos(
+        hwnd: u64,
+        hwnd_insert_after: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32
+    ) -> i32 = "SetWindowPos"
+    fn GetDpiForWindow(hwnd: u64) -> u32 = "GetDpiForWindow"
+}
+
+// ---- Pure Geometry & Mixed-DPI Snapping Math (100% Offline Testable) ----
+
+priv fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
+    if val < lo {
+        lo
+    } else if val > hi {
+        hi
+    } else {
+        val
+    }
+}
+
+/// Scale a 96-DPI pixel measurement to `dpi` with a safe 96-DPI floor and symmetric rounding.
+pub fn scale_px_for_dpi(px_at_96: i32, dpi: u32) -> i32 {
+    let eff_dpi = if dpi < STANDARD_DPI { STANDARD_DPI } else { dpi }
+    let num = px_at_96.to_i64() * eff_dpi.to_i64()
+    let rounded = if num >= 0i64 {
+        (num + 48i64) / 96i64
+    } else {
+        (num - 48i64) / 96i64
+    }
+    rounded.to_i32()
+}
+
+/// Compute a snapped target rectangle within `work_area` for `layout` with an inner `margin_px`.
+/// Handles negative multi-monitor coordinates cleanly.
+pub fn compute_snap_rect(work_area: WinRect, layout: SnapLayout, margin_px: i32) -> WinRect {
+    let m = if margin_px < 0i32 { 0i32 } else { margin_px }
+    let total_w = win_rect_width(work_area)
+    let total_h = win_rect_height(work_area)
+
+    let mx = if m * 2i32 >= total_w { 0i32 } else { m }
+    let my = if m * 2i32 >= total_h { 0i32 } else { m }
+
+    let inner_l = work_area.left + mx
+    let inner_t = work_area.top + my
+    let inner_r = work_area.right - mx
+    let inner_b = work_area.bottom - my
+    let inner_w = if inner_r > inner_l { inner_r - inner_l } else { 0i32 }
+    let inner_h = if inner_b > inner_t { inner_b - inner_t } else { 0i32 }
+    let half_w = inner_w / 2i32
+    let half_h = inner_h / 2i32
+
+    match layout {
+        .LeftHalf => win_rect_new(inner_l, inner_t, inner_l + half_w, inner_b),
+        .RightHalf => win_rect_new(inner_l + half_w, inner_t, inner_r, inner_b),
+        .TopLeft => win_rect_new(inner_l, inner_t, inner_l + half_w, inner_t + half_h),
+        .TopRight => win_rect_new(inner_l + half_w, inner_t, inner_r, inner_t + half_h),
+        .BottomLeft => win_rect_new(inner_l, inner_t + half_h, inner_l + half_w, inner_b),
+        .BottomRight => win_rect_new(inner_l + half_w, inner_t + half_h, inner_r, inner_b),
+        .Center => {
+            let cw = (inner_w * 3i32) / 5i32
+            let ch = (inner_h * 7i32) / 10i32
+            let cx = inner_l + (inner_w - cw) / 2i32
+            let cy = inner_t + (inner_h - ch) / 2i32
+            win_rect_new(cx, cy, cx + cw, cy + ch)
+        },
+        .DockLeftOfTarget => win_rect_new(inner_l, inner_t, inner_l + half_w, inner_b),
+        .DockRightOfTarget => win_rect_new(inner_l + half_w, inner_t, inner_r, inner_b),
+    }
+}
+
+/// Compute a docked window rectangle beside `target_frame` within `work_area`.
+/// Falls back to the opposite side if there is not enough space on the preferred side,
+/// clamps strictly to `work_area`, and handles negative multi-monitor coordinates cleanly.
+pub fn compute_docked_beside_rect(
+    work_area: WinRect,
+    target_frame: WinRect,
+    desired_width: i32,
+    prefer_right: bool,
+    gap_px: i32
+) -> WinRect {
+    let work_w = win_rect_width(work_area)
+    let work_h = win_rect_height(work_area)
+    if work_w <= 0i32 || work_h <= 0i32 {
+        return work_area
+    }
+
+    let gap = if gap_px < 0i32 { 0i32 } else { gap_px }
+    let raw_w = if desired_width <= 0i32 { work_w / 3i32 } else { desired_width }
+    let w = clamp_i32(raw_w, 1i32, work_w)
+
+    let right_start = target_frame.right + gap
+    let right_avail = work_area.right - right_start
+    let left_end = target_frame.left - gap
+    let left_avail = left_end - work_area.left
+
+    let x_left = if prefer_right {
+        if right_avail >= w {
+            right_start
+        } else if left_avail >= w {
+            left_end - w
+        } else if right_avail >= left_avail {
+            work_area.right - w
+        } else {
+            work_area.left
+        }
+    } else {
+        if left_avail >= w {
+            left_end - w
+        } else if right_avail >= w {
+            right_start
+        } else if left_avail >= right_avail {
+            work_area.left
+        } else {
+            work_area.right - w
+        }
+    }
+
+    let clamped_l = clamp_i32(x_left, work_area.left, work_area.right - w)
+    let clamped_r = clamped_l + w
+
+    let raw_top = clamp_i32(target_frame.top, work_area.top, work_area.bottom)
+    let raw_bottom = clamp_i32(target_frame.bottom, work_area.top, work_area.bottom)
+    let (clamped_t, clamped_b) = if raw_bottom > raw_top {
+        (raw_top, raw_bottom)
+    } else {
+        (work_area.top, work_area.bottom)
+    }
+
+    win_rect_new(clamped_l, clamped_t, clamped_r, clamped_b)
+}
+
+/// Adjust `desired_visible` to account for invisible DWM drop-shadow borders so that
+/// passing the returned rectangle to `SetWindowPos` aligns the visible extended frame
+/// exactly with `desired_visible`.
+pub fn compensate_dwm_frame_insets(
+    desired_visible: WinRect,
+    window_rect: WinRect,
+    extended_frame: WinRect
+) -> WinRect {
+    let inset_left = extended_frame.left - window_rect.left
+    let inset_top = extended_frame.top - window_rect.top
+    let inset_right = window_rect.right - extended_frame.right
+    let inset_bottom = window_rect.bottom - extended_frame.bottom
+
+    win_rect_new(
+        desired_visible.left - inset_left,
+        desired_visible.top - inset_top,
+        desired_visible.right + inset_right,
+        desired_visible.bottom + inset_bottom
+    )
+}
+
+// ---- OS Wrappers ----
+
+/// Query the visible DWM extended frame bounds for `hwnd`, falling back to `GetWindowRect`.
+pub fn get_extended_frame_bounds(hwnd: u64) -> Option<WinRect> needs { SnapWinApi } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    let ext = win_rect_new(0i32, 0i32, 0i32, 0i32)
+    let hr = SnapWinApi.DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        mut ext,
+        WINRECT_SIZE_BYTES
+    )
+    if hr == 0i32 {
+        return .Some(ext)
+    }
+    let fallback = win_rect_new(0i32, 0i32, 0i32, 0i32)
+    if SnapWinApi.GetWindowRect(hwnd, mut fallback) != 0i32 {
+        return .Some(fallback)
+    }
+    .None
+}
+
+/// Query the work area (`rcWork`) of the monitor nearest to `hwnd`.
+pub fn get_monitor_work_area(hwnd: u64) -> Option<WinRect> needs { SnapWinApi } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    let hmon = SnapWinApi.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if hmon == 0u64 {
+        return .None
+    }
+    let zero = win_rect_new(0i32, 0i32, 0i32, 0i32)
+    let info = MonitorInfo {
+        cb_size: MONITORINFO_SIZE_BYTES,
+        rc_monitor: zero,
+        rc_work: zero,
+        flags: 0u32,
+    }
+    if SnapWinApi.GetMonitorInfoW(hmon, mut info) == 0i32 {
+        return .None
+    }
+    .Some(info.rc_work)
+}
+
+/// Snap `hwnd` so its visible DWM frame aligns with `target`, without stealing Z-order or focus.
+pub fn snap_window_to_rect(hwnd: u64, target: WinRect) -> bool needs { SnapWinApi } {
+    if hwnd == 0u64 {
+        return false
+    }
+    let win_rc = win_rect_new(0i32, 0i32, 0i32, 0i32)
+    let ext_rc = win_rect_new(0i32, 0i32, 0i32, 0i32)
+    let has_win = SnapWinApi.GetWindowRect(hwnd, mut win_rc) != 0i32
+    let has_ext = SnapWinApi.DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        mut ext_rc,
+        WINRECT_SIZE_BYTES
+    ) == 0i32
+
+    let adjusted = if has_win && has_ext {
+        compensate_dwm_frame_insets(target, win_rc, ext_rc)
+    } else {
+        target
+    }
+
+    let w = win_rect_width(adjusted)
+    let h = win_rect_height(adjusted)
+    if w <= 0i32 || h <= 0i32 {
+        return false
+    }
+
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    SnapWinApi.SetWindowPos(hwnd, 0u64, adjusted.left, adjusted.top, w, h, flags) != 0i32
+}

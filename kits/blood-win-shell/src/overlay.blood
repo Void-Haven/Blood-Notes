@@ -1,0 +1,514 @@
+/// Zero-Focus-Steal UI Primitives for `blood_win_shell`.
+///
+/// Implements:
+///   - Direct Win32 FFI (`OverlayWinApi`, non-`@indirect`) with zero focus-stealing APIs.
+///   - Corner pill toast (`ToastOverlayState`) with `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`,
+///     `WDA_EXCLUDEFROMCAPTURE`, and a single one-shot fade timer strictly destroyed on hide/dismiss.
+///   - 6px live mic/capture edge pill indicator (`EdgePillState`) with clean show/hide lifecycle.
+///   - Multi-monitor virtual-desktop physical-pixel region-selection overlay (`VirtualDesktopRect`, `RegionSelectionState`).
+namespace blood_win_shell
+
+// ---- Win32 Extended Window Style Constants ----
+
+pub const WS_EX_TOPMOST: u32     = 0x00000008u32
+pub const WS_EX_TRANSPARENT: u32 = 0x00000020u32
+pub const WS_EX_TOOLWINDOW: u32  = 0x00000080u32
+pub const WS_EX_LAYERED: u32     = 0x00080000u32
+pub const WS_EX_NOACTIVATE: u32  = 0x08000000u32
+
+// ---- Win32 Window Style Constants ----
+
+pub const WS_POPUP: u32 = 0x80000000u32
+
+// ---- Win32 ShowWindow Constants ----
+
+pub const SW_HIDE: i32           = 0i32
+pub const SW_SHOWNOACTIVATE: i32 = 4i32
+
+// ---- Win32 SetWindowPos Constants ----
+
+pub const HWND_TOPMOST: i64    = -1i64
+pub const SWP_NOSIZE: u32      = 0x0001u32
+pub const SWP_NOMOVE: u32      = 0x0002u32
+pub const SWP_NOACTIVATE: u32  = 0x0010u32
+pub const SWP_SHOWWINDOW: u32  = 0x0040u32
+
+// ---- Win32 Layered Window & Display Affinity Constants ----
+
+pub const LWA_ALPHA: u32              = 0x00000002u32
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x00000011u32
+
+// ---- Win32 Virtual Screen System Metrics ----
+
+pub const SM_XVIRTUALSCREEN: i32  = 76i32
+pub const SM_YVIRTUALSCREEN: i32  = 77i32
+pub const SM_CXVIRTUALSCREEN: i32 = 78i32
+pub const SM_CYVIRTUALSCREEN: i32 = 79i32
+
+// ---- Edge Pill Constants ----
+
+pub const EDGE_PILL_THICKNESS_PX: i32 = 6i32
+
+// ---- Win32 Direct FFI (Strictly non-@indirect, zero foreground-stealing APIs) ----
+
+extern service OverlayWinApi {
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: u64,
+        window_name: u64,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64
+    ) -> u64 = "CreateWindowExW"
+
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn ShowWindow(hwnd: u64, cmd_show: i32) -> i32 = "ShowWindow"
+
+    fn SetWindowPos(
+        hwnd: u64,
+        insert_after: i64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32
+    ) -> i32 = "SetWindowPos"
+
+    fn SetLayeredWindowAttributes(
+        hwnd: u64,
+        cr_key: u32,
+        alpha: u8,
+        flags: u32
+    ) -> i32 = "SetLayeredWindowAttributes"
+
+    fn SetWindowDisplayAffinity(hwnd: u64, affinity: u32) -> i32 = "SetWindowDisplayAffinity"
+    fn SetTimer(hwnd: u64, id: u64, elapse_ms: u32, timer_func: u64) -> u64 = "SetTimer"
+    fn KillTimer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn GetSystemMetrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn InvalidateRect(hwnd: u64, rect_ptr: u64, erase: i32) -> i32 = "InvalidateRect"
+}
+
+// ---- Shared Geometry & Style Helpers ----
+
+@derive(Copy)
+pub struct OverlayPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy)
+pub struct OverlayRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+/// Standard zero-focus-steal extended style flags for overlay windows.
+pub fn overlay_ex_style_flags() -> u32 {
+    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+}
+
+/// Click-through variant of the zero-focus-steal extended style flags.
+pub fn overlay_ex_style_flags_clickthrough() -> u32 {
+    overlay_ex_style_flags() | WS_EX_TRANSPARENT
+}
+
+// ---- Corner Pill Toast State Machine ----
+
+@derive(Copy)
+pub struct ToastOverlayState {
+    pub hwnd: u64
+    pub visible: bool
+    pub alpha: u8
+    pub timer_active: bool
+    pub timer_id: u64
+    pub duration_ms: u32
+    pub exclude_from_capture: bool
+    pub ex_style: u32
+}
+
+pub fn toast_state_new(timer_id: u64, duration_ms: u32) -> ToastOverlayState {
+    ToastOverlayState {
+        hwnd: 0u64,
+        visible: false,
+        alpha: 0u8,
+        timer_active: false,
+        timer_id: timer_id,
+        duration_ms: duration_ms,
+        exclude_from_capture: true,
+        ex_style: overlay_ex_style_flags(),
+    }
+}
+
+/// Pure transition: show the corner pill toast and arm its single one-shot fade timer.
+pub fn toast_show(state: ToastOverlayState, duration_ms: u32) -> ToastOverlayState {
+    let eff_ms = if duration_ms == 0u32 { state.duration_ms } else { duration_ms }
+    ToastOverlayState {
+        hwnd: state.hwnd,
+        visible: true,
+        alpha: 255u8,
+        timer_active: true,
+        timer_id: state.timer_id,
+        duration_ms: eff_ms,
+        exclude_from_capture: true,
+        ex_style: overlay_ex_style_flags(),
+    }
+}
+
+/// Pure transition: handle a `WM_TIMER` firing; ignores mismatched timer IDs and disarms on match.
+pub fn toast_on_timer_fire(state: ToastOverlayState, fired_timer_id: u64) -> ToastOverlayState {
+    if !state.timer_active || fired_timer_id != state.timer_id {
+        return state
+    }
+    ToastOverlayState {
+        hwnd: state.hwnd,
+        visible: false,
+        alpha: 0u8,
+        timer_active: false,
+        timer_id: state.timer_id,
+        duration_ms: state.duration_ms,
+        exclude_from_capture: state.exclude_from_capture,
+        ex_style: state.ex_style,
+    }
+}
+
+/// Pure transition: hide/dismiss the toast and strictly disarm its one-shot timer.
+pub fn toast_hide(state: ToastOverlayState) -> ToastOverlayState {
+    ToastOverlayState {
+        hwnd: state.hwnd,
+        visible: false,
+        alpha: 0u8,
+        timer_active: false,
+        timer_id: state.timer_id,
+        duration_ms: state.duration_ms,
+        exclude_from_capture: state.exclude_from_capture,
+        ex_style: state.ex_style,
+    }
+}
+
+/// Live Win32 show: applies `WDA_EXCLUDEFROMCAPTURE`, shows without activation, and arms one-shot timer.
+pub fn toast_apply_window_show(
+    state: ToastOverlayState,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    duration_ms: u32
+) -> ToastOverlayState needs { OverlayWinApi } {
+    let next = toast_show(state, duration_ms)
+    if next.hwnd != 0u64 {
+        if state.timer_active {
+            let _ = OverlayWinApi.KillTimer(next.hwnd, next.timer_id)
+        }
+        let _ = OverlayWinApi.SetWindowDisplayAffinity(next.hwnd, WDA_EXCLUDEFROMCAPTURE)
+        let _ = OverlayWinApi.SetLayeredWindowAttributes(next.hwnd, 0u32, next.alpha, LWA_ALPHA)
+        let _ = OverlayWinApi.SetWindowPos(
+            next.hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        )
+        let _ = OverlayWinApi.ShowWindow(next.hwnd, SW_SHOWNOACTIVATE)
+        let _ = OverlayWinApi.SetTimer(next.hwnd, next.timer_id, next.duration_ms, 0u64)
+        let _ = OverlayWinApi.InvalidateRect(next.hwnd, 0u64, 1i32)
+    }
+    next
+}
+
+/// Live Win32 hide: strictly destroys the one-shot timer (`KillTimer`) and hides the window.
+pub fn toast_apply_window_hide(state: ToastOverlayState) -> ToastOverlayState needs { OverlayWinApi } {
+    if state.hwnd != 0u64 {
+        if state.timer_active {
+            let _ = OverlayWinApi.KillTimer(state.hwnd, state.timer_id)
+        }
+        let _ = OverlayWinApi.ShowWindow(state.hwnd, SW_HIDE)
+    }
+    toast_hide(state)
+}
+
+// ---- 6px Live Mic / Capture Edge Pill Indicator ----
+
+@derive(Copy)
+pub struct EdgePillState {
+    pub hwnd: u64
+    pub active: bool
+    pub visible: bool
+    pub thickness_px: i32
+    pub exclude_from_capture: bool
+    pub ex_style: u32
+}
+
+pub fn edge_pill_state_new() -> EdgePillState {
+    EdgePillState {
+        hwnd: 0u64,
+        active: false,
+        visible: false,
+        thickness_px: EDGE_PILL_THICKNESS_PX,
+        exclude_from_capture: true,
+        ex_style: overlay_ex_style_flags_clickthrough(),
+    }
+}
+
+/// Pure transition: toggle the 6px live mic/capture edge pill on or off.
+pub fn edge_pill_set_active(state: EdgePillState, active: bool) -> EdgePillState {
+    EdgePillState {
+        hwnd: state.hwnd,
+        active: active,
+        visible: active,
+        thickness_px: state.thickness_px,
+        exclude_from_capture: state.exclude_from_capture,
+        ex_style: state.ex_style,
+    }
+}
+
+/// Pure geometry: compute the top-edge 6px pill rectangle for a monitor in physical pixels.
+pub fn edge_pill_compute_rect(
+    monitor_left: i32,
+    monitor_top: i32,
+    monitor_width: i32,
+    thickness_px: i32
+) -> OverlayRect {
+    let eff_w = if monitor_width < 0i32 { 0i32 } else { monitor_width }
+    let eff_h = if thickness_px <= 0i32 { EDGE_PILL_THICKNESS_PX } else { thickness_px }
+    OverlayRect {
+        left: monitor_left,
+        top: monitor_top,
+        right: monitor_left + eff_w,
+        bottom: monitor_top + eff_h,
+    }
+}
+
+/// Live Win32 show/hide for the 6px edge pill (zero timers, zero activation).
+pub fn edge_pill_apply_window(
+    state: EdgePillState,
+    rect: OverlayRect
+) -> bool needs { OverlayWinApi } {
+    if state.hwnd == 0u64 {
+        return false
+    }
+    if state.visible {
+        let _ = OverlayWinApi.SetWindowDisplayAffinity(state.hwnd, WDA_EXCLUDEFROMCAPTURE)
+        let _ = OverlayWinApi.SetWindowPos(
+            state.hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        )
+        let _ = OverlayWinApi.ShowWindow(state.hwnd, SW_SHOWNOACTIVATE)
+        let _ = OverlayWinApi.InvalidateRect(state.hwnd, 0u64, 1i32)
+    } else {
+        let _ = OverlayWinApi.ShowWindow(state.hwnd, SW_HIDE)
+    }
+    true
+}
+
+// ---- Multi-Monitor Virtual-Desktop Region-Selection Overlay ----
+
+@derive(Copy)
+pub struct VirtualDesktopRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy)
+pub struct RegionSelectionState {
+    pub hwnd: u64
+    pub active: bool
+    pub dragging: bool
+    pub desktop: VirtualDesktopRect
+    pub anchor_x: i32
+    pub anchor_y: i32
+    pub current_x: i32
+    pub current_y: i32
+}
+
+pub fn virtual_desktop_rect(x: i32, y: i32, width: i32, height: i32) -> VirtualDesktopRect {
+    VirtualDesktopRect {
+        x: x,
+        y: y,
+        width: if width < 0i32 { 0i32 } else { width },
+        height: if height < 0i32 { 0i32 } else { height },
+    }
+}
+
+/// Query the physical-pixel virtual desktop spanning all monitors via `GetSystemMetrics`.
+pub fn query_virtual_desktop_rect() -> VirtualDesktopRect needs { OverlayWinApi } {
+    let x = OverlayWinApi.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    let y = OverlayWinApi.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    let w = OverlayWinApi.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+    let h = OverlayWinApi.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    virtual_desktop_rect(x, y, w, h)
+}
+
+/// Clamp a point to the inclusive physical-pixel bounds of the virtual desktop
+/// (handles negative multi-monitor origins cleanly).
+pub fn clamp_point_to_virtual_desktop(
+    desktop: VirtualDesktopRect,
+    x: i32,
+    y: i32
+) -> OverlayPoint {
+    let max_x = if desktop.width > 0i32 { desktop.x + desktop.width - 1i32 } else { desktop.x }
+    let max_y = if desktop.height > 0i32 { desktop.y + desktop.height - 1i32 } else { desktop.y }
+    let cx = if x < desktop.x {
+        desktop.x
+    } else if x > max_x {
+        max_x
+    } else {
+        x
+    }
+    let cy = if y < desktop.y {
+        desktop.y
+    } else if y > max_y {
+        max_y
+    } else {
+        y
+    }
+    OverlayPoint { x: cx, y: cy }
+}
+
+/// Normalize two drag endpoints into a canonical `{ left <= right, top <= bottom }` rectangle,
+/// handling negative multi-monitor coordinates and reversed drag directions.
+pub fn normalize_selection_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> OverlayRect {
+    let left = if x0 <= x1 { x0 } else { x1 }
+    let right = if x0 <= x1 { x1 } else { x0 }
+    let top = if y0 <= y1 { y0 } else { y1 }
+    let bottom = if y0 <= y1 { y1 } else { y0 }
+    OverlayRect {
+        left: left,
+        top: top,
+        right: right,
+        bottom: bottom,
+    }
+}
+
+pub fn region_selection_new(desktop: VirtualDesktopRect) -> RegionSelectionState {
+    RegionSelectionState {
+        hwnd: 0u64,
+        active: false,
+        dragging: false,
+        desktop: desktop,
+        anchor_x: desktop.x,
+        anchor_y: desktop.y,
+        current_x: desktop.x,
+        current_y: desktop.y,
+    }
+}
+
+pub fn region_selection_begin(
+    state: RegionSelectionState,
+    x: i32,
+    y: i32
+) -> RegionSelectionState {
+    let pt = clamp_point_to_virtual_desktop(state.desktop, x, y)
+    RegionSelectionState {
+        hwnd: state.hwnd,
+        active: true,
+        dragging: true,
+        desktop: state.desktop,
+        anchor_x: pt.x,
+        anchor_y: pt.y,
+        current_x: pt.x,
+        current_y: pt.y,
+    }
+}
+
+pub fn region_selection_update(
+    state: RegionSelectionState,
+    x: i32,
+    y: i32
+) -> RegionSelectionState {
+    if !state.dragging {
+        return state
+    }
+    let pt = clamp_point_to_virtual_desktop(state.desktop, x, y)
+    RegionSelectionState {
+        hwnd: state.hwnd,
+        active: state.active,
+        dragging: true,
+        desktop: state.desktop,
+        anchor_x: state.anchor_x,
+        anchor_y: state.anchor_y,
+        current_x: pt.x,
+        current_y: pt.y,
+    }
+}
+
+pub fn region_selection_commit(state: RegionSelectionState) -> OverlayRect {
+    normalize_selection_rect(state.anchor_x, state.anchor_y, state.current_x, state.current_y)
+}
+
+pub fn region_selection_cancel(state: RegionSelectionState) -> RegionSelectionState {
+    RegionSelectionState {
+        hwnd: state.hwnd,
+        active: false,
+        dragging: false,
+        desktop: state.desktop,
+        anchor_x: state.desktop.x,
+        anchor_y: state.desktop.y,
+        current_x: state.desktop.x,
+        current_y: state.desktop.y,
+    }
+}
+
+// ---- Overlay Window Lifecycle Helpers ----
+
+/// Create a zero-focus-steal popup overlay window and exclude it from screen capture.
+pub fn overlay_create_window(
+    class_name_ptr: u64,
+    title_ptr: u64,
+    ex_style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hinstance: u64
+) -> u64 needs { OverlayWinApi } {
+    let hwnd = OverlayWinApi.CreateWindowExW(
+        ex_style,
+        class_name_ptr,
+        title_ptr,
+        WS_POPUP,
+        x,
+        y,
+        w,
+        h,
+        0u64,
+        0u64,
+        hinstance,
+        0u64
+    )
+    if hwnd != 0u64 {
+        let _ = OverlayWinApi.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    }
+    hwnd
+}
+
+/// Destroy an overlay window, strictly killing any active one-shot timer first.
+pub fn overlay_destroy_window(
+    hwnd: u64,
+    timer_active: bool,
+    timer_id: u64
+) -> bool needs { OverlayWinApi } {
+    if hwnd == 0u64 {
+        return false
+    }
+    if timer_active {
+        let _ = OverlayWinApi.KillTimer(hwnd, timer_id)
+    }
+    OverlayWinApi.DestroyWindow(hwnd) != 0i32
+}

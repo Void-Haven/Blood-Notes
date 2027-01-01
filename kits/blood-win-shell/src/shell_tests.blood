@@ -1,0 +1,474 @@
+/// Comprehensive 100% offline/headless unit tests for `blood_win_shell`.
+///
+/// Covers all 4 modules:
+///   1. `hotkeys.blood`: chord parsing/formatting, registry registration, conflict detection,
+///      in-place runtime `rebind` (zero ID leak), dedicated mic kill-switch + `dispatch_hotkey_id`.
+///   2. `overlay.blood`: zero-focus-steal `WS_EX_*` flags, toast one-shot timer lifecycle,
+///      6px edge pill transitions & rect math, multi-monitor negative-coord clamping & selection.
+///   3. `shell_io.blood`: clipboard format names, bounded backoff curve, `@c_symbol` + `CFn.raw()`
+///      `IDropTarget` vtable pointers, and `validate_shell_launch_target` allow/deny rules.
+///   4. `snap.blood`: `compute_snap_rect` (halves/quadrants/center/negative coords),
+///      `compute_docked_beside_rect` (right, fallback left, clamping), DWM frame inset compensation,
+///      and `scale_px_for_dpi` (96, 144, 192, 0/fallback).
+namespace blood_win_shell
+
+// ============================================================================
+// 1. Hotkeys Tests
+// ============================================================================
+
+test "hotkeys_parse_and_format_chord_roundtrip" {
+    // Ctrl+Alt+Shift+Win+NoRepeat + letter
+    match parse_chord("Ctrl+Alt+Shift+Win+NoRepeat+M") {
+        Option.Some(c) => {
+            assert((c.modifiers & MOD_CONTROL) != 0u32)
+            assert((c.modifiers & MOD_ALT) != 0u32)
+            assert((c.modifiers & MOD_SHIFT) != 0u32)
+            assert((c.modifiers & MOD_WIN) != 0u32)
+            assert((c.modifiers & MOD_NOREPEAT) != 0u32)
+            assert(c.vk == 0x4Du32) // 'M'
+            let formatted = format_chord(c)
+            assert(formatted == "Ctrl+Alt+Shift+Win+M")
+            match parse_chord(formatted) {
+                Option.Some(c2) => assert(chord_equals(c, c2)),
+                Option.None => assert(false),
+            }
+        },
+        Option.None => assert(false),
+    }
+
+    // Function keys & case-insensitive aliases with spaces
+    match parse_chord(" control + f9 ") {
+        Option.Some(c) => {
+            assert(c.modifiers == MOD_CONTROL)
+            assert(c.vk == VK_F9)
+            assert(format_chord(c) == "Ctrl+F9")
+        },
+        Option.None => assert(false),
+    }
+
+    match parse_chord("Alt+Shift+Space") {
+        Option.Some(c) => {
+            assert(c.modifiers == (MOD_ALT | MOD_SHIFT))
+            assert(c.vk == VK_SPACE)
+            assert(format_chord(c) == "Alt+Shift+Space")
+        },
+        Option.None => assert(false),
+    }
+
+    // Invalid inputs
+    match parse_chord("") {
+        Option.None => {},
+        Option.Some(_) => assert(false),
+    }
+    match parse_chord("Ctrl+Shift") {
+        Option.None => {},
+        Option.Some(_) => assert(false),
+    }
+    match parse_chord("Ctrl++A") {
+        Option.None => {},
+        Option.Some(_) => assert(false),
+    }
+    match parse_chord("Ctrl+A+B") {
+        Option.None => {},
+        Option.Some(_) => assert(false),
+    }
+    match parse_chord("Ctrl+BogusKey") {
+        Option.None => {},
+        Option.Some(_) => assert(false),
+    }
+}
+
+test "hotkeys_registry_conflict_and_rebind_no_id_leak" {
+    let reg = hotkey_registry_new()
+    assert(active_binding_count(reg) == 0u64)
+
+    let chord_a = hotkey_chord(MOD_CONTROL | MOD_SHIFT, 0x4Eu32) // Ctrl+Shift+N
+    let chord_b = hotkey_chord(MOD_ALT, VK_F8)                 // Alt+F8
+    let chord_c = hotkey_chord(MOD_CONTROL | MOD_ALT, 0x4Bu32) // Ctrl+Alt+K
+
+    // Invalid chord rejected
+    let (st_inv, id_inv) = register_hotkey(mut reg, hotkey_chord(MOD_CONTROL, 0u32), 1u32)
+    assert(st_inv == HotkeyStatus.InvalidChord)
+    assert(id_inv == 0i32)
+
+    // Register first two chords
+    let (st1, id1) = register_hotkey(mut reg, chord_a, 101u32)
+    assert(st1 == HotkeyStatus.Ok)
+    assert(id1 == 1i32)
+
+    let (st2, id2) = register_hotkey(mut reg, chord_b, 102u32)
+    assert(st2 == HotkeyStatus.Ok)
+    assert(id2 == 2i32)
+    assert(active_binding_count(reg) == 2u64)
+
+    // Duplicate chord conflict (even if MOD_NOREPEAT differs)
+    let chord_a_nr = hotkey_chord(MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x4Eu32)
+    assert(has_chord_conflict(reg, chord_a_nr, 0i32))
+    let (st_dup, id_dup) = register_hotkey(mut reg, chord_a_nr, 103u32)
+    assert(st_dup == HotkeyStatus.Conflict)
+    assert(id_dup == 0i32)
+
+    // Rebind id1 to chord_b must conflict with id2
+    assert(rebind(mut reg, id1, chord_b) == HotkeyStatus.Conflict)
+
+    // Runtime rebind id1 -> chord_c in place without leaking IDs
+    let next_id_before = reg.next_id
+    assert(rebind(mut reg, id1, chord_c) == HotkeyStatus.Ok)
+    assert(reg.next_id == next_id_before)
+    assert(active_binding_count(reg) == 2u64)
+
+    // Old chord_a is now free; id1 holds chord_c
+    assert(!has_chord_conflict(reg, chord_a, 0i32))
+    assert(has_chord_conflict(reg, chord_c, 0i32))
+    match find_binding_by_id(reg, id1) {
+        Option.Some(b) => {
+            assert(b.id == id1)
+            assert(b.vk == 0x4Bu32)
+            assert(b.action_id == 101u32)
+        },
+        Option.None => assert(false),
+    }
+
+    // Rebind unknown ID -> NotFound
+    assert(rebind(mut reg, 999i32, chord_a) == HotkeyStatus.NotFound)
+
+    // Unregister id2
+    assert(unregister_hotkey(mut reg, id2) == HotkeyStatus.Ok)
+    assert(active_binding_count(reg) == 1u64)
+    assert(unregister_hotkey(mut reg, id2) == HotkeyStatus.NotFound)
+}
+
+test "hotkeys_mic_kill_switch_and_dispatch" {
+    let reg = hotkey_registry_new()
+    assert(!is_mic_muted(reg))
+
+    let normal_chord = hotkey_chord(MOD_CONTROL, VK_F1)
+    let mic_chord = hotkey_chord(MOD_CONTROL | MOD_SHIFT, 0x4Du32) // Ctrl+Shift+M
+    let mic_chord_2 = hotkey_chord(MOD_ALT | MOD_SHIFT, 0x4Du32)   // Alt+Shift+M
+
+    let (st_n, normal_id) = register_hotkey(mut reg, normal_chord, 10u32)
+    assert(st_n == HotkeyStatus.Ok)
+
+    let (st_m, mic_id) = register_mic_kill_switch(mut reg, mic_chord, 900u32)
+    assert(st_m == HotkeyStatus.Ok)
+    assert(mic_id == reg.mic_kill_switch_id)
+
+    // Re-registering mic kill-switch rebinds in place (same ID)
+    let (st_m2, mic_id2) = register_mic_kill_switch(mut reg, mic_chord_2, 901u32)
+    assert(st_m2 == HotkeyStatus.Ok)
+    assert(mic_id2 == mic_id)
+
+    // Direct toggle
+    assert(toggle_mic_kill_switch(mut reg))
+    assert(is_mic_muted(reg))
+    set_mic_muted(mut reg, false)
+    assert(!is_mic_muted(reg))
+
+    // Dispatch normal hotkey does not toggle mic_muted
+    let d_norm = dispatch_hotkey_id(mut reg, normal_id)
+    assert(d_norm.handled)
+    assert(d_norm.action_id == 10u32)
+    assert(!d_norm.is_mic_kill_switch)
+    assert(!d_norm.mic_muted)
+
+    // Dispatch mic kill-switch toggles mic_muted true -> false
+    let d_mic1 = dispatch_hotkey_id(mut reg, mic_id)
+    assert(d_mic1.handled)
+    assert(d_mic1.action_id == 901u32)
+    assert(d_mic1.is_mic_kill_switch)
+    assert(d_mic1.mic_muted)
+    assert(is_mic_muted(reg))
+
+    let d_mic2 = dispatch_hotkey_id(mut reg, mic_id)
+    assert(d_mic2.handled)
+    assert(!d_mic2.mic_muted)
+    assert(!is_mic_muted(reg))
+
+    // Unknown ID returns handled == false
+    let d_unk = dispatch_hotkey_id(mut reg, 4242i32)
+    assert(!d_unk.handled)
+    assert(d_unk.action_id == 0u32)
+}
+
+// ============================================================================
+// 2. Overlay Tests
+// ============================================================================
+
+test "overlay_ex_style_flags_zero_focus_steal" {
+    let flags = overlay_ex_style_flags()
+    assert((flags & WS_EX_TOPMOST) != 0u32)
+    assert((flags & WS_EX_TOOLWINDOW) != 0u32)
+    assert((flags & WS_EX_NOACTIVATE) != 0u32)
+    assert((flags & WS_EX_LAYERED) != 0u32)
+
+    let ct_flags = overlay_ex_style_flags_clickthrough()
+    assert((ct_flags & WS_EX_TRANSPARENT) != 0u32)
+    assert((ct_flags & flags) == flags)
+}
+
+test "overlay_toast_one_shot_timer_lifecycle" {
+    let s0 = toast_state_new(77u64, 1500u32)
+    assert(!s0.visible)
+    assert(!s0.timer_active)
+    assert(s0.exclude_from_capture)
+    assert(s0.ex_style == overlay_ex_style_flags())
+
+    // Show arms the single one-shot timer
+    let s1 = toast_show(s0, 2000u32)
+    assert(s1.visible)
+    assert(s1.alpha == 255u8)
+    assert(s1.timer_active)
+    assert(s1.duration_ms == 2000u32)
+
+    // Mismatched timer ID is ignored
+    let s1_ign = toast_on_timer_fire(s1, 99u64)
+    assert(s1_ign.visible)
+    assert(s1_ign.timer_active)
+
+    // Matching timer ID hides toast and disarms timer
+    let s2 = toast_on_timer_fire(s1, 77u64)
+    assert(!s2.visible)
+    assert(s2.alpha == 0u8)
+    assert(!s2.timer_active)
+
+    // Show again with 0 duration (keeps previous duration), then explicit toast_hide destroys timer
+    let s3 = toast_show(s2, 0u32)
+    assert(s3.visible)
+    assert(s3.timer_active)
+    assert(s3.duration_ms == 2000u32)
+
+    let s4 = toast_hide(s3)
+    assert(!s4.visible)
+    assert(s4.alpha == 0u8)
+    assert(!s4.timer_active)
+}
+
+test "overlay_edge_pill_6px_and_rect" {
+    assert(EDGE_PILL_THICKNESS_PX == 6i32)
+
+    let p0 = edge_pill_state_new()
+    assert(!p0.active)
+    assert(!p0.visible)
+    assert(p0.thickness_px == 6i32)
+    assert(p0.exclude_from_capture)
+
+    let p1 = edge_pill_set_active(p0, true)
+    assert(p1.active)
+    assert(p1.visible)
+
+    let p2 = edge_pill_set_active(p1, false)
+    assert(!p2.active)
+    assert(!p2.visible)
+
+    // Rect on a secondary monitor at negative X origin
+    let r = edge_pill_compute_rect(-1920i32, 0i32, 1920i32, EDGE_PILL_THICKNESS_PX)
+    assert(r.left == -1920i32)
+    assert(r.top == 0i32)
+    assert(r.right == 0i32)
+    assert(r.bottom == 6i32)
+
+    // Non-positive thickness falls back to EDGE_PILL_THICKNESS_PX (6)
+    let r_fb = edge_pill_compute_rect(100i32, 200i32, 800i32, 0i32)
+    assert(r_fb.bottom - r_fb.top == 6i32)
+}
+
+test "overlay_virtual_desktop_clamping_and_reversed_drag" {
+    // Dual-monitor virtual desktop spanning [-1920..1920) x [-200..1080)
+    let vd = virtual_desktop_rect(-1920i32, -200i32, 3840i32, 1280i32)
+
+    let pt_min = clamp_point_to_virtual_desktop(vd, -5000i32, -999i32)
+    assert(pt_min.x == -1920i32)
+    assert(pt_min.y == -200i32)
+
+    let pt_max = clamp_point_to_virtual_desktop(vd, 9999i32, 9999i32)
+    assert(pt_max.x == 1919i32)
+    assert(pt_max.y == 1079i32)
+
+    // Reversed drag across negative multi-monitor coordinates
+    let norm = normalize_selection_rect(-100i32, 400i32, -1500i32, -50i32)
+    assert(norm.left == -1500i32)
+    assert(norm.top == -50i32)
+    assert(norm.right == -100i32)
+    assert(norm.bottom == 400i32)
+
+    // Region selection state machine
+    let sel0 = region_selection_new(vd)
+    assert(!sel0.active)
+    let sel1 = region_selection_begin(sel0, -100i32, 300i32)
+    assert(sel1.active)
+    assert(sel1.dragging)
+    let sel2 = region_selection_update(sel1, -2500i32, -500i32)
+    let committed = region_selection_commit(sel2)
+    assert(committed.left == -1920i32)
+    assert(committed.top == -200i32)
+    assert(committed.right == -100i32)
+    assert(committed.bottom == 300i32)
+
+    let sel3 = region_selection_cancel(sel2)
+    assert(!sel3.active)
+    assert(!sel3.dragging)
+}
+
+// ============================================================================
+// 3. Shell IO Tests
+// ============================================================================
+
+test "shell_io_clipboard_format_names_and_backoff" {
+    assert(clipboard_format_name(ClipboardFormatKind.UnicodeText) == "CF_UNICODETEXT")
+    assert(clipboard_format_name(ClipboardFormatKind.DibV5) == "CF_DIBV5")
+    assert(clipboard_format_name(ClipboardFormatKind.HDrop) == "CF_HDROP")
+    assert(clipboard_format_name(ClipboardFormatKind.Png) == "PNG")
+    assert(clipboard_format_name(ClipboardFormatKind.Unknown) == "UNKNOWN")
+
+    assert(clipboard_backoff_ms(0u32) == 5u32)
+    assert(clipboard_backoff_ms(1u32) == 10u32)
+    assert(clipboard_backoff_ms(2u32) == 20u32)
+    assert(clipboard_backoff_ms(3u32) == 40u32)
+    assert(clipboard_backoff_ms(4u32) == 80u32)
+    assert(clipboard_backoff_ms(5u32) == 160u32)
+    assert(clipboard_backoff_ms(12u32) == 160u32)
+}
+
+test "shell_io_drop_target_vtbl_ptrs_non_zero" {
+    provide { DropTargetSyms } {
+        let vtbl = drop_target_vtbl_ptrs()
+        assert(vtbl.qi != 0u64)
+        assert(vtbl.addref != 0u64)
+        assert(vtbl.release != 0u64)
+        assert(vtbl.drag_enter != 0u64)
+        assert(vtbl.drag_over != 0u64)
+        assert(vtbl.drag_leave != 0u64)
+        assert(vtbl.drop != 0u64)
+    }
+}
+
+test "shell_io_validate_shell_launch_target" {
+    // Allowed targets
+    assert(validate_shell_launch_target("https://example.com/notes"))
+    assert(validate_shell_launch_target("HTTP://example.com"))
+    assert(validate_shell_launch_target("file:///C:/Users/demo/note.md"))
+    assert(validate_shell_launch_target("C:/notes/todo.txt"))
+    assert(validate_shell_launch_target("docs/readme.md"))
+
+    // Rejected: empty, bare schemes, dangerous schemes
+    assert(!validate_shell_launch_target(""))
+    assert(!validate_shell_launch_target("https://"))
+    assert(!validate_shell_launch_target("javascript:alert(1)"))
+    assert(!validate_shell_launch_target("cmd:whoami"))
+    assert(!validate_shell_launch_target("vbscript:msgbox(1)"))
+
+    // Rejected: embedded NUL byte
+    let nul_bytes = Vec.with_capacity<u8>(4u64)
+    nul_bytes.push(97u8) // 'a'
+    nul_bytes.push(0u8)  // NUL
+    nul_bytes.push(98u8) // 'b'
+    let nul_str = try {
+        std.text.from_utf8_slice(nul_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            assert(false)
+            "malformed"
+        }
+    }
+    assert(!validate_shell_launch_target(nul_str))
+
+    // Rejected: ASCII control character (0x0A newline)
+    let ctrl_bytes = Vec.with_capacity<u8>(4u64)
+    ctrl_bytes.push(97u8) // 'a'
+    ctrl_bytes.push(10u8) // LF
+    ctrl_bytes.push(98u8) // 'b'
+    let ctrl_str = try {
+        std.text.from_utf8_slice(ctrl_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            assert(false)
+            "malformed"
+        }
+    }
+    assert(!validate_shell_launch_target(ctrl_str))
+}
+
+// ============================================================================
+// 4. Window Snapping Tests
+// ============================================================================
+
+test "snap_compute_snap_rect_layouts_and_negative_work_area" {
+    let work = win_rect_new(0i32, 0i32, 1920i32, 1040i32)
+
+    let left = compute_snap_rect(work, SnapLayout.LeftHalf, 0i32)
+    assert(left == win_rect_new(0i32, 0i32, 960i32, 1040i32))
+
+    let right = compute_snap_rect(work, SnapLayout.RightHalf, 0i32)
+    assert(right == win_rect_new(960i32, 0i32, 1920i32, 1040i32))
+
+    let tl = compute_snap_rect(work, SnapLayout.TopLeft, 0i32)
+    assert(tl == win_rect_new(0i32, 0i32, 960i32, 520i32))
+
+    let tr = compute_snap_rect(work, SnapLayout.TopRight, 0i32)
+    assert(tr == win_rect_new(960i32, 0i32, 1920i32, 520i32))
+
+    let bl = compute_snap_rect(work, SnapLayout.BottomLeft, 0i32)
+    assert(bl == win_rect_new(0i32, 520i32, 960i32, 1040i32))
+
+    let br = compute_snap_rect(work, SnapLayout.BottomRight, 0i32)
+    assert(br == win_rect_new(960i32, 520i32, 1920i32, 1040i32))
+
+    let center = compute_snap_rect(work, SnapLayout.Center, 0i32)
+    assert(win_rect_width(center) == (1920i32 * 3i32) / 5i32)
+    assert(win_rect_height(center) == (1040i32 * 7i32) / 10i32)
+    assert(center.left > work.left && center.right < work.right)
+
+    // Negative multi-monitor work area with 10px margin
+    let neg_work = win_rect_new(-1920i32, -100i32, 0i32, 980i32)
+    let neg_left = compute_snap_rect(neg_work, SnapLayout.LeftHalf, 10i32)
+    assert(neg_left.left == -1910i32)
+    assert(neg_left.top == -90i32)
+    assert(neg_left.right == -960i32)
+    assert(neg_left.bottom == 970i32)
+}
+
+test "snap_compute_docked_beside_rect_fallback_and_clamping" {
+    let work = win_rect_new(0i32, 0i32, 1920i32, 1040i32)
+
+    // Dock right when space is available
+    let target_l = win_rect_new(100i32, 50i32, 900i32, 950i32)
+    let docked_r = compute_docked_beside_rect(work, target_l, 400i32, true, 8i32)
+    assert(docked_r == win_rect_new(908i32, 50i32, 1308i32, 950i32))
+
+    // Prefer right, but target is flush right -> falls back to left
+    let target_r = win_rect_new(1100i32, 50i32, 1900i32, 950i32)
+    let docked_fb_l = compute_docked_beside_rect(work, target_r, 400i32, true, 8i32)
+    assert(docked_fb_l == win_rect_new(692i32, 50i32, 1092i32, 950i32))
+
+    // Constrained on both sides -> strictly clamped within work_area
+    let target_wide = win_rect_new(100i32, -50i32, 1820i32, 1200i32)
+    let docked_clamped = compute_docked_beside_rect(work, target_wide, 500i32, true, 8i32)
+    assert(docked_clamped.left >= work.left)
+    assert(docked_clamped.right <= work.right)
+    assert(docked_clamped.top >= work.top)
+    assert(docked_clamped.bottom <= work.bottom)
+    assert(win_rect_width(docked_clamped) == 500i32)
+}
+
+test "snap_compensate_dwm_frame_insets" {
+    // Typical Win10/11 7px left/right/bottom invisible drop-shadow border
+    let win_rc = win_rect_new(93i32, 50i32, 907i32, 857i32)
+    let ext_rc = win_rect_new(100i32, 50i32, 900i32, 850i32)
+    let desired = win_rect_new(0i32, 0i32, 960i32, 1040i32)
+
+    let compensated = compensate_dwm_frame_insets(desired, win_rc, ext_rc)
+    assert(compensated == win_rect_new(-7i32, 0i32, 967i32, 1047i32))
+}
+
+test "snap_scale_px_for_dpi" {
+    assert(scale_px_for_dpi(100i32, 96u32) == 100i32)
+    assert(scale_px_for_dpi(100i32, 144u32) == 150i32)
+    assert(scale_px_for_dpi(100i32, 192u32) == 200i32)
+
+    // 0 and below-96 DPI fall back to 96 DPI
+    assert(scale_px_for_dpi(100i32, 0u32) == 100i32)
+    assert(scale_px_for_dpi(100i32, 48u32) == 100i32)
+
+    // Negative pixel values scale symmetrically
+    assert(scale_px_for_dpi(-100i32, 144u32) == -150i32)
+}
