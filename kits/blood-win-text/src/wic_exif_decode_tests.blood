@@ -126,8 +126,10 @@ test "per_card_bgra_cache_lru" {
     }
     assert(cache.misses == 1u64)
 
-    // Replace "a.png" in place
+    // Replace "a.png" in place (must not drift used_bytes or trigger eviction)
     assert(per_card_bgra_put(mut cache, "a.png", 2i32, 2i32, make_solid_bgra(4u64, 9u8)))
+    assert(cache.used_bytes == 32u64)
+    assert(cache.evictions == 1u64)
     match per_card_bgra_find_index(mut cache, "a.png") {
         .Some(idx) => { assert(cache.entries[idx].bgra[0u64] == 9u8) }
         .None => { assert(false) }
@@ -137,6 +139,23 @@ test "per_card_bgra_cache_lru" {
     assert(per_card_bgra_remove(mut cache, "c.png"))
     assert(!per_card_bgra_remove(mut cache, "missing.png"))
     assert(cache.used_bytes == 16u64)
+    assert(cache.entries.len() == 1u64)
+
+    // Remove "a.png" and verify double-remove returns false without underflow
+    assert(per_card_bgra_remove(mut cache, "a.png"))
+    assert(!per_card_bgra_remove(mut cache, "a.png"))
+    assert(cache.used_bytes == 0u64)
+    assert(cache.entries.len() == 0u64)
+
+    // Multi-entry LRU eviction: fill with two 16-byte entries, then insert one 32-byte entry
+    assert(per_card_bgra_put(mut cache, "d.png", 2i32, 2i32, make_solid_bgra(4u64, 4u8)))
+    assert(per_card_bgra_put(mut cache, "e.png", 2i32, 2i32, make_solid_bgra(4u64, 5u8)))
+    assert(cache.used_bytes == 32u64)
+    assert(per_card_bgra_put(mut cache, "big.png", 4i32, 2i32, make_solid_bgra(8u64, 7u8)))
+    assert(cache.evictions == 3u64)
+    assert(cache.used_bytes == 32u64)
+    assert(cache.entries.len() == 1u64)
+    assert(cache.entries[0u64].key == "big.png")
 }
 
 fn push_be_u32(mut out: Vec<u8>, v: u32) {

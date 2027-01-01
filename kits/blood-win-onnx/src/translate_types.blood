@@ -1,0 +1,130 @@
+/// Pure Blood 0.0.26 3-tier free cancellable HTTPS translation chain —
+/// shared types, constants, cancel state, and WinHTTP/Kernel32 FFI bindings.
+/// Zero dependency on Blood Suite.
+namespace blood_win_onnx
+
+pub const TRANSLATE_DEFAULT_SOURCE: str = "es"
+pub const TRANSLATE_DEFAULT_TARGET: str = "en"
+pub const TRANSLATE_HOST_GTX: str = "translate.googleapis.com"
+pub const TRANSLATE_HOST_CLIENTS5: str = "clients5.google.com"
+pub const TRANSLATE_HOST_MYMEMORY: str = "api.mymemory.translated.net"
+pub const TRANSLATE_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0u32
+const WINHTTP_FLAG_SECURE: u32 = 0x00800000u32
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19u32
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000u32
+const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443u16
+
+// ---------------------------------------------------------------------------
+// Private WinHTTP & Kernel32 FFI bindings
+// ---------------------------------------------------------------------------
+
+extern service TranslateWinHttp {
+    fn WinHttpOpen(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn WinHttpSetTimeouts(h: u64, resolve: i32, conn: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts";
+    fn WinHttpConnect(sess: u64, @ptr host: [u16], port: u16, res: u32) -> u64 = "WinHttpConnect";
+    fn WinHttpOpenRequest(conn: u64, @ptr verb: [u16], @ptr path: [u16], ver: u64, ref: u64, acc: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn WinHttpSendRequest(req: u64, @ptr hdr: [u16], hdr_len: u32, @ptr body: [u8], body_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest";
+    fn WinHttpReceiveResponse(req: u64, res: u64) -> i32 = "WinHttpReceiveResponse";
+    fn WinHttpQueryHeaders(req: u64, info: u32, name: u64, mut buf: u32, mut buf_len: u32, idx: u64) -> i32 = "WinHttpQueryHeaders";
+    fn WinHttpQueryDataAvailable(req: u64, mut avail: u32) -> i32 = "WinHttpQueryDataAvailable";
+    fn WinHttpReadData(req: u64, @ptr mut buf: [u8], to_read: u32, mut read_out: u32) -> i32 = "WinHttpReadData";
+    fn WinHttpCloseHandle(h: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+extern service TranslateKernel32 {
+    fn Sleep(ms: u32) = "Sleep";
+}
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum TranslateProvider {
+    GoogleGtx,
+    GoogleClients5,
+    MyMemory,
+}
+
+pub fn translate_provider_name(p: TranslateProvider) -> str {
+    match p {
+        TranslateProvider.GoogleGtx => "google_gtx",
+        TranslateProvider.GoogleClients5 => "google_clients5",
+        TranslateProvider.MyMemory => "mymemory",
+    }
+}
+
+pub struct TranslateConfig {
+    pub source_lang: str,
+    pub target_lang: str,
+    pub resolve_timeout_ms: i32,
+    pub connect_timeout_ms: i32,
+    pub send_timeout_ms: i32,
+    pub receive_timeout_ms: i32,
+    pub max_retries_per_provider: u32,
+    pub base_backoff_ms: u32,
+    pub max_backoff_ms: u32,
+}
+
+pub fn translate_config_default() -> TranslateConfig {
+    TranslateConfig {
+        source_lang: TRANSLATE_DEFAULT_SOURCE,
+        target_lang: TRANSLATE_DEFAULT_TARGET,
+        resolve_timeout_ms: 3000i32,
+        connect_timeout_ms: 4000i32,
+        send_timeout_ms: 5000i32,
+        receive_timeout_ms: 8000i32,
+        max_retries_per_provider: 2u32,
+        base_backoff_ms: 150u32,
+        max_backoff_ms: 1200u32,
+    }
+}
+
+pub struct TranslateHttpResponse {
+    pub ok: bool,
+    pub status: u32,
+    pub body: str,
+    pub error: str,
+}
+
+pub struct TranslateRequest {
+    pub provider: TranslateProvider,
+    pub host: str,
+    pub path: str,
+    pub source_lang: str,
+    pub target_lang: str,
+}
+
+pub struct TranslateResult {
+    pub text: str,
+    pub provider: TranslateProvider,
+    pub from_cache: bool,
+    pub attempts: u32,
+    pub http_status: u32,
+}
+
+pub struct TranslateError {
+    pub cancelled: bool,
+    pub message: str,
+    pub attempts: u32,
+    pub last_status: u32,
+}
+
+@derive(Copy)
+pub struct CancelToken {
+    pub cancelled: bool,
+}
+
+pub fn cancel_token_new() -> CancelToken {
+    CancelToken { cancelled: false }
+}
+
+pub fn cancel_token_cancel(mut tok: CancelToken) {
+    tok.cancelled = true
+}
+
+pub fn cancel_token_is_cancelled(tok: CancelToken) -> bool {
+    tok.cancelled
+}

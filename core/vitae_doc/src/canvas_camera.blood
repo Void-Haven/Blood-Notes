@@ -1,0 +1,105 @@
+namespace vitae_doc
+
+pub const CANVAS_SCHEMA_VERSION: u32 = 2u32
+pub const CANVAS_SIDECAR_ENTRY: str = "canvas.json"
+
+pub const CANVAS_ZOOM_MIN: f64 = 0.25
+pub const CANVAS_ZOOM_MAX: f64 = 3.0
+
+pub const DEFAULT_SCREENSHOT_W: f64 = 560.0
+pub const DEFAULT_SCREENSHOT_H: f64 = 315.0
+pub const DEFAULT_TEXT_CARD_W: f64 = 320.0
+pub const DEFAULT_TEXT_CARD_H: f64 = 120.0
+pub const DEFAULT_FLOW_NODE_W: f64 = 180.0
+pub const DEFAULT_FLOW_NODE_H: f64 = 72.0
+
+pub const CARD_MIN_W: f64 = 96.0
+pub const CARD_MIN_H: f64 = 48.0
+
+pub const DELETE_BTN_SIZE: f64 = 22.0
+pub const RESIZE_GRIP_SIZE: f64 = 18.0
+pub const CONNECTOR_HIT_RADIUS: f64 = 8.0
+
+@derive(Copy, std.Json)
+pub struct CanvasCamera {
+    pub cam_x: f64
+    pub cam_y: f64
+    pub zoom: f64
+}
+
+pub fn canvas_camera_default() -> CanvasCamera {
+    CanvasCamera {
+        cam_x: 0.0,
+        cam_y: 0.0,
+        zoom: 1.0,
+    }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+pub fn sqrt_f64(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
+    }
+    let x = if v >= 1.0 { v } else { 1.0 }
+    for _i in 0u64..16u64 {
+        x = 0.5 * (x + v / x)
+    }
+    x
+}
+
+pub fn screen_to_world(cam: CanvasCamera, sx: f64, sy: f64, origin_x: f64, origin_y: f64) -> (f64, f64) {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let wx = (sx - origin_x) / z + cam.cam_x
+    let wy = (sy - origin_y) / z + cam.cam_y
+    (wx, wy)
+}
+
+pub fn world_to_screen(cam: CanvasCamera, wx: f64, wy: f64, origin_x: f64, origin_y: f64) -> (f64, f64) {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let sx = (wx - cam.cam_x) * z + origin_x
+    let sy = (wy - cam.cam_y) * z + origin_y
+    (sx, sy)
+}
+
+pub fn camera_zoom_at_cursor(
+    cam: CanvasCamera,
+    factor: f64,
+    cursor_sx: f64,
+    cursor_sy: f64,
+    origin_x: f64,
+    origin_y: f64,
+) -> CanvasCamera {
+    let (anchor_wx, anchor_wy) = screen_to_world(cam, cursor_sx, cursor_sy, origin_x, origin_y)
+    let old_z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let safe_factor = if factor > 0.0 { factor } else { 1.0 }
+    let new_z = clamp_f64(old_z * safe_factor, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let new_cam_x = anchor_wx - (cursor_sx - origin_x) / new_z
+    let new_cam_y = anchor_wy - (cursor_sy - origin_y) / new_z
+    CanvasCamera {
+        cam_x: new_cam_x,
+        cam_y: new_cam_y,
+        zoom: new_z,
+    }
+}
+
+pub fn camera_pan_by_screen_delta(cam: CanvasCamera, dx_px: f64, dy_px: f64) -> CanvasCamera {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    CanvasCamera {
+        cam_x: cam.cam_x - dx_px / z,
+        cam_y: cam.cam_y - dy_px / z,
+        zoom: z,
+    }
+}

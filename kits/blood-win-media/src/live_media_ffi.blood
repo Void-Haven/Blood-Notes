@@ -1,0 +1,331 @@
+namespace blood_win_media
+
+// ============================================================================
+// Live Win64 Media Bridge — FFI Declarations & Shared Helpers (Pure Blood 0.0.26)
+//
+// Strictly separates (Hazard Guard #2):
+//   - LiveMediaComVtbl   : @indirect COM vtable dispatch ONLY
+//   - LiveMediaWinApi    : Direct Win32 / MF / GDI / User32 / Kernel32 ONLY
+//   - LiveMediaThreadSym : @c_symbol thread entrypoints ONLY (Hazard Guard #1)
+//
+// Hazard Guards:
+//   - Single-.exe safe: @export + @c_symbol + CFn.raw() for CreateThread.
+//   - Guard #7593: All pointers/handles validated defensively; no trap signaling.
+//   - Zero @export / @c_fn definitions in this file.
+// ============================================================================
+
+// ---- 1. Constants & Vtable Slots (Windows SDK 10.0.26100.0) ----
+
+pub const LM_VTBL_SINKWRITER_ADD_STREAM: u64 = 3u64
+pub const LM_VTBL_SINKWRITER_SET_INPUT_TYPE: u64 = 4u64
+pub const LM_VTBL_SINKWRITER_BEGIN_WRITING: u64 = 5u64
+pub const LM_VTBL_SINKWRITER_WRITE_SAMPLE: u64 = 6u64
+pub const LM_VTBL_SINKWRITER_FINALIZE: u64 = 11u64
+
+pub const LM_VTBL_SAMPLE_SET_TIME: u64 = 36u64
+pub const LM_VTBL_SAMPLE_SET_DURATION: u64 = 38u64
+pub const LM_VTBL_SAMPLE_ADD_BUFFER: u64 = 42u64
+
+pub const LM_VTBL_MEDIABUFFER_SET_CUR_LEN: u64 = 6u64
+
+pub const LM_VTBL_IMFSR_GET_CURRENT_MEDIA_TYPE: u64 = 6u64
+pub const LM_VTBL_IMFSR_GET_PRES_ATTR: u64 = 12u64
+
+pub const LM_VTBL_IMFATTRIBUTES_GET_UINT64: u64 = 8u64
+
+pub const LM_MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFFFFFFu32
+pub const LM_MF_SOURCE_READERF_ERROR: u32 = 0x00000001u32
+pub const LM_MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x00000002u32
+
+pub const LM_WAIT_OBJECT_0: u32 = 0u32
+pub const LM_WAIT_TIMEOUT: u32 = 258u32
+pub const LM_INFINITE: u32 = 0xFFFFFFFFu32
+
+pub const LM_SRCCOPY: u32 = 0x00CC0020u32
+pub const LM_DIB_RGB_COLORS: u32 = 0u32
+pub const LM_BI_RGB: u32 = 0u32
+pub const LM_SM_CXSCREEN: i32 = 0i32
+pub const LM_SM_CYSCREEN: i32 = 1i32
+
+// ---- 2. @repr(C) Structs ----
+
+@repr(C) @derive(Copy)
+pub struct LmBitmapInfoHeader {
+    pub bi_size: u32
+    pub bi_width: i32
+    pub bi_height: i32
+    pub bi_planes: u16
+    pub bi_bit_count: u16
+    pub bi_compression: u32
+    pub bi_size_image: u32
+    pub bi_x_pels_per_meter: i32
+    pub bi_y_pels_per_meter: i32
+    pub bi_clr_used: u32
+    pub bi_clr_important: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct LmBitmapInfo {
+    pub bmi_header: LmBitmapInfoHeader
+    pub bmi_colors: u32
+}
+
+// ---- 3. Verified GUIDs (Windows SDK 10.0.26100.0) ----
+
+pub fn lm_mf_mt_interlace_mode() -> CaptureGuid {
+    capture_guid(0xe2724bb8u32, 0xe676u16, 0x4806u16, 0xb4u8, 0xb2u8, 0xa8u8, 0xd6u8, 0xefu8, 0xb4u8, 0x4cu8, 0xcdu8)
+}
+
+pub fn lm_mf_mt_avg_bitrate() -> CaptureGuid {
+    capture_guid(0x20332624u32, 0xfb0du16, 0x4d9eu16, 0xbdu8, 0x0du8, 0xcbu8, 0xf6u8, 0x78u8, 0x6cu8, 0x10u8, 0x2eu8)
+}
+
+pub fn lm_mf_mt_default_stride() -> CaptureGuid {
+    capture_guid(0x644b4e48u32, 0x1e02u16, 0x4516u16, 0xb0u8, 0xebu8, 0xc0u8, 0x1cu8, 0xa9u8, 0xd4u8, 0x9au8, 0xc6u8)
+}
+
+pub fn lm_mf_mt_pixel_aspect_ratio() -> CaptureGuid {
+    capture_guid(0xc6376a1eu32, 0x8d0au16, 0x4027u16, 0xbeu8, 0x45u8, 0x6du8, 0x9au8, 0x0au8, 0xd3u8, 0x9bu8, 0xb6u8)
+}
+
+pub fn lm_mf_pd_duration() -> CaptureGuid {
+    capture_guid(0x6c990d33u32, 0xbb8eu16, 0x477au16, 0x85u8, 0x98u8, 0x0du8, 0x5du8, 0x96u8, 0xfcu8, 0xd8u8, 0x8au8)
+}
+
+pub fn lm_mf_source_reader_enable_video_processing() -> CaptureGuid {
+    capture_guid(0xfb394f3du32, 0xccf1u16, 0x42eeu16, 0xbbu8, 0xb3u8, 0xf9u8, 0xb8u8, 0x45u8, 0xd5u8, 0x68u8, 0x1du8)
+}
+
+// ---- 4. Dedicated @indirect COM Vtable Service (NO direct imports!) ----
+
+pub extern service LiveMediaComVtbl {
+    @indirect fn sink_add_stream(
+        fp: u64,
+        obj: u64,
+        target_media_type: u64,
+        mut out_stream_index: u32
+    ) -> i32
+
+    @indirect fn sink_set_input_type(
+        fp: u64,
+        obj: u64,
+        stream_index: u32,
+        input_media_type: u64,
+        encoding_params: u64
+    ) -> i32
+
+    @indirect fn sink_begin_writing(fp: u64, obj: u64) -> i32
+
+    @indirect fn sink_write_sample(
+        fp: u64,
+        obj: u64,
+        stream_index: u32,
+        sample: u64
+    ) -> i32
+
+    @indirect fn sink_finalize(fp: u64, obj: u64) -> i32
+
+    @indirect fn sample_set_time(fp: u64, obj: u64, hns_time: i64) -> i32
+    @indirect fn sample_set_duration(fp: u64, obj: u64, hns_dur: i64) -> i32
+    @indirect fn sample_add_buffer(fp: u64, obj: u64, buffer: u64) -> i32
+
+    @indirect fn buf_set_cur_len(fp: u64, obj: u64, cur_len: u32) -> i32
+
+    @indirect fn sr_get_current_media_type(
+        fp: u64,
+        obj: u64,
+        stream_index: u32,
+        mut out_media_type: u64
+    ) -> i32
+
+    @indirect fn sr_get_pres_attr(
+        fp: u64,
+        obj: u64,
+        stream_index: u32,
+        guid_attr: CaptureGuid,
+        pvar_attr: u64
+    ) -> i32
+
+    @indirect fn attr_get_uint64(
+        fp: u64,
+        obj: u64,
+        guid_key: CaptureGuid,
+        mut out_val: u64
+    ) -> i32
+
+    @indirect fn sr_set_current_position_ptr(
+        fp: u64,
+        obj: u64,
+        guid_time_format_ptr: u64,
+        var_position_ptr: u64
+    ) -> i32
+}
+
+// ---- 5. Dedicated Direct Win32 / MF / GDI / User32 / Kernel32 Service ----
+
+pub extern service LiveMediaWinApi {
+    // mfreadwrite.dll
+    fn mf_create_sink_writer_from_url(
+        url_utf16: u64,
+        byte_stream: u64,
+        attributes: u64,
+        mut out_writer: u64
+    ) -> i32 = "MFCreateSinkWriterFromURL"
+
+    // mfplat.dll
+    fn mf_create_attributes(mut out_attr: u64, initial_size: u32) -> i32 = "MFCreateAttributes"
+    fn mf_create_memory_buffer(max_len: u32, mut out_buf: u64) -> i32 = "MFCreateMemoryBuffer"
+    fn mf_create_sample(mut out_sample: u64) -> i32 = "MFCreateSample"
+
+    // kernel32.dll
+    fn create_thread(
+        sec_attr: u64,
+        stack_size: u64,
+        start_addr: u64,
+        param: u64,
+        creation_flags: u32,
+        mut thread_id: u32
+    ) -> u64 = "CreateThread"
+    fn set_event(ev: u64) -> i32 = "SetEvent"
+    fn reset_event(ev: u64) -> i32 = "ResetEvent"
+    fn wait_for_single_object(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn init_crit_sec(cs: u64) = "InitializeCriticalSection"
+    fn enter_crit_sec(cs: u64) = "EnterCriticalSection"
+    fn leave_crit_sec(cs: u64) = "LeaveCriticalSection"
+    fn del_crit_sec(cs: u64) = "DeleteCriticalSection"
+    fn query_perf_counter(mut out_cnt: i64) -> i32 = "QueryPerformanceCounter"
+    fn query_perf_freq(mut out_freq: i64) -> i32 = "QueryPerformanceFrequency"
+    fn sleep_ms(ms: u32) = "Sleep"
+
+    // user32.dll
+    fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+    fn get_system_metrics(idx: i32) -> i32 = "GetSystemMetrics"
+
+    // gdi32.dll
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
+    fn create_dib_section(
+        hdc: u64,
+        pbmi: u64,
+        usage: u32,
+        mut ppv_bits: u64,
+        section: u64,
+        offset: u32
+    ) -> u64 = "CreateDIBSection"
+    fn select_object(hdc: u64, hgdiobj: u64) -> u64 = "SelectObject"
+    fn delete_object(hobj: u64) -> i32 = "DeleteObject"
+    fn bit_blt(
+        hdc_dst: u64,
+        x_dst: i32,
+        y_dst: i32,
+        w: i32,
+        h: i32,
+        hdc_src: u64,
+        x_src: i32,
+        y_src: i32,
+        rop: u32
+    ) -> i32 = "BitBlt"
+}
+
+// ---- 6. Dedicated @c_symbol Thread Entrypoint Service (Guard #1) ----
+
+pub extern service LiveMediaThreadSym {
+    @c_symbol("bwm_screen_rec_thread")
+    fn screen_rec_thread_sym() -> std.ffi.CFn<fn(u64) -> u32>
+
+    @c_symbol("bwm_video_play_thread")
+    fn video_play_thread_sym() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+// ---- 7. Helper Utilities ----
+
+pub fn lm_pack_u32_pair(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32u64) | lo.to_u64()
+}
+
+pub fn lm_copy_bytes(dst: u64, src: u64, len: u64) needs { std.Unsafe } {
+    if dst == 0u64 || src == 0u64 || len == 0u64 {
+        return
+    }
+    let dp = std.ffi.MutPtr.from_raw<u8>(dst)
+    let sp = std.ffi.Ptr.from_raw<u8>(src)
+    for i in 0u64..len {
+        dp.write_at(i, sp.read_at(i))
+    }
+}
+
+pub fn lm_utf8_to_utf16_heap(s: str) -> u64 needs { CaptureWinApi, std.Unsafe } {
+    let heap = CaptureWinApi.get_process_heap()
+    if heap == 0u64 {
+        return 0u64
+    }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out_units = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            out_units.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x1Fu32) << 6u32) | b1
+            out_units.push(cp.to_u16())
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = bytes[i + 2u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2
+            out_units.push(cp.to_u16())
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = bytes[i + 2u64].to_u32() & 0x3Fu32
+            let b3 = bytes[i + 3u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+            let adj = cp - 0x10000u32
+            out_units.push((0xD800u32 | (adj >> 10u32)).to_u16())
+            out_units.push((0xDC00u32 | (adj & 0x3FFu32)).to_u16())
+            i += 4u64
+        } else {
+            out_units.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out_units.push(0u16)
+    let buf_bytes = out_units.len() * 2u64
+    let ptr = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, buf_bytes)
+    if ptr == 0u64 {
+        return 0u64
+    }
+    let wp = std.ffi.MutPtr.from_raw<u16>(ptr)
+    for k in 0u64..out_units.len() {
+        wp.write_at(k, out_units[k])
+    }
+    ptr
+}
+
+pub fn lm_free_heap(ptr: u64) needs { CaptureWinApi, std.Unsafe } {
+    if ptr == 0u64 {
+        return
+    }
+    let heap = CaptureWinApi.get_process_heap()
+    if heap != 0u64 {
+        let _ = CaptureWinApi.heap_free(heap, 0u32, ptr)
+    }
+}
+
+pub fn lm_qpc_ms() -> u64 needs { LiveMediaWinApi, std.Unsafe } {
+    let freq: i64 = 0i64
+    let cnt: i64 = 0i64
+    if LiveMediaWinApi.query_perf_freq(mut freq) == 0i32 || freq <= 0i64 {
+        return 0u64
+    }
+    if LiveMediaWinApi.query_perf_counter(mut cnt) == 0i32 || cnt <= 0i64 {
+        return 0u64
+    }
+    ((cnt.to_u64() * 1000u64) / freq.to_u64())
+}

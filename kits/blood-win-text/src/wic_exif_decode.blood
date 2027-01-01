@@ -443,13 +443,21 @@ pub fn per_card_bgra_remove(mut cache: PerCardBgraCache, key: str) -> bool {
     while i < n {
         if cache.entries[i].key == key {
             let b = cache.entries[i].byte_size
-            if cache.used_bytes >= b {
-                cache.used_bytes -= b
-            } else {
-                cache.used_bytes = 0u64
+            let removed = try {
+                let _ = cache.entries.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false
             }
-            try { let _ = cache.entries.remove(i)? } catch { _ => {} }
-            return true
+            if removed {
+                if cache.used_bytes >= b {
+                    cache.used_bytes -= b
+                } else {
+                    cache.used_bytes = 0u64
+                }
+                return true
+            }
+            return false
         }
         i += 1u64
     }
@@ -485,12 +493,20 @@ pub fn per_card_bgra_put(
             j += 1u64
         }
         let v_bytes = cache.entries[victim_idx].byte_size
+        let removed = try {
+            let _ = cache.entries.remove(victim_idx)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if !removed {
+            break
+        }
         if cache.used_bytes >= v_bytes {
             cache.used_bytes -= v_bytes
         } else {
             cache.used_bytes = 0u64
         }
-        try { let _ = cache.entries.remove(victim_idx)? } catch { _ => {} }
         cache.evictions += 1u64
     }
 
