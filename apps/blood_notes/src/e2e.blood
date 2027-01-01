@@ -1,0 +1,116 @@
+namespace blood_notes
+
+pub fn run_e2e_self_test() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+    let temp_base = match blood_win_storage.get_env_var("TEMP") {
+        .Some(t) => t
+        .None => match blood_win_storage.get_env_var("LOCALAPPDATA") {
+            .Some(l) => l
+            .None => return 1i32
+        }
+    }
+    let nonce = match blood_win_storage.generate_uuid_v4() {
+        .Ok(u) => u
+        .Err(_) => return 2i32
+    }
+    let vault_dir = "${temp_base}\\blood_notes_e2e_${nonce}"
+    let _vault = match blood_win_storage.new_vault(vault_dir) {
+        .Ok(v) => v
+        .Err(_) => return 3i32
+    }
+
+    let note_path = "${vault_dir}\\note.vitae"
+    let wal_path = "${vault_dir}\\note.wal"
+    let md_path = "${vault_dir}\\note.md"
+
+    let expected_text = "Blood Notes E2E durability check"
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "E2E Note", expected_text)
+    let _ = app_open_file_tab(mut state, note_path, "note.vitae", std.bytes.of_str(expected_text).view_of())
+    let _ = app_next_tab(mut state)
+    state.find.query = "durability"
+    let _ = app_find_matches(mut state)
+    state.find.replacement = "durability"
+    let _ = app_replace_all(mut state)
+    let _ = app_toggle_theme(mut state)
+    let _ = app_toggle_theme(mut state)
+    let _ = app_format_status_bar(state)
+    let sess_blob = app_session_serialize(state)
+    let restored_sess = app_state_new()
+    let _ = app_session_deserialize(mut restored_sess, sess_blob)
+    let _ = app_close_tab(mut state, 1u64)
+
+    // 1. Write initial .vitae archive atomically
+    let entries = Vec.new<vitae_doc.ZipEntryInput>()
+    entries.push(vitae_doc.ZipEntryInput {
+        name: "note.txt",
+        data: std.bytes.of_str(expected_text),
+        compress: false,
+    })
+    let archive_bytes = match vitae_doc.encode_vitae_archive(entries.view_of()) {
+        .Ok(b) => b
+        .Err(_) => return 4i32
+    }
+    match blood_win_storage.atomic_write_file(note_path, archive_bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => return 5i32
+    }
+
+    // 2. Append valid WAL frames + simulated torn-tail crash
+    let wh = blood_win_storage.open_wal_append(wal_path)
+    if wh == blood_win_storage.INVALID_HANDLE_VALUE {
+        return 6i32
+    }
+    match blood_win_storage.append_wal_frame(wh, 1u64, std.bytes.of_str(expected_text).view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            blood_win_storage.close_file(wh)
+            return 7i32
+        }
+    }
+    // Append garbage bytes to simulate a torn tail
+    let garbage = std.bytes.of_str("TORN_TAIL_BYTES")
+    let _ = blood_win_storage.write_all(wh, garbage.view_of())
+    let _ = blood_win_storage.flush_file(wh)
+    blood_win_storage.close_file(wh)
+
+    // 3. Replay WAL and verify 100% identical recovered payload + torn-tail detection
+    let replay = match blood_win_storage.replay_wal_file(wal_path) {
+        .Ok(r) => r
+        .Err(_) => return 8i32
+    }
+    if !replay.had_torn_tail || replay.frames.len() != 1u64 {
+        return 9i32
+    }
+    let recovered = try {
+        std.text.from_utf8_slice(replay.frames[0u64].payload.view_of())?
+    } catch {
+        std.Malformed { .. } => return 10i32
+    }
+    if recovered != expected_text {
+        return 11i32
+    }
+
+    // 4. Atomic save overwrite via ReplaceFileW (target already exists)
+    match blood_win_storage.atomic_write_file(note_path, archive_bytes.view_of()) {
+        .Ok(_) => {}
+        .Err(_) => return 12i32
+    }
+
+    // 5. Export to Markdown via vitae_doc::export_note_to_markdown
+    let md_res = match app_export_active_md(state, "assets") {
+        .Ok(m) => m
+        .Err(_) => return 13i32
+    }
+    match blood_win_storage.atomic_write_text(md_path, md_res.markdown) {
+        .Ok(_) => {}
+        .Err(_) => return 14i32
+    }
+
+    // 6. Clean up temp files (best effort)
+    let _ = blood_win_storage.delete_file(note_path)
+    let _ = blood_win_storage.delete_file(wal_path)
+    let _ = blood_win_storage.delete_file(md_path)
+    let _ = blood_win_storage.WinStorageIo.RemoveDirectoryW(blood_win_storage.utf8_to_utf16_z(vault_dir).view_of())
+
+    0i32
+}

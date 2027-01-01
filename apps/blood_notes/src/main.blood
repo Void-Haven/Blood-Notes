@@ -1,0 +1,44 @@
+namespace blood_notes
+
+// Checks whether the process command line contains `--e2e-self-test`.
+pub fn cli_has_e2e_self_test(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--e2e-self-test" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    // CLI fast-path: run deterministic E2E self-test without opening a GUI window.
+    let args = std.os.args()
+    if cli_has_e2e_self_test(args.view_of()) {
+        let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+            run_e2e_self_test()
+        }
+        return rc.to_u8()
+    }
+
+    provide { BnWin32Ui, BnWndProcSym } {
+        // Single-instance named mutex check (activate existing window if already running).
+        let (is_primary, h_mutex) = try_acquire_app_instance()
+        if !is_primary {
+            return 0u8
+        }
+        defer release_app_instance(h_mutex)
+
+        // Initialize default application state (Night theme by default).
+        let is_dark = true
+        let hwnd = register_and_create_main_window(is_dark)
+        if hwnd == 0u64 {
+            return 1u8
+        }
+
+        // Run clean zero-idle-polling message loop.
+        let _ = run_message_loop()
+        0u8
+    }
+}

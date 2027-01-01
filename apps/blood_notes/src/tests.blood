@@ -1,0 +1,96 @@
+namespace blood_notes
+
+test "tab_lifecycle_and_dirty_tracking" {
+    let state = app_state_new()
+    assert(state.tabs.len() == 0u64)
+
+    let id1 = app_new_vitae_tab(mut state, "Note 1", "hello world")
+    assert(id1 == 1u64)
+    assert(state.tabs.len() == 1u64)
+    assert(state.tabs[0u64].dirty)
+    assert(state.tabs[0u64].is_vitae)
+
+    let raw = std.bytes.of_str("plain line 1\r\nplain line 2")
+    let id2 = match app_open_file_tab(mut state, "notes/a.txt", "a.txt", raw.view_of()) {
+        .Ok(id) => id
+        .Err(_) => 0u64
+    }
+    assert(id2 == 2u64)
+    assert(state.tabs.len() == 2u64)
+    assert(!state.tabs[1u64].dirty)
+    assert(!state.tabs[1u64].is_vitae)
+    assert(state.tabs[1u64].line_ending_label == "CRLF")
+
+    assert(app_next_tab(mut state) == 0u64)
+    assert(app_next_tab(mut state) == 1u64)
+    assert(app_close_tab(mut state, 1u64))
+    assert(state.tabs.len() == 1u64)
+    assert(state.active_tab == 0u64)
+}
+
+test "find_and_replace" {
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "Search", "Foo foo foobar FOO")
+
+    state.find.query = "foo"
+    state.find.case_sensitive = false
+    state.find.whole_word = false
+    assert(app_find_matches(mut state) == 4u64)
+
+    state.find.case_sensitive = true
+    assert(app_find_matches(mut state) == 2u64)
+
+    state.find.whole_word = true
+    assert(app_find_matches(mut state) == 1u64)
+
+    state.find.replacement = "bar"
+    assert(app_replace_all(mut state) == 1u64)
+    assert(vitae_doc.pt_to_str(state.tabs[0u64].doc.active_text) == "Foo bar foobar FOO")
+}
+
+test "theme_toggle_and_status_bar" {
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "ThemeTest", "body")
+
+    assert(state.theme == vitae_doc.ThemeMode.Night)
+    let sb1 = app_format_status_bar(state)
+    assert(sb1.starts_with("ThemeTest* | Vitae | UTF-8 | LF | Night"))
+
+    let t = app_toggle_theme(mut state)
+    assert(t == vitae_doc.ThemeMode.Day)
+    let sb2 = app_format_status_bar(state)
+    assert(sb2.starts_with("ThemeTest* | Vitae | UTF-8 | LF | Day"))
+}
+
+test "session_roundtrip" {
+    let state = app_state_new()
+    state.theme = vitae_doc.ThemeMode.Day
+    state.sidebar.visible = false
+    let _ = app_open_file_tab(mut state, "vault/one.vitae", "one.vitae", std.bytes.of_str("a").view_of())
+    let _ = app_open_file_tab(mut state, "vault/two.md", "two.md", std.bytes.of_str("b").view_of())
+
+    let blob = app_session_serialize(state)
+
+    let restored = app_state_new()
+    let count = app_session_deserialize(mut restored, blob)
+    assert(count == 2u64)
+    assert(restored.theme == vitae_doc.ThemeMode.Day)
+    assert(!restored.sidebar.visible)
+    assert(restored.sidebar.notes.len() == 2u64)
+    assert(restored.sidebar.notes[0u64] == "vault/one.vitae")
+    assert(restored.sidebar.notes[1u64] == "vault/two.md")
+}
+
+test "export_active_md" {
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "Export Me", "Hello markdown")
+
+    let res = match app_export_active_md(state, "assets") {
+        .Ok(r) => r
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(res.markdown.starts_with("# Export Me"))
+}
