@@ -1,7 +1,9 @@
 Package {
     name: "blood_installer",
-    version: "27.1.0",
+    version: "27.1.1",
     entry: "blood_installer.main",
+    caps: [.Fs, .Env, .Stdio],
+    test_caps: [.Fs, .Env],
     deps: [
         Dep { name: "blood_win_installer_kit", allow_ffi: true },
         Dep { name: "blood_win_pe_builder", allow_ffi: true },
@@ -9,8 +11,10 @@ Package {
     ],
     ffi: Ffi {
         symbols: [
-            "*",
-            "@indirect",
+            "MessageBoxW",
+            "CreateDirectoryW",
+            "GetFileAttributesW",
+            "GetLastError",
         ],
         windows: Link {
             libs: [
