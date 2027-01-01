@@ -1,0 +1,136 @@
+namespace blood_notes
+
+priv fn mc_test_rects_overlap(a: ChromeRect, b: ChromeRect) -> bool {
+    let a_r = a.x + a.w
+    let a_b = a.y + a.h
+    let b_r = b.x + b.w
+    let b_b = b.y + b.h
+    a.x < b_r && a_r > b.x && a.y < b_b && a_b > b.y
+}
+
+priv fn mc_test_rect_inside(inner: ChromeRect, outer: ChromeRect) -> bool {
+    inner.w > 0i32
+        && inner.h > 0i32
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+test "format_media_time_ms_cases" {
+    assert(format_media_time_ms(0u64) == "0:00")
+    assert(format_media_time_ms(5000u64) == "0:05")
+    assert(format_media_time_ms(65000u64) == "1:05")
+    assert(format_media_time_ms(600000u64) == "10:00")
+    assert(format_media_time_ms(3661000u64) == "61:01")
+}
+
+test "compute_video_card_controls_non_overlapping_and_grip_safe" {
+    let widths: Vec<i32> = Vec.new<i32>()
+    widths.push(560i32)
+    widths.push(400i32)
+    widths.push(260i32)
+    widths.push(240i32)
+
+    let heights: Vec<i32> = Vec.new<i32>()
+    heights.push(315i32)
+    heights.push(240i32)
+    heights.push(180i32)
+    heights.push(180i32)
+
+    let k: u64 = 0u64
+    while k < widths.len() {
+        let card = ChromeRect { x: 40i32, y: 60i32, w: widths[k], h: heights[k] }
+        let layout = compute_video_card_controls(card)
+
+        assert(mc_test_rect_inside(layout.header_rect, card))
+        assert(mc_test_rect_inside(layout.video_rect, card))
+        assert(mc_test_rect_inside(layout.ctrl_bar_rect, card))
+        assert(!mc_test_rects_overlap(layout.header_rect, layout.video_rect))
+        assert(!mc_test_rects_overlap(layout.video_rect, layout.ctrl_bar_rect))
+        assert(!mc_test_rects_overlap(layout.header_rect, layout.ctrl_bar_rect))
+
+        let ctrls: Vec<ChromeRect> = Vec.new<ChromeRect>()
+        ctrls.push(layout.play_pause_rect)
+        ctrls.push(layout.seek_track_rect)
+        ctrls.push(layout.time_label_rect)
+        ctrls.push(layout.mute_rect)
+        ctrls.push(layout.volume_track_rect)
+        ctrls.push(layout.loop_rect)
+
+        let grip = ChromeRect {
+            x: card.x + card.w - 18i32,
+            y: card.y + card.h - 18i32,
+            w: 18i32,
+            h: 18i32,
+        }
+        assert(!mc_test_rects_overlap(layout.loop_rect, grip))
+
+        let i: u64 = 0u64
+        while i < ctrls.len() {
+            assert(mc_test_rect_inside(ctrls[i], layout.ctrl_bar_rect))
+            assert(mc_test_rect_inside(ctrls[i], card))
+            let j: u64 = i + 1u64
+            while j < ctrls.len() {
+                assert(!mc_test_rects_overlap(ctrls[i], ctrls[j]))
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+test "hit_test_video_card_controls_ratios_and_zones" {
+    let card = ChromeRect { x: 100i32, y: 80i32, w: 560i32, h: 315i32 }
+    let layout = compute_video_card_controls(card)
+
+    assert(hit_test_video_card_controls(layout, layout.play_pause_rect.x + 2i32, layout.play_pause_rect.y + 2i32) == .PlayPause)
+    assert(hit_test_video_card_controls(layout, layout.mute_rect.x + 2i32, layout.mute_rect.y + 2i32) == .MuteToggle)
+    assert(hit_test_video_card_controls(layout, layout.loop_rect.x + 2i32, layout.loop_rect.y + 2i32) == .LoopToggle)
+    assert(hit_test_video_card_controls(layout, layout.header_rect.x + 10i32, layout.header_rect.y + 10i32) == .Header)
+    assert(hit_test_video_card_controls(layout, layout.video_rect.x + 20i32, layout.video_rect.y + 20i32) == .VideoArea)
+    assert(hit_test_video_card_controls(layout, 10i32, 10i32) == .None)
+
+    let sy = layout.seek_track_rect.y + layout.seek_track_rect.h / 2i32
+    let s_left = hit_test_video_card_controls(layout, layout.seek_track_rect.x, sy)
+    assert(s_left == .SeekRatio(0.0))
+    let s_right = hit_test_video_card_controls(layout, layout.seek_track_rect.x + layout.seek_track_rect.w - 1i32, sy)
+    assert(s_right == .SeekRatio(1.0))
+    let s_mid = hit_test_video_card_controls(layout, layout.seek_track_rect.x + layout.seek_track_rect.w / 2i32, sy)
+    match s_mid {
+        .SeekRatio(r) => { assert(r > 0.45 && r < 0.55) }
+        _ => { assert(false) }
+    }
+
+    let vy = layout.volume_track_rect.y + layout.volume_track_rect.h / 2i32
+    let v_left = hit_test_video_card_controls(layout, layout.volume_track_rect.x, vy)
+    assert(v_left == .VolumeRatio(0.0))
+    let v_right = hit_test_video_card_controls(layout, layout.volume_track_rect.x + layout.volume_track_rect.w - 1i32, vy)
+    assert(v_right == .VolumeRatio(1.0))
+    let v_mid = hit_test_video_card_controls(layout, layout.volume_track_rect.x + layout.volume_track_rect.w / 2i32, vy)
+    match v_mid {
+        .VolumeRatio(r) => { assert(r > 0.45 && r < 0.55) }
+        _ => { assert(false) }
+    }
+}
+
+test "image_card_and_fullscreen_overlay_invariants" {
+    let card = ChromeRect { x: 20i32, y: 30i32, w: 400i32, h: 300i32 }
+    let img = compute_image_card_layout(card)
+    assert(mc_test_rect_inside(img.header_rect, card))
+    assert(mc_test_rect_inside(img.image_rect, card))
+    assert(!mc_test_rects_overlap(img.header_rect, img.image_rect))
+
+    let fs_img = compute_fullscreen_overlay(1280i32, 720i32, false)
+    assert(mc_test_rect_inside(fs_img.media_rect, fs_img.backdrop_rect))
+    assert(mc_test_rect_inside(fs_img.esc_badge_rect, fs_img.backdrop_rect))
+    assert(!mc_test_rects_overlap(fs_img.media_rect, fs_img.esc_badge_rect))
+
+    let fs_vid = compute_fullscreen_overlay(1280i32, 720i32, true)
+    assert(mc_test_rect_inside(fs_vid.media_rect, fs_vid.backdrop_rect))
+    assert(mc_test_rect_inside(fs_vid.esc_badge_rect, fs_vid.backdrop_rect))
+    assert(mc_test_rect_inside(fs_vid.video_ctrls.ctrl_bar_rect, fs_vid.backdrop_rect))
+    assert(!mc_test_rects_overlap(fs_vid.media_rect, fs_vid.esc_badge_rect))
+    assert(!mc_test_rects_overlap(fs_vid.media_rect, fs_vid.video_ctrls.ctrl_bar_rect))
+}
