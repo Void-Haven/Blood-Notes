@@ -1,0 +1,799 @@
+namespace blood_win_media
+
+// ============================================================================
+// Real Win64 D3D11 / DXGI / Media Foundation Capture Backend (Pure Blood 0.0.26)
+//
+// Strictly separates:
+//   - CaptureComVtbl : @indirect COM vtable dispatch ONLY (never mixed with
+//                      direct Win32 imports or @c_fn/@export definitions).
+//   - CaptureWinApi  : Direct Win32 / D3D11 / DXGI / MF / OLE32 imports.
+//
+// Hazard Guards:
+//   - Single-.exe safe: NEVER calls com_callback_alloc_from_exports.
+//   - Guard #7593: All pointer/handle inputs validated defensively before use.
+//   - Event-driven waits ONLY via WaitForSingleObject (NO Sleep(1) busy-poll).
+//   - H.264 NVENC CBR (1-2s GOP) ONLY (NO AV1).
+//   - Deterministic COM Release() on Draining -> Unloaded with tracked refcount.
+// ============================================================================
+
+// ---- 1. Core @repr(C) Win64 ABI Structs ----
+
+@repr(C) @derive(Copy)
+pub struct CaptureGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+pub fn capture_guid(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8
+) -> CaptureGuid {
+    CaptureGuid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: [b0, b1, b2, b3, b4, b5, b6, b7],
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct CaptureMftRegisterTypeInfo {
+    pub major_type: CaptureGuid
+    pub subtype: CaptureGuid
+}
+
+// 24-byte Win64 VARIANT layout for ICodecAPI::SetValue
+@repr(C) @derive(Copy)
+pub struct CaptureVariant {
+    pub vt: u16
+    pub r1: u16
+    pub r2: u16
+    pub r3: u16
+    pub val: u64
+    pub pad: u64
+}
+
+pub fn capture_variant_u32(v: u32) -> CaptureVariant {
+    CaptureVariant { vt: 19u16, r1: 0u16, r2: 0u16, r3: 0u16, val: v.to_u64(), pad: 0u64 }
+}
+
+pub fn capture_variant_bool(v: bool) -> CaptureVariant {
+    let bv: u64 = if v { 0xFFFFu64 } else { 0u64 }
+    CaptureVariant { vt: 11u16, r1: 0u16, r2: 0u16, r3: 0u16, val: bv, pad: 0u64 }
+}
+
+// DXGI_QUERY_VIDEO_MEMORY_INFO (32 bytes)
+@repr(C) @derive(Copy)
+pub struct CaptureMemoryInfo {
+    pub budget: u64
+    pub current_usage: u64
+    pub available_for_reservation: u64
+    pub current_reservation: u64
+}
+
+// D3D11_TEXTURE2D_DESC (44 bytes)
+@repr(C) @derive(Copy)
+pub struct CaptureTexture2DDesc {
+    pub width: u32
+    pub height: u32
+    pub mip_levels: u32
+    pub array_size: u32
+    pub format: u32
+    pub sample_count: u32
+    pub sample_quality: u32
+    pub usage: u32
+    pub bind_flags: u32
+    pub cpu_access_flags: u32
+    pub misc_flags: u32
+}
+
+// D3D11_VIDEO_PROCESSOR_CONTENT_DESC (44 bytes)
+@repr(C) @derive(Copy)
+pub struct CaptureVpContentDesc {
+    pub input_frame_format: u32
+    pub input_frame_rate_num: u32
+    pub input_frame_rate_den: u32
+    pub input_width: u32
+    pub input_height: u32
+    pub output_frame_rate_num: u32
+    pub output_frame_rate_den: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub usage: u32
+}
+
+// ---- 2. Verified Windows SDK 10.0.26100.0 Constants ----
+
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+pub const DXGI_FORMAT_NV12: u32 = 103u32
+pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0u32
+
+pub const D3D_DRIVER_TYPE_HARDWARE: u32 = 1u32
+pub const D3D11_USAGE_DEFAULT: u32 = 0u32
+pub const D3D11_BIND_RENDER_TARGET: u32 = 0x20u32
+pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8u32
+pub const D3D11_BIND_VIDEO_ENCODER: u32 = 0x400u32
+pub const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20u32
+pub const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800u32
+pub const D3D11_SDK_VERSION: u32 = 7u32
+
+pub const D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE: u32 = 0u32
+pub const D3D11_VIDEO_USAGE_OPTIMAL_SPEED: u32 = 1u32
+
+pub const MFT_ENUM_FLAG_HARDWARE: u32 = 0x00000004u32
+pub const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x00000040u32
+pub const MFT_MESSAGE_SET_D3D_MANAGER: u32 = 0x00000002u32
+pub const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x10000000u32
+pub const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x10000003u32
+pub const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x10000004u32
+pub const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x10000001u32
+
+// H.264 NVENC CBR rate control mode (eAVEncCommonRateControlMode_CBR = 0)
+pub const AVENC_RATE_CONTROL_CBR: u32 = 0u32
+pub const DEFAULT_H264_BITRATE_BPS: u32 = 4000000u32
+pub const HEAP_ZERO_MEMORY: u32 = 0x00000008u32
+
+// ---- 3. Verified COM Vtable Slot Indices (Windows SDK 10.0.26100.0) ----
+
+// IUnknown
+pub const VTBL_IUNKNOWN_QUERY_INTERFACE: u64 = 0u64
+pub const VTBL_IUNKNOWN_ADD_REF: u64 = 1u64
+pub const VTBL_IUNKNOWN_RELEASE: u64 = 2u64
+
+// DXGI
+pub const VTBL_IDXGIDEVICE_GET_PARENT: u64 = 6u64
+pub const VTBL_IDXGIADAPTER_ENUM_OUTPUTS: u64 = 7u64
+pub const VTBL_IDXGIADAPTER3_QUERY_VIDEO_MEM: u64 = 14u64
+pub const VTBL_IDXGIOUTPUT1_DUPLICATE_OUTPUT: u64 = 22u64
+pub const VTBL_IDXGIOUTPUTDUPL_ACQUIRE_FRAME: u64 = 8u64
+pub const VTBL_IDXGIOUTPUTDUPL_RELEASE_FRAME: u64 = 14u64
+
+// D3D11
+pub const VTBL_ID3D11DEVICE_CREATE_TEXTURE2D: u64 = 5u64
+pub const VTBL_ID3D11DEVICE_GET_REMOVED_REASON: u64 = 39u64
+pub const VTBL_ID3D11DEVCTX_COPY_RESOURCE: u64 = 47u64
+pub const VTBL_ID3D11DEVCTX_FLUSH: u64 = 111u64
+pub const VTBL_ID3D11VIDEODEV_CREATE_VP: u64 = 4u64
+pub const VTBL_ID3D11VIDEODEV_CREATE_VPIV: u64 = 8u64
+pub const VTBL_ID3D11VIDEODEV_CREATE_VPOV: u64 = 9u64
+pub const VTBL_ID3D11VIDEODEV_CREATE_VPENUM: u64 = 10u64
+pub const VTBL_ID3D11VIDEOCTX_VP_BLT: u64 = 53u64
+
+// Media Foundation
+pub const VTBL_IMFATTRIBUTES_SET_UINT32: u64 = 21u64
+pub const VTBL_IMFATTRIBUTES_SET_UINT64: u64 = 22u64
+pub const VTBL_IMFATTRIBUTES_SET_GUID: u64 = 24u64
+pub const VTBL_IMFACTIVATE_ACTIVATE_OBJECT: u64 = 33u64
+pub const VTBL_IMFACTIVATE_SHUTDOWN_OBJECT: u64 = 34u64
+pub const VTBL_IMFTRANSFORM_GET_ATTRIBUTES: u64 = 8u64
+pub const VTBL_IMFTRANSFORM_SET_INPUT_TYPE: u64 = 15u64
+pub const VTBL_IMFTRANSFORM_SET_OUTPUT_TYPE: u64 = 16u64
+pub const VTBL_IMFTRANSFORM_PROCESS_MESSAGE: u64 = 23u64
+pub const VTBL_IMFTRANSFORM_PROCESS_INPUT: u64 = 24u64
+pub const VTBL_IMFTRANSFORM_PROCESS_OUTPUT: u64 = 25u64
+pub const VTBL_IMFDXGIDEVMGR_RESET_DEVICE: u64 = 6u64
+pub const VTBL_ICODECAPI_SET_VALUE: u64 = 7u64
+
+// ---- 4. Verified GUID Constants (Windows SDK 10.0.26100.0) ----
+
+pub fn cap_iid_idxgi_device() -> CaptureGuid {
+    capture_guid(0x54ec77fau32, 0x1377u16, 0x44e6u16, 0x8cu8, 0x32u8, 0x88u8, 0xfdu8, 0x5fu8, 0x44u8, 0xc8u8, 0x4cu8)
+}
+
+pub fn cap_iid_idxgi_adapter() -> CaptureGuid {
+    capture_guid(0x2411e7e1u32, 0x12acu16, 0x4ccfu16, 0xbdu8, 0x14u8, 0x97u8, 0x98u8, 0xe8u8, 0x53u8, 0x4du8, 0xc0u8)
+}
+
+pub fn cap_iid_idxgi_adapter3() -> CaptureGuid {
+    capture_guid(0x645967A4u32, 0x1392u16, 0x4310u16, 0xA7u8, 0x98u8, 0x80u8, 0x53u8, 0xCEu8, 0x3Eu8, 0x93u8, 0xFDu8)
+}
+
+pub fn cap_iid_idxgi_output1() -> CaptureGuid {
+    capture_guid(0x00cddea8u32, 0x939bu16, 0x4b83u16, 0xa3u8, 0x40u8, 0xa6u8, 0x85u8, 0x22u8, 0x66u8, 0x66u8, 0xccu8)
+}
+
+pub fn cap_iid_id3d11_video_device() -> CaptureGuid {
+    capture_guid(0x10EC4D5Bu32, 0x975Au16, 0x4689u16, 0xB9u8, 0xE4u8, 0xD0u8, 0xAAu8, 0xC3u8, 0x0Fu8, 0xE3u8, 0x33u8)
+}
+
+pub fn cap_iid_id3d11_video_context() -> CaptureGuid {
+    capture_guid(0x61F21C45u32, 0x3C0Eu16, 0x4a74u16, 0x9Cu8, 0xEAu8, 0x67u8, 0x10u8, 0x0Du8, 0x9Au8, 0xD5u8, 0xE4u8)
+}
+
+pub fn cap_iid_imf_transform() -> CaptureGuid {
+    capture_guid(0xbf94c121u32, 0x5b05u16, 0x4e6fu16, 0x80u8, 0x00u8, 0xbau8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4du8)
+}
+
+pub fn cap_iid_icodec_api() -> CaptureGuid {
+    capture_guid(0x901db4c7u32, 0x31ceu16, 0x41a2u16, 0x85u8, 0xdcu8, 0x8fu8, 0xa0u8, 0xbfu8, 0x41u8, 0xb8u8, 0xdau8)
+}
+
+pub fn cap_mf_media_type_video() -> CaptureGuid {
+    capture_guid(0x73646976u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+}
+
+pub fn cap_mf_video_format_h264() -> CaptureGuid {
+    capture_guid(0x34363248u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+}
+
+pub fn cap_mf_video_format_nv12() -> CaptureGuid {
+    capture_guid(0x3231564Eu32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+}
+
+pub fn cap_mft_category_video_encoder() -> CaptureGuid {
+    capture_guid(0xf79eac7du32, 0xe545u16, 0x4387u16, 0xbdu8, 0xeeu8, 0xd6u8, 0x47u8, 0xd7u8, 0xbdu8, 0xe4u8, 0x2au8)
+}
+
+pub fn cap_mf_mt_major_type() -> CaptureGuid {
+    capture_guid(0x48eba18eu32, 0xf8c9u16, 0x4687u16, 0xbfu8, 0x11u8, 0x0au8, 0x74u8, 0xc9u8, 0xf9u8, 0x6au8, 0x8fu8)
+}
+
+pub fn cap_mf_mt_subtype() -> CaptureGuid {
+    capture_guid(0xf7e34c9au32, 0x42e8u16, 0x4714u16, 0xb7u8, 0x4bu8, 0xcbu8, 0x29u8, 0xd7u8, 0x2cu8, 0x35u8, 0xe5u8)
+}
+
+pub fn cap_mf_mt_frame_size() -> CaptureGuid {
+    capture_guid(0x1652c33du32, 0xd6b2u16, 0x4012u16, 0xb8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xa3u8, 0x7du8)
+}
+
+pub fn cap_mf_mt_frame_rate() -> CaptureGuid {
+    capture_guid(0xc459a2e8u32, 0x3d2cu16, 0x4e44u16, 0xb1u8, 0x32u8, 0xfeu8, 0xe5u8, 0x15u8, 0x6cu8, 0x7bu8, 0xb0u8)
+}
+
+pub fn cap_mf_mt_avg_bitrate() -> CaptureGuid {
+    capture_guid(0x20332624u32, 0xfb0du16, 0x4d9eu16, 0xbdu8, 0x0du8, 0xcbu8, 0xf6u8, 0x78u8, 0x6cu8, 0x10u8, 0x2eu8)
+}
+
+pub fn cap_mf_mt_interlace_mode() -> CaptureGuid {
+    capture_guid(0xe2724bb8u32, 0xe676u16, 0x4806u16, 0xb4u8, 0xb2u8, 0xa8u8, 0xd6u8, 0xefu8, 0xb4u8, 0x4cu8, 0xcdu8)
+}
+
+pub fn cap_codecapi_rate_control_mode() -> CaptureGuid {
+    capture_guid(0x1c0608e9u32, 0x370cu16, 0x4710u16, 0x8au8, 0x58u8, 0xcbu8, 0x61u8, 0x81u8, 0xc4u8, 0x24u8, 0x23u8)
+}
+
+pub fn cap_codecapi_mean_bit_rate() -> CaptureGuid {
+    capture_guid(0xf7222374u32, 0x2144u16, 0x4815u16, 0xb5u8, 0x50u8, 0xa3u8, 0x7fu8, 0x8eu8, 0x12u8, 0xeeu8, 0x52u8)
+}
+
+pub fn cap_codecapi_low_latency() -> CaptureGuid {
+    capture_guid(0x9d3ecd55u32, 0x89e8u16, 0x490au16, 0x97u8, 0x0au8, 0x0cu8, 0x95u8, 0x48u8, 0xd5u8, 0xa5u8, 0x6eu8)
+}
+
+pub fn cap_codecapi_gop_size() -> CaptureGuid {
+    capture_guid(0x95f31b26u32, 0x95a4u16, 0x41aau16, 0x93u8, 0x03u8, 0x24u8, 0x6au8, 0x7fu8, 0xc6u8, 0xeeu8, 0xf1u8)
+}
+
+// ---- 5. Dedicated @indirect COM Vtable Service (NO direct imports!) ----
+
+pub extern service CaptureComVtbl {
+    @indirect fn iunknown_query_interface(fp: u64, obj: u64, iid: CaptureGuid, mut out_ptr: u64) -> i32
+    @indirect fn iunknown_add_ref(fp: u64, obj: u64) -> u32
+    @indirect fn iunknown_release(fp: u64, obj: u64) -> u32
+
+    @indirect fn dxgi_device_get_parent(fp: u64, obj: u64, riid: CaptureGuid, mut out_parent: u64) -> i32
+    @indirect fn dxgi_adapter_enum_outputs(fp: u64, obj: u64, idx: u32, mut out_output: u64) -> i32
+    @indirect fn dxgi_adapter3_query_video_mem(
+        fp: u64,
+        obj: u64,
+        node_idx: u32,
+        seg_group: u32,
+        mut info: CaptureMemoryInfo
+    ) -> i32
+    @indirect fn dxgi_output1_duplicate_output(fp: u64, obj: u64, device: u64, mut out_dupl: u64) -> i32
+    @indirect fn dxgi_dupl_acquire_next_frame(
+        fp: u64,
+        obj: u64,
+        timeout_ms: u32,
+        frame_info_ptr: u64,
+        mut out_res: u64
+    ) -> i32
+    @indirect fn dxgi_dupl_release_frame(fp: u64, obj: u64) -> i32
+
+    @indirect fn d3d11_device_create_texture2d(
+        fp: u64,
+        obj: u64,
+        desc_ptr: u64,
+        init_data_ptr: u64,
+        mut out_tex: u64
+    ) -> i32
+    @indirect fn d3d11_device_get_removed_reason(fp: u64, obj: u64) -> i32
+    @indirect fn d3d11_ctx_copy_resource(fp: u64, obj: u64, dst: u64, src: u64)
+    @indirect fn d3d11_ctx_flush(fp: u64, obj: u64)
+    @indirect fn d3d11_vdev_create_vp(fp: u64, obj: u64, vpenum: u64, rate_idx: u32, mut out_vp: u64) -> i32
+    @indirect fn d3d11_vdev_create_vpiv(fp: u64, obj: u64, res: u64, vpenum: u64, desc_ptr: u64, mut out_view: u64) -> i32
+    @indirect fn d3d11_vdev_create_vpov(fp: u64, obj: u64, res: u64, vpenum: u64, desc_ptr: u64, mut out_view: u64) -> i32
+    @indirect fn d3d11_vdev_create_vpenum(fp: u64, obj: u64, desc_ptr: u64, mut out_enum: u64) -> i32
+    @indirect fn d3d11_vctx_vp_blt(
+        fp: u64,
+        obj: u64,
+        vp: u64,
+        view: u64,
+        out_frame: u32,
+        stream_count: u32,
+        streams_ptr: u64
+    ) -> i32
+
+    @indirect fn mf_attr_set_u32(fp: u64, obj: u64, key: CaptureGuid, val: u32) -> i32
+    @indirect fn mf_attr_set_u64(fp: u64, obj: u64, key: CaptureGuid, val: u64) -> i32
+    @indirect fn mf_attr_set_guid(fp: u64, obj: u64, key: CaptureGuid, val: CaptureGuid) -> i32
+    @indirect fn mf_activate_object(fp: u64, obj: u64, riid: CaptureGuid, mut out_obj: u64) -> i32
+    @indirect fn mf_activate_shutdown_object(fp: u64, obj: u64) -> i32
+    @indirect fn mft_get_attributes(fp: u64, obj: u64, mut out_attrs: u64) -> i32
+    @indirect fn mft_set_input_type(fp: u64, obj: u64, stream_id: u32, mt: u64, flags: u32) -> i32
+    @indirect fn mft_set_output_type(fp: u64, obj: u64, stream_id: u32, mt: u64, flags: u32) -> i32
+    @indirect fn mft_process_message(fp: u64, obj: u64, msg: u32, param: u64) -> i32
+    @indirect fn mft_process_input(fp: u64, obj: u64, stream_id: u32, sample: u64, flags: u32) -> i32
+    @indirect fn mft_process_output(
+        fp: u64,
+        obj: u64,
+        flags: u32,
+        count: u32,
+        buffers_ptr: u64,
+        mut out_status: u32
+    ) -> i32
+    @indirect fn mf_dxgi_devmgr_reset_device(fp: u64, obj: u64, device: u64, reset_token: u32) -> i32
+    @indirect fn codec_api_set_value(fp: u64, obj: u64, api: CaptureGuid, variant: CaptureVariant) -> i32
+}
+
+// ---- 6. Dedicated Direct Win32 / D3D11 / DXGI / MF Service (NO @indirect!) ----
+
+pub extern service CaptureWinApi {
+    // d3d11.dll (delay-loaded)
+    fn d3d11_create_device(
+        adapter: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_levels: u64,
+        feature_levels_count: u32,
+        sdk_version: u32,
+        mut out_dev: u64,
+        mut out_fl: u32,
+        mut out_ctx: u64
+    ) -> i32 = "D3D11CreateDevice"
+
+    // mfplat.dll (delay-loaded)
+    fn mf_startup(version: u32, flags: u32) -> i32 = "MFStartup"
+    fn mf_shutdown() -> i32 = "MFShutdown"
+    fn mf_create_media_type(mut out_mt: u64) -> i32 = "MFCreateMediaType"
+    fn mf_create_dxgi_device_manager(mut out_reset_token: u32, mut out_mgr: u64) -> i32 = "MFCreateDXGIDeviceManager"
+    fn mft_enum_ex(
+        move category: CaptureGuid,
+        flags: u32,
+        in_type_ptr: u64,
+        out_type: CaptureMftRegisterTypeInfo,
+        mut out_acts: u64,
+        mut out_count: u32
+    ) -> i32 = "MFTEnumEx"
+
+    // ole32.dll
+    fn co_task_mem_free(pv: u64) = "CoTaskMemFree"
+
+    // kernel32.dll (event-driven waits only, NO Sleep(1) polling)
+    fn create_event_w(sa: u64, manual_reset: i32, initial_state: i32, name: u64) -> u64 = "CreateEventW"
+    fn wait_for_single_object(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+}
+
+// ---- 7. Low-Level COM Vtable Helpers ----
+
+pub fn cap_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 { return 0u64 }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+pub fn cap_com_query(obj: u64, iid: CaptureGuid) -> u64 needs { CaptureComVtbl, std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let out_ptr: u64 = 0u64
+    let fp = cap_vtbl_slot(obj, VTBL_IUNKNOWN_QUERY_INTERFACE)
+    if fp == 0u64 { return 0u64 }
+    let hr = CaptureComVtbl.iunknown_query_interface(fp, obj, iid, mut out_ptr)
+    if hr < 0i32 { return 0u64 }
+    out_ptr
+}
+
+pub fn cap_com_release(obj: u64) -> u32 needs { CaptureComVtbl, std.Unsafe } {
+    if obj == 0u64 { return 0u32 }
+    let fp = cap_vtbl_slot(obj, VTBL_IUNKNOWN_RELEASE)
+    if fp == 0u64 { return 0u32 }
+    CaptureComVtbl.iunknown_release(fp, obj)
+}
+
+pub fn cap_com_release_tracked(mut obj: u64, mut eng: CaptureEngine) needs { CaptureComVtbl, std.Unsafe } {
+    if obj != 0u64 {
+        let _ = cap_com_release(obj)
+        obj = 0u64
+        if eng.live_com_refs > 0u64 {
+            eng.live_com_refs -= 1u64
+        }
+    }
+}
+
+// ---- 8. Live Win64 D3D11 / DXGI / MF Backend Handle ----
+
+pub struct D3D11CaptureBackend {
+    pub d3d_device: u64
+    pub d3d_context: u64
+    pub dxgi_adapter3: u64
+    pub dxgi_dupl: u64
+    pub video_device: u64
+    pub video_context: u64
+    pub vp_enum: u64
+    pub vp: u64
+    pub nv12_tex0: u64
+    pub nv12_tex1: u64
+    pub vp_out_view0: u64
+    pub vp_out_view1: u64
+    pub mf_dev_mgr: u64
+    pub mf_reset_token: u32
+    pub h264_encoder: u64
+    pub h264_activate: u64
+    pub mf_started: bool
+    pub backoff_event: u64
+    pub last_hr: i32
+}
+
+pub fn d3d11_backend_empty() -> D3D11CaptureBackend {
+    D3D11CaptureBackend {
+        d3d_device: 0u64,
+        d3d_context: 0u64,
+        dxgi_adapter3: 0u64,
+        dxgi_dupl: 0u64,
+        video_device: 0u64,
+        video_context: 0u64,
+        vp_enum: 0u64,
+        vp: 0u64,
+        nv12_tex0: 0u64,
+        nv12_tex1: 0u64,
+        vp_out_view0: 0u64,
+        vp_out_view1: 0u64,
+        mf_dev_mgr: 0u64,
+        mf_reset_token: 0u32,
+        h264_encoder: 0u64,
+        h264_activate: 0u64,
+        mf_started: false,
+        backoff_event: 0u64,
+        last_hr: 0i32,
+    }
+}
+
+// ---- 9. Real VRAM Query (IDXGIAdapter3::QueryVideoMemoryInfo) ----
+
+pub fn d3d11_query_vram(backend: D3D11CaptureBackend) -> (bool, CaptureMemoryInfo) needs { CaptureComVtbl, std.Unsafe } {
+    let info = CaptureMemoryInfo {
+        budget: 0u64,
+        current_usage: 0u64,
+        available_for_reservation: 0u64,
+        current_reservation: 0u64,
+    }
+    if backend.dxgi_adapter3 == 0u64 {
+        return (false, info)
+    }
+    let fp = cap_vtbl_slot(backend.dxgi_adapter3, VTBL_IDXGIADAPTER3_QUERY_VIDEO_MEM)
+    if fp == 0u64 {
+        return (false, info)
+    }
+    let hr = CaptureComVtbl.dxgi_adapter3_query_video_mem(
+        fp, backend.dxgi_adapter3, 0u32, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, mut info
+    )
+    (hr >= 0i32, info)
+}
+
+// ---- 10. Real Deterministic Teardown (Draining -> Unloaded, refcount -> 0) ----
+
+pub fn d3d11_backend_release_all(
+    mut b: D3D11CaptureBackend,
+    mut eng: CaptureEngine
+) needs { CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    // Release encoder & shutdown IMFActivate first
+    if b.h264_encoder != 0u64 {
+        let fp_msg = cap_vtbl_slot(b.h264_encoder, VTBL_IMFTRANSFORM_PROCESS_MESSAGE)
+        if fp_msg != 0u64 {
+            let _ = CaptureComVtbl.mft_process_message(fp_msg, b.h264_encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0u64)
+            let _ = CaptureComVtbl.mft_process_message(fp_msg, b.h264_encoder, MFT_MESSAGE_NOTIFY_END_STREAMING, 0u64)
+        }
+        cap_com_release_tracked(mut b.h264_encoder, mut eng)
+    }
+    if b.h264_activate != 0u64 {
+        let fp_sd = cap_vtbl_slot(b.h264_activate, VTBL_IMFACTIVATE_SHUTDOWN_OBJECT)
+        if fp_sd != 0u64 {
+            let _ = CaptureComVtbl.mf_activate_shutdown_object(fp_sd, b.h264_activate)
+        }
+        cap_com_release_tracked(mut b.h264_activate, mut eng)
+    }
+    cap_com_release_tracked(mut b.mf_dev_mgr, mut eng)
+
+    // Release VideoProcessor views, pool surfaces, and processor
+    cap_com_release_tracked(mut b.vp_out_view1, mut eng)
+    cap_com_release_tracked(mut b.vp_out_view0, mut eng)
+    cap_com_release_tracked(mut b.nv12_tex1, mut eng)
+    cap_com_release_tracked(mut b.nv12_tex0, mut eng)
+    cap_com_release_tracked(mut b.vp, mut eng)
+    cap_com_release_tracked(mut b.vp_enum, mut eng)
+    cap_com_release_tracked(mut b.video_context, mut eng)
+    cap_com_release_tracked(mut b.video_device, mut eng)
+
+    // Release DXGI duplication & adapter
+    cap_com_release_tracked(mut b.dxgi_dupl, mut eng)
+    cap_com_release_tracked(mut b.dxgi_adapter3, mut eng)
+
+    // Flush and release D3D11 context & device
+    if b.d3d_context != 0u64 {
+        let fp_flush = cap_vtbl_slot(b.d3d_context, VTBL_ID3D11DEVCTX_FLUSH)
+        if fp_flush != 0u64 {
+            CaptureComVtbl.d3d11_ctx_flush(fp_flush, b.d3d_context)
+        }
+        cap_com_release_tracked(mut b.d3d_context, mut eng)
+    }
+    cap_com_release_tracked(mut b.d3d_device, mut eng)
+
+    if b.mf_started {
+        let _ = CaptureWinApi.mf_shutdown()
+        b.mf_started = false
+    }
+    if b.backoff_event != 0u64 {
+        let _ = CaptureWinApi.close_handle(b.backoff_event)
+        b.backoff_event = 0u64
+    }
+
+    // Guarantee tracked state returns cleanly to Unloaded with 0 live refs
+    capture_teardown(mut eng)
+}
+
+// ---- 11. Real Lazy Init: D3D11 + DXGI Duplication + 2-Surface NV12 Pool + MF H.264 CBR ----
+
+pub fn d3d11_backend_init(
+    mut b: D3D11CaptureBackend,
+    mut eng: CaptureEngine,
+    bitrate_bps: u32
+) -> bool needs { CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+    let dev: u64 = 0u64
+    let ctx: u64 = 0u64
+    let fl: u32 = 0u32
+    let hr = CaptureWinApi.d3d11_create_device(
+        0u64, D3D_DRIVER_TYPE_HARDWARE, 0u64, flags,
+        0u64, 0u32, D3D11_SDK_VERSION,
+        mut dev, mut fl, mut ctx
+    )
+    b.last_hr = hr
+    if hr < 0i32 || dev == 0u64 || ctx == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+    b.d3d_device = dev
+    b.d3d_context = ctx
+    eng.live_com_refs += 2u64
+
+    // Event-driven backoff wait handle (auto-reset, initially nonsignaled)
+    b.backoff_event = CaptureWinApi.create_event_w(0u64, 0i32, 0i32, 0u64)
+
+    // Query IDXGIDevice -> IDXGIAdapter -> IDXGIAdapter3 + IDXGIOutput1::DuplicateOutput
+    let dxgi_dev = cap_com_query(dev, cap_iid_idxgi_device())
+    if dxgi_dev == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+    let adapter: u64 = 0u64
+    let fp_parent = cap_vtbl_slot(dxgi_dev, VTBL_IDXGIDEVICE_GET_PARENT)
+    let hr_p = if fp_parent != 0u64 {
+        CaptureComVtbl.dxgi_device_get_parent(fp_parent, dxgi_dev, cap_iid_idxgi_adapter(), mut adapter)
+    } else { -1i32 }
+    let _ = cap_com_release(dxgi_dev)
+    if hr_p < 0i32 || adapter == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+
+    b.dxgi_adapter3 = cap_com_query(adapter, cap_iid_idxgi_adapter3())
+    if b.dxgi_adapter3 != 0u64 {
+        eng.live_com_refs += 1u64
+    }
+
+    let output: u64 = 0u64
+    let fp_enum_out = cap_vtbl_slot(adapter, VTBL_IDXGIADAPTER_ENUM_OUTPUTS)
+    let hr_o = if fp_enum_out != 0u64 {
+        CaptureComVtbl.dxgi_adapter_enum_outputs(fp_enum_out, adapter, 0u32, mut output)
+    } else { -1i32 }
+    let _ = cap_com_release(adapter)
+    if hr_o < 0i32 || output == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+
+    let output1 = cap_com_query(output, cap_iid_idxgi_output1())
+    let _ = cap_com_release(output)
+    if output1 == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+    let dupl: u64 = 0u64
+    let fp_dupl = cap_vtbl_slot(output1, VTBL_IDXGIOUTPUT1_DUPLICATE_OUTPUT)
+    let hr_d = if fp_dupl != 0u64 {
+        CaptureComVtbl.dxgi_output1_duplicate_output(fp_dupl, output1, dev, mut dupl)
+    } else { -1i32 }
+    let _ = cap_com_release(output1)
+    b.last_hr = hr_d
+    if hr_d < 0i32 || dupl == 0u64 {
+        d3d11_backend_release_all(mut b, mut eng)
+        return false
+    }
+    b.dxgi_dupl = dupl
+    eng.live_com_refs += 1u64
+
+    // Query D3D11 Video Device & Video Context for BGRA -> NV12 VideoProcessor
+    b.video_device = cap_com_query(dev, cap_iid_id3d11_video_device())
+    b.video_context = cap_com_query(ctx, cap_iid_id3d11_video_context())
+    if b.video_device != 0u64 { eng.live_com_refs += 1u64 }
+    if b.video_context != 0u64 { eng.live_com_refs += 1u64 }
+
+    // Create 2-surface NV12 GPU pool (default 720p30)
+    let tex_desc = CaptureTexture2DDesc {
+        width: eng.config.width,
+        height: eng.config.height,
+        mip_levels: 1u32,
+        array_size: 1u32,
+        format: DXGI_FORMAT_NV12,
+        sample_count: 1u32,
+        sample_quality: 0u32,
+        usage: D3D11_USAGE_DEFAULT,
+        bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER,
+        cpu_access_flags: 0u32,
+        misc_flags: 0u32,
+    }
+    let heap = CaptureWinApi.get_process_heap()
+    let desc_ptr = if heap != 0u64 {
+        CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 44u64)
+    } else { 0u64 }
+    if desc_ptr != 0u64 {
+        let p = std.ffi.MutPtr.from_raw<CaptureTexture2DDesc>(desc_ptr)
+        p.write_at(0u64, tex_desc)
+        let fp_ct = cap_vtbl_slot(dev, VTBL_ID3D11DEVICE_CREATE_TEXTURE2D)
+        if fp_ct != 0u64 {
+            let t0: u64 = 0u64
+            let t1: u64 = 0u64
+            if CaptureComVtbl.d3d11_device_create_texture2d(fp_ct, dev, desc_ptr, 0u64, mut t0) >= 0i32 && t0 != 0u64 {
+                b.nv12_tex0 = t0
+                eng.live_com_refs += 1u64
+            }
+            if CaptureComVtbl.d3d11_device_create_texture2d(fp_ct, dev, desc_ptr, 0u64, mut t1) >= 0i32 && t1 != 0u64 {
+                b.nv12_tex1 = t1
+                eng.live_com_refs += 1u64
+            }
+        }
+        let _ = CaptureWinApi.heap_free(heap, 0u32, desc_ptr)
+    }
+
+    // Initialize Media Foundation + DXGI Device Manager + H.264 NVENC CBR MFT
+    if CaptureWinApi.mf_startup(MF_VERSION, MFSTARTUP_LITE) >= 0i32 {
+        b.mf_started = true
+        let token: u32 = 0u32
+        let mgr: u64 = 0u64
+        if CaptureWinApi.mf_create_dxgi_device_manager(mut token, mut mgr) >= 0i32 && mgr != 0u64 {
+            b.mf_dev_mgr = mgr
+            b.mf_reset_token = token
+            eng.live_com_refs += 1u64
+            let fp_rst = cap_vtbl_slot(mgr, VTBL_IMFDXGIDEVMGR_RESET_DEVICE)
+            if fp_rst != 0u64 {
+                let _ = CaptureComVtbl.mf_dxgi_devmgr_reset_device(fp_rst, mgr, dev, token)
+            }
+        }
+
+        // Enumerate hardware H.264 video encoder ONLY (NO AV1)
+        let out_type = CaptureMftRegisterTypeInfo {
+            major_type: cap_mf_media_type_video(),
+            subtype: cap_mf_video_format_h264(),
+        }
+        let acts_ptr: u64 = 0u64
+        let count: u32 = 0u32
+        let hr_mft = CaptureWinApi.mft_enum_ex(
+            cap_mft_category_video_encoder(),
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            0u64,
+            out_type,
+            mut acts_ptr,
+            mut count
+        )
+        if hr_mft >= 0i32 && acts_ptr != 0u64 && count > 0u32 {
+            let act0 = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(acts_ptr))
+            if act0 != 0u64 {
+                b.h264_activate = act0
+                eng.live_com_refs += 1u64
+                let enc: u64 = 0u64
+                let fp_act = cap_vtbl_slot(act0, VTBL_IMFACTIVATE_ACTIVATE_OBJECT)
+                if fp_act != 0u64 && CaptureComVtbl.mf_activate_object(fp_act, act0, cap_iid_imf_transform(), mut enc) >= 0i32 && enc != 0u64 {
+                    b.h264_encoder = enc
+                    eng.live_com_refs += 1u64
+
+                    // Bind DXGI device manager
+                    if b.mf_dev_mgr != 0u64 {
+                        let fp_msg = cap_vtbl_slot(enc, VTBL_IMFTRANSFORM_PROCESS_MESSAGE)
+                        if fp_msg != 0u64 {
+                            let _ = CaptureComVtbl.mft_process_message(fp_msg, enc, MFT_MESSAGE_SET_D3D_MANAGER, b.mf_dev_mgr)
+                        }
+                    }
+
+                    // Configure CBR, low-latency, 1-2s GOP via ICodecAPI
+                    let codec_api = cap_com_query(enc, cap_iid_icodec_api())
+                    if codec_api != 0u64 {
+                        let fp_sv = cap_vtbl_slot(codec_api, VTBL_ICODECAPI_SET_VALUE)
+                        if fp_sv != 0u64 {
+                            let safe_bps = if bitrate_bps == 0u32 { DEFAULT_H264_BITRATE_BPS } else { bitrate_bps }
+                            let gop_frames = eng.config.fps * eng.config.gop_seconds
+                            let _ = CaptureComVtbl.codec_api_set_value(fp_sv, codec_api, cap_codecapi_rate_control_mode(), capture_variant_u32(AVENC_RATE_CONTROL_CBR))
+                            let _ = CaptureComVtbl.codec_api_set_value(fp_sv, codec_api, cap_codecapi_mean_bit_rate(), capture_variant_u32(safe_bps))
+                            let _ = CaptureComVtbl.codec_api_set_value(fp_sv, codec_api, cap_codecapi_low_latency(), capture_variant_bool(true))
+                            let _ = CaptureComVtbl.codec_api_set_value(fp_sv, codec_api, cap_codecapi_gop_size(), capture_variant_u32(gop_frames))
+                        }
+                        let _ = cap_com_release(codec_api)
+                    }
+                }
+            }
+            // Release any extra IMFActivate entries
+            let i: u32 = 1u32
+            while i < count {
+                let extra = std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(acts_ptr), i.to_u64()))
+                if extra != 0u64 {
+                    let _ = cap_com_release(extra)
+                }
+                i += 1u32
+            }
+            CaptureWinApi.co_task_mem_free(acts_ptr)
+        }
+    }
+
+    // Record VRAM estimate for 2-surface NV12 pool if adapter query unavailable
+    let (ok_vram, mem_info) = d3d11_query_vram(b)
+    if ok_vram {
+        eng.vram_bytes = mem_info.current_usage
+    } else {
+        eng.vram_bytes = ((eng.config.width.to_u64() * eng.config.height.to_u64() * 3u64) / 2u64) * eng.config.pool_count
+    }
+
+    backoff_reset(mut eng.backoff)
+    true
+}
+
+// ---- 12. Event-Driven Recovery Wait (50ms -> 1000ms Exponential Backoff) ----
+
+pub fn d3d11_wait_backoff_event(
+    b: D3D11CaptureBackend,
+    mut eng: CaptureEngine
+) -> u32 needs { CaptureWinApi } {
+    let delay_ms = backoff_next_delay_ms(mut eng.backoff)
+    if b.backoff_event != 0u64 {
+        let _ = CaptureWinApi.wait_for_single_object(b.backoff_event, delay_ms)
+    }
+    delay_ms
+}
+
+pub fn d3d11_recover_if_device_error(
+    mut b: D3D11CaptureBackend,
+    mut eng: CaptureEngine,
+    hr: i32,
+    bitrate_bps: u32
+) -> bool needs { CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    if !capture_is_device_error(hr) {
+        return false
+    }
+    d3d11_backend_release_all(mut b, mut eng)
+    let _ = d3d11_wait_backoff_event(b, mut eng)
+    d3d11_backend_init(mut b, mut eng, bitrate_bps)
+}

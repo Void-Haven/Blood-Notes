@@ -22,6 +22,12 @@ Package {
                 "advapi32",
                 "windowscodecs",
             ],
+            ld_flags: [
+                "-Wl,/DELAYLOAD:d3d11.dll",
+                "-Wl,/DELAYLOAD:dxgi.dll",
+                "-Wl,/DELAYLOAD:mfplat.dll",
+                "-Wl,/DELAYLOAD:mfreadwrite.dll",
+            ],
         },
     },
 }

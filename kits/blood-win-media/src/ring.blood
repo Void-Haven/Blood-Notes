@@ -264,13 +264,13 @@ pub fn h264_ring_clear(mut r: H264ReplayRing) {
 
 pub fn h264_ring_snapshot_from_idr(r: H264ReplayRing) -> RingSnapshot {
     let idr_idx: u64 = 0u64
-    let found: bool = false
-    for i in 0u64..r.packets.len() {
+    let found = for i in 0u64..r.packets.len() {
         if r.packets[i].is_idr {
             idr_idx = i
-            found = true
-            break
+            break true
         }
+    } else {
+        false
     }
 
     if !found {
