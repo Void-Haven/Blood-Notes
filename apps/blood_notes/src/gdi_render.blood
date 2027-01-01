@@ -33,6 +33,12 @@ pub struct BnRect {
     pub bottom: i32
 }
 
+@repr(C) @derive(Copy)
+pub struct BnSize {
+    pub cx: i32
+    pub cy: i32
+}
+
 // ---- Direct GDI32 / User32 Painting Service (Zero @indirect Mixed Here) ----
 pub extern service BnGdiWin32 {
     fn GetDC(hwnd: u64) -> u64 = "GetDC";
@@ -65,6 +71,7 @@ pub extern service BnGdiWin32 {
     fn SetBkMode(hdc: u64, mode: i32) -> i32 = "SetBkMode";
     fn SetTextColor(hdc: u64, col: u32) -> u32 = "SetTextColor";
     fn DrawTextW(hdc: u64, @ptr txt: [u16], len: i32, mut rc: BnRect, fmt: u32) -> i32 = "DrawTextW";
+    fn GetTextExtentPoint32W(hdc: u64, @ptr txt: [u16], len: i32, mut sz: BnSize) -> i32 = "GetTextExtentPoint32W";
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> u64 = "CreateRectRgn";
     fn SelectClipRgn(hdc: u64, hrgn: u64) -> i32 = "SelectClipRgn";
     fn GetStockObject(idx: i32) -> u64 = "GetStockObject";
@@ -122,16 +129,16 @@ priv fn create_font_w(height: i32, weight: i32, pitch: u32, face: str) -> u64 ne
 
 pub fn gdi_ensure_fonts(mut cache: GdiRenderCache) needs { BnGdiWin32 } {
     if cache.font_ui == 0u64 {
-        cache.font_ui = create_font_w(14i32, BN_FW_NORMAL, BN_VARIABLE_PITCH, "Segoe UI")
+        cache.font_ui = create_font_w(15i32, BN_FW_NORMAL, BN_VARIABLE_PITCH, "Segoe UI")
     }
     if cache.font_bold == 0u64 {
-        cache.font_bold = create_font_w(14i32, BN_FW_BOLD, BN_VARIABLE_PITCH, "Segoe UI")
+        cache.font_bold = create_font_w(15i32, BN_FW_SEMIBOLD, BN_VARIABLE_PITCH, "Segoe UI")
     }
     if cache.font_mono == 0u64 {
-        cache.font_mono = create_font_w(16i32, BN_FW_NORMAL, BN_FIXED_PITCH, "Consolas")
+        cache.font_mono = create_font_w(17i32, BN_FW_NORMAL, BN_FIXED_PITCH, "Consolas")
     }
     if cache.font_small == 0u64 {
-        cache.font_small = create_font_w(12i32, BN_FW_SEMIBOLD, BN_VARIABLE_PITCH, "Segoe UI")
+        cache.font_small = create_font_w(13i32, BN_FW_NORMAL, BN_VARIABLE_PITCH, "Segoe UI")
     }
 }
 
@@ -239,6 +246,40 @@ priv fn draw_text_rect(hdc: u64, font: u64, text: str, x: i32, y: i32, w: i32, h
     blood_win_storage.keep_u16(wtxt)
     if old_font != 0u64 {
         let _ = BnGdiWin32.SelectObject(hdc, old_font)
+    }
+}
+
+priv fn measure_text_width_gdi(hdc: u64, font: u64, text: str) -> i32 needs { BnGdiWin32 } {
+    if text == "" {
+        return 0i32
+    }
+    let old_font = if font != 0u64 { BnGdiWin32.SelectObject(hdc, font) } else { 0u64 }
+    let wtxt = blood_win_storage.utf8_to_utf16_z(text)
+    let wlen = if wtxt.len() > 0u64 { (wtxt.len() - 1u64).to_i32() } else { 0i32 }
+    let sz = BnSize { cx: 0i32, cy: 0i32 }
+    if wlen > 0i32 {
+        let _ = BnGdiWin32.GetTextExtentPoint32W(hdc, wtxt.view_of(), wlen, mut sz)
+    }
+    blood_win_storage.keep_u16(wtxt)
+    if old_font != 0u64 {
+        let _ = BnGdiWin32.SelectObject(hdc, old_font)
+    }
+    if sz.cx > 0i32 { sz.cx } else { 0i32 }
+}
+
+priv fn utf8_substr_render(s: str, start_b: u64, end_b: u64) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let lo = if start_b > n { n } else { start_b }
+    let hi = if end_b > n { n } else { end_b }
+    if lo >= hi {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(b[lo..hi])?
+    } catch {
+        std.Malformed { .. } => ""
     }
 }
 
@@ -881,33 +922,23 @@ priv fn render_canvas_card_body(
         .FlowService => draw_flow_shape_gdi(hdc, cache, 3u32, r, card.title, colors, is_sel)
         .FlowEnd => draw_flow_shape_gdi(hdc, cache, 4u32, r, card.title, colors, is_sel)
         .TextCard => {
+            // Borderless legacy TextCard: clean text directly on background (no heavy box or blue stripe).
+            // Show subtle selection outline only when actively selected for dragging/deleting.
             let is_editing = ui.editing_card_id == card.id
-            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, colors.card_bg, if is_sel || is_editing { colors.accent } else { colors.border })
-            fill_solid(hdc, r.x + 1i32, r.y + 4i32, 4i32, r.h - 8i32, colors.accent)
+            if is_sel || is_editing {
+                fill_round_box(hdc, r.x, r.y, r.w, r.h, 4i32, colors.bg, colors.border)
+            }
             let display_txt = if card.body == "" { "Type or dictate..." } else { card.body.clone() }
-            let txt_col = if card.body == "" { colors.muted } else { colors.card_text }
-            draw_text_rect(hdc, cache.font_ui, display_txt, r.x + 12i32, r.y + 10i32, r.w - 24i32, r.h - 20i32, txt_col, BN_DT_LEFT | BN_DT_WORDBREAK)
+            let txt_col = if card.body == "" { colors.muted } else { colors.text }
+            draw_text_rect(hdc, cache.font_mono, display_txt, r.x + 6i32, r.y + 4i32, r.w - 12i32, r.h - 8i32, txt_col, BN_DT_LEFT | BN_DT_WORDBREAK)
             if is_editing {
-                // Draw visible selection highlight rect & caret bar inside the active TextCard
                 let body_len = std.bytes.of_str(card.body).len()
                 let c_pos = if ui.editing_caret_byte <= body_len { ui.editing_caret_byte } else { body_len }
-                let a_pos = if ui.editing_sel_anchor <= body_len { ui.editing_sel_anchor } else { body_len }
-                if c_pos != a_pos {
-                    let lo = if c_pos < a_pos { c_pos } else { a_pos }
-                    let hi = if c_pos > a_pos { c_pos } else { a_pos }
-                    let sx = r.x + 12i32 + (lo.to_i32() % 28i32) * 7i32
-                    let sw = ((hi - lo).to_i32() * 7i32)
-                    let max_w = if r.w - 24i32 > 4i32 { r.w - 24i32 } else { 4i32 }
-                    let clamped_w = if sw > max_w { max_w } else if sw < 4i32 { 4i32 } else { sw }
-                    fill_solid(hdc, sx, r.y + 10i32, clamped_w, 18i32, 0x004D3624u32)
-                }
-                let cx = r.x + 12i32 + (c_pos.to_i32() % 28i32) * 7i32
-                let cy = r.y + 10i32 + (c_pos.to_i32() / 28i32) * 18i32
-                let max_cx = r.x + r.w - 14i32
-                let max_cy = r.y + r.h - 22i32
-                let caret_x = if cx > max_cx { max_cx } else { cx }
-                let caret_y = if cy > max_cy { max_cy } else { cy }
-                fill_solid(hdc, caret_x, caret_y, 2i32, 18i32, colors.accent)
+                let prefix = utf8_substr_render(card.body, 0u64, c_pos)
+                let caret_x = r.x + 6i32 + measure_text_width_gdi(hdc, cache.font_mono, prefix)
+                let max_cx = r.x + r.w - 8i32
+                let clamped_cx = if caret_x > max_cx { max_cx } else { caret_x }
+                fill_solid(hdc, clamped_cx, r.y + 4i32, 2i32, EDITOR_LINE_HEIGHT - 4i32, colors.accent)
             }
         }
         .ImageCard => {
@@ -1055,9 +1086,97 @@ priv fn render_canvas_viewport(
     let clip = BnGdiWin32.CreateRectRgn(vp.x, vp.y, vp.x + vp.w, vp.y + vp.h)
     let _ = BnGdiWin32.SelectClipRgn(hdc, clip)
 
-    // 1. Infinite dot grid
-    let dot_col = if ui_is_dark(ui) { 0x003D3126u32 } else { 0x00C0B6A8u32 }
-    draw_infinite_dot_grid(hdc, vp, ui.canvas_board.camera.cam_x, ui.canvas_board.camera.cam_y, ui.canvas_board.camera.zoom, dot_col)
+    // 1. Clean solid canvas background (ZERO dots!) with Notepad++-style 1 2 3 ... live numbered lines
+    let gutter_x = vp.x
+    fill_solid(hdc, gutter_x, vp.y, EDITOR_GUTTER_WIDTH, vp.h, colors.sidebar_bg)
+    draw_line(hdc, gutter_x + EDITOR_GUTTER_WIDTH - 1i32, vp.y, gutter_x + EDITOR_GUTTER_WIDTH - 1i32, vp.y + vp.h, 1i32, colors.border)
+
+    let text_x = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X
+    let text_w = if vp.w > EDITOR_GUTTER_WIDTH + EDITOR_PAD_X * 2i32 { vp.w - EDITOR_GUTTER_WIDTH - EDITOR_PAD_X * 2i32 } else { 100i32 }
+    let base_y = vp.y + EDITOR_PAD_Y - ui.scroll_y
+    let visible_rows = ((vp.h - EDITOR_PAD_Y) / EDITOR_LINE_HEIGHT) + 2i32
+    let min_rows: u64 = if visible_rows > 0i32 { visible_rows.to_u64() } else { 1u64 }
+    let sel_lo = if ui.sel_anchor_byte <= ui.caret_byte { ui.sel_anchor_byte } else { ui.caret_byte }
+    let sel_hi = if ui.sel_anchor_byte <= ui.caret_byte { ui.caret_byte } else { ui.sel_anchor_byte }
+    let has_sel = sel_lo != sel_hi && ui.editing_card_id == ""
+    let sel_bg = if ui_is_dark(ui) { 0x00523A24u32 } else { 0x00F4DEC0u32 }
+
+    if ui_has_active_tab(ui) {
+        let idx = ui.app.active_tab
+        let doc = ui.app.tabs[idx].doc
+        let full_text = vitae_doc.pt_to_str(doc.active_text)
+        let lines = split_text_lines_render(full_text)
+        let doc_lines = lines.len()
+        let draw_rows = if doc_lines > min_rows { doc_lines } else { min_rows }
+        let line_byte_start: u64 = 0u64
+
+        for li in 0u64..draw_rows {
+            let line_y = base_y + (li.to_i32() * EDITOR_LINE_HEIGHT)
+            let in_view = line_y + EDITOR_LINE_HEIGHT >= vp.y && line_y <= vp.y + vp.h
+            let is_caret_line = li == ui.caret_line && ui.editing_card_id == ""
+            let line_txt = if li < doc_lines { lines[li] } else { "" }
+            let line_blen = std.bytes.of_str(line_txt).len()
+            let line_byte_end = line_byte_start + line_blen
+
+            if in_view {
+                // Subtle current-line highlight band across active line (Notepad++ / VS Code style)
+                if is_caret_line {
+                    fill_solid(hdc, vp.x + EDITOR_GUTTER_WIDTH, line_y, vp.w - EDITOR_GUTTER_WIDTH, EDITOR_LINE_HEIGHT, colors.find_bar_bg)
+                }
+
+                // Crisp right-aligned line number in gutter (1, 2, 3, ...)
+                let ln_str = "${li + 1u64}"
+                let ln_col = if is_caret_line { colors.accent } else { colors.muted }
+                draw_text_rect(hdc, cache.font_small, ln_str, gutter_x + 4i32, line_y, EDITOR_GUTTER_WIDTH - 12i32, EDITOR_LINE_HEIGHT, ln_col, BN_DT_RIGHT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+                if li < doc_lines {
+                    // Selection highlight measured precisely via GetTextExtentPoint32W
+                    if has_sel && sel_hi > line_byte_start && sel_lo < line_byte_end {
+                        let lo_b = if sel_lo > line_byte_start { sel_lo - line_byte_start } else { 0u64 }
+                        let hi_b = if sel_hi < line_byte_end { sel_hi - line_byte_start } else { line_blen }
+                        let pre_s = utf8_substr_render(line_txt, 0u64, lo_b)
+                        let sel_s = utf8_substr_render(line_txt, lo_b, hi_b)
+                        let sx = text_x + measure_text_width_gdi(hdc, cache.font_mono, pre_s)
+                        let sw = measure_text_width_gdi(hdc, cache.font_mono, sel_s)
+                        fill_solid(hdc, sx, line_y + 2i32, if sw > 4i32 { sw } else { 4i32 }, EDITOR_LINE_HEIGHT - 4i32, sel_bg)
+                    }
+
+                    // Active Find query highlight
+                    if ui.app.find.open && ui.app.find.query != "" {
+                        let opts = vitae_doc.FindOptions {
+                            case_sensitive: ui.app.find.case_sensitive,
+                            whole_word: ui.app.find.whole_word,
+                        }
+                        let hits = vitae_doc.find_all_in_str(line_txt, ui.app.find.query, opts)
+                        for hi in 0u64..hits.len() {
+                            let (bs, be) = hits[hi]
+                            let pre_f = utf8_substr_render(line_txt, 0u64, bs)
+                            let hit_f = utf8_substr_render(line_txt, bs, be)
+                            let hx = text_x + measure_text_width_gdi(hdc, cache.font_mono, pre_f)
+                            let hw = measure_text_width_gdi(hdc, cache.font_mono, hit_f)
+                            fill_solid(hdc, hx, line_y + 2i32, if hw > 6i32 { hw } else { 6i32 }, EDITOR_LINE_HEIGHT - 4i32, colors.stripe_warn)
+                        }
+                    }
+
+                    // Borderless crisp Consolas 17px line text directly on clean background
+                    draw_text_rect(hdc, cache.font_mono, line_txt, text_x, line_y, text_w, EDITOR_LINE_HEIGHT, colors.text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                }
+
+                // Crisp 2px accent caret bar measured precisely via GetTextExtentPoint32W
+                if is_caret_line {
+                    let c_off = if ui.caret_byte >= line_byte_start { ui.caret_byte - line_byte_start } else { 0u64 }
+                    let clamped_c = if c_off <= line_blen { c_off } else { line_blen }
+                    let before_caret = utf8_substr_render(line_txt, 0u64, clamped_c)
+                    let cx = text_x + measure_text_width_gdi(hdc, cache.font_mono, before_caret)
+                    fill_solid(hdc, cx, line_y + 3i32, 2i32, EDITOR_LINE_HEIGHT - 6i32, colors.accent)
+                }
+            }
+            if li < doc_lines {
+                line_byte_start = line_byte_end + 1u64
+            }
+        }
+        ui.content_total_h = (doc_lines.to_i32() * EDITOR_LINE_HEIGHT) + EDITOR_PAD_Y * 2i32 + 240i32
+    }
 
     // 2. Connectors between cards (drawn underneath cards)
     let ci: u64 = 0u64
@@ -1474,28 +1593,34 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
     }
 
     // Unified Single-Canvas Visual Proof: live_one_canvas_media.png (1280x800)
+    // ZERO dots + Notepad++-style 1 2 3 ... borderless live typing + Flowchart + WIC Image + H.264 Video + Ink
     let ui = runtime_ui_state_new()
     action_refresh_vault_sidebar(mut ui)
     ui.onnx_status_label = onnx_lbl
     ui.flowchart_ribbon_open = true
     ui.active_flow_tool = FlowRibbonTool.Select
     ui.canvas_board = vitae_doc.canvas_board_new()
-    ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
+    ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.72 }
 
-    // 1. Flowchart shapes & connector arrow
-    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 36.0, 32.0, "Start")
-    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 260.0, 32.0, "Capture Media")
-    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 490.0, 32.0, "Valid?")
-    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 730.0, 32.0, "Save Vitae")
+    // 1. Live borderless Notepad++-style numbered lines (NO clunky TextCard box!)
+    let proof_doc = "Blood Notes v26.00.2\nZero dots. Crisp ClearType.\nJust type live on 1 2 3 lines:\n  -> Notes, media & ink unified!"
+    let idx0 = ui.app.active_tab
+    ui.app.tabs[idx0].doc.active_text = vitae_doc.piece_table_from_str(proof_doc)
+    ui.app.tabs[idx0].dirty = false
+    ui.caret_byte = std.bytes.of_str(proof_doc).len()
+    ui.sel_anchor_byte = ui.caret_byte
+    ui.editing_card_id = ""
+    ui.selected_card_id = ""
+    ui_sync_caret(mut ui)
+
+    // 2. Flowchart shapes & connector arrow (placed cleanly to the right of live text)
+    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 540.0, 22.0, "Start")
+    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 760.0, 22.0, "Capture")
+    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 990.0, 22.0, "Valid?")
+    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 1220.0, 22.0, "Save")
     let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_start, id_step, "")
     let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_step, id_dec, "")
     let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_dec, id_end, "YES")
-
-    // 2. Editable Text Card with visible caret bar
-    let id_txt = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, 36.0, 148.0, "One Canvas v26.00.2\nClick anywhere to type!")
-    ui.editing_card_id = id_txt
-    ui.editing_caret_byte = 19u64
-    ui.editing_sel_anchor = 19u64
 
     // 3. REAL Image Card: write colorful PNG to temp file and decode via WIC!
     let tmp_png = "${out_dir}\\_proof_img_src.png"
@@ -1516,7 +1641,7 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
         }
         .Err(_) => {}
     }
-    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 620.0, 148.0, 560u32, 315u32, tmp_png.clone(), "Screenshot (WIC decoded)")
+    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 720.0, 195.0, 560u32, 315u32, tmp_png.clone(), "Screenshot (WIC decoded)")
     ui.selected_card_id = id_img
 
     // 4. REAL Playing Video Card: encode multi-frame H.264 MP4 -> play via live_video_open/play -> poll live decoded frame!
@@ -1566,7 +1691,7 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
             blood_win_media.live_video_close(pctx)
         }
     }
-    let id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 36.0, 300.0, vid_w.to_u32(), vid_h.to_u32(), live_dur_ms, "", tmp_mp4.clone(), "Live Video (H.264 f#${live_fseq})")
+    let id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 100.0, 310.0, vid_w.to_u32(), vid_h.to_u32(), live_dur_ms, "", tmp_mp4.clone(), "Live Video (H.264 f#${live_fseq})")
     ui.active_video_card_id = id_vid.clone()
     ui.active_video_playing = true
     for vi in 0u64..ui.canvas_board.cards.len() {
@@ -1582,31 +1707,31 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
     ui.world_ink.active_color_index = 0u32 // Cyan Pen
     ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
     ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Pen
-    let spen = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 500.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 690.0, 470.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 760.0, 520.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 840.0, 480.0)
+    let spen = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 720.0, 575.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 790.0, 545.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 860.0, 595.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 940.0, 555.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, spen)
 
     ui.world_ink.active_color_index = 1u32 // Yellow Highlighter
     ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Thick
     ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Highlighter
-    let shi = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 560.0)
-    blood_win_canvas.world_ink_extend_stroke(mut shi, 860.0, 560.0)
+    let shi = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 720.0, 635.0)
+    blood_win_canvas.world_ink_extend_stroke(mut shi, 960.0, 635.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, shi)
 
     ui.world_ink.active_color_index = 2u32 // Red Arrow
     ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
     ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
-    let sarr = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 870.0, 530.0)
-    blood_win_canvas.world_ink_extend_stroke(mut sarr, 970.0, 470.0)
+    let sarr = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 970.0, 605.0)
+    blood_win_canvas.world_ink_extend_stroke(mut sarr, 1070.0, 545.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, sarr)
 
     ui.world_ink.active_color_index = 4u32 // Purple Circle
     ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
     ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Circle
-    let scir = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 960.0, 490.0)
-    blood_win_canvas.world_ink_extend_stroke(mut scir, 1080.0, 590.0)
+    let scir = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 1060.0, 565.0)
+    blood_win_canvas.world_ink_extend_stroke(mut scir, 1180.0, 665.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, scir)
 
     ui.app.status_message = "One Canvas | WIC=${wic_ok} | VideoFrame=${live_fseq} pos=${live_pos_ms}ms"

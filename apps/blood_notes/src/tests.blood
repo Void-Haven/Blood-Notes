@@ -358,35 +358,42 @@ test "media_fmp4_and_onnx_system32_guard" {
 
 test "wave_b_canvas_click_anywhere_type_delete_and_undo" {
     let ui = runtime_ui_state_new()
-    ui.canvas_board = vitae_doc.canvas_board_new()
-
-    // Click empty spot on canvas -> arms click; first WM_CHAR creates TextCard and selects it
-    let layout = compute_chrome_layout(1280i32, 800i32, true, false)
-    let vp = ui_canvas_viewport_rect(layout, ui)
-    let out = ui_hit_test_and_click(mut ui, vp.x + 120i32, vp.y + 90i32)
-    let handled = match out { .Handled => true, _ => false }
-    assert(handled)
-    assert(ui.armed_click_active)
+    // Launch opens Welcome.vitae directly on live numbered lines with zero TextCard boxes!
     assert(ui.canvas_board.cards.len() == 0u64)
 
-    // Type straight into the armed spot -> spawns TextCard
-    ui_insert_text(mut ui, "Hello Canvas")
+    // Click empty canvas space -> NEVER spawns a TextCard box; places live document caret!
+    let layout = compute_chrome_layout(1280i32, 800i32, true, false)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    let start_len = vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text)
+    let out = ui_hit_test_and_click(mut ui, vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + 18i32, vp.y + EDITOR_PAD_Y + 2i32)
+    let handled = match out { .Handled => true, _ => false }
+    assert(handled)
     assert(!ui.armed_click_active)
-    assert(ui.canvas_board.cards.len() == 1u64)
-    assert(ui.selected_card_id != "")
-    assert(ui.canvas_board.cards[0u64].body == "Hello Canvas")
-    ui_handle_backspace(mut ui)
-    assert(ui.canvas_board.cards[0u64].body == "Hello Canva")
+    assert(ui.canvas_board.cards.len() == 0u64)
+    assert(ui.selected_card_id == "")
+    assert(ui.editing_card_id == "")
+    assert(ui.caret_line == 0u64)
 
-    // Zoom at cursor & pan
+    // Type straight into the live borderless numbered-line document (zero TextCard spawned!)
+    ui_insert_text(mut ui, "LIVE ")
+    assert(ui.canvas_board.cards.len() == 0u64)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == start_len + 5u64)
+    ui_handle_backspace(mut ui)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == start_len + 4u64)
+
+    // Clicking below the last line gently extends blank numbered lines so caret lands on that line
+    let _ = ui_hit_test_and_click(mut ui, vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X, vp.y + EDITOR_PAD_Y + (EDITOR_LINE_HEIGHT * 12i32))
+    assert(ui.canvas_board.cards.len() == 0u64)
+    assert(ui.caret_line == 12u64)
+
+    // Ctrl+Wheel zooms canvas
     ui_canvas_wheel(mut ui, 120i32, vp.x + 200i32, vp.y + 200i32, true)
     assert(ui.canvas_board.camera.zoom > 1.0)
 
-    // Delete via Delete key, then undo restores the card!
-    ui_handle_delete(mut ui)
-    assert(ui.canvas_board.cards.len() == 0u64)
+    // Plain Wheel scrolls live numbered lines vertically
+    ui_canvas_wheel(mut ui, -120i32, vp.x + 200i32, vp.y + 200i32, false)
+    assert(ui.scroll_y > 0i32)
     assert(ui_undo(mut ui))
-    assert(ui.canvas_board.cards.len() == 1u64)
 }
 
 test "wave_b_flowchart_ribbon_place_connect_and_ink_ribbon" {
