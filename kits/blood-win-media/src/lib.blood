@@ -1,6 +1,10 @@
 namespace blood_win_media
 
-pub const BLOOD_WIN_MEDIA_VERSION: str = "0.1.0"
+// ============================================================================
+// blood-win-media — Public Kit Surface (M4.1 Capture/Ring/fMP4 + M4.2 Playback/Thumb)
+// ============================================================================
+
+pub const BLOOD_WIN_MEDIA_VERSION: str = "0.2.0"
 pub const H264_RING_CAP_BYTES: u64 = 25165824u64
 pub const AUDIO_RING_CAP_BYTES: u64 = 3670016u64
 pub const NV12_POOL_COUNT: u64 = 2u64
@@ -12,7 +16,20 @@ pub const DEFAULT_VIDEO_FPS: u32 = 30u32
 pub const DEFAULT_GOP_SECONDS: u32 = 2u32
 pub const DEFAULT_AUDIO_SAMPLE_RATE: u32 = 48000u32
 pub const DEFAULT_AUDIO_CHANNELS: u16 = 2u16
+pub const ARMED_VRAM_BUDGET_BYTES: u64 = 33554432u64 // 32 MB
 
 pub fn blood_win_media_version() -> str {
     BLOOD_WIN_MEDIA_VERSION
+}
+
+pub fn create_default_capture_engine() -> CaptureEngine {
+    capture_engine_new(capture_config_default())
+}
+
+pub fn create_default_player() -> MediaPlayer {
+    media_player_new(player_config_default())
+}
+
+pub fn create_default_thumbnail_config() -> ThumbnailConfig {
+    thumbnail_config_default()
 }
