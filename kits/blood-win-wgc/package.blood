@@ -1,28 +1,29 @@
 Package {
     name: "blood_win_wgc",
     version: "0.1.0",
+    caps: [],
     deps: [
         Dep {
             name: "blood_win_com",
             source: .Path { path: "../../vendor/blood-win-kits/blood-win-com" },
+            caps: [],
             allow_ffi: true,
         },
         Dep {
             name: "blood_win_dxgi_mf",
             source: .Path { path: "../../vendor/blood-win-kits/blood-win-dxgi-mf" },
+            caps: [],
             allow_ffi: true,
         },
         Dep {
             name: "blood_png",
             source: .Path { path: "../../vendor/blood-win-kits/blood-png" },
+            caps: [],
             allow_ffi: true,
         },
     ],
     ffi: Ffi {
-        symbols: [
-            "*",
-            "@indirect",
-        ],
+        symbols: ["BeginPaint", "BitBlt", "bn_region_snip_wnd_proc", "CreateCompatibleDC", "CreateDIBSection", "CreateDirect3D11DeviceFromDXGIDevice", "CreatePen", "CreateSolidBrush", "CreateWindowExW", "D3D11CreateDevice", "DefWindowProcW", "DeleteDC", "DeleteObject", "DestroyWindow", "DispatchMessageW", "DrawTextW", "EndPaint", "FillRect", "GetDC", "GetLastError", "GetModuleHandleW", "GetMonitorInfoW", "GetProcessHeap", "GetStockObject", "GetSystemMetrics", "GetTickCount64", "GetWindowLongPtrW", "HeapAlloc", "HeapFree", "InvalidateRect", "LoadCursorW", "memcpy", "memset", "MonitorFromPoint", "PeekMessageW", "Rectangle", "RegisterClassExW", "ReleaseCapture", "ReleaseDC", "SelectObject", "SetBkMode", "SetCapture", "SetFocus", "SetForegroundWindow", "SetTextColor", "SetWindowLongPtrW", "ShowWindow", "TranslateMessage", "UpdateWindow", "WaitMessage", "wgc_cb_addref", "wgc_cb_release", "wgc_closed_invoke", "wgc_closed_qi", "wgc_frame_arrived_invoke", "wgc_frame_arrived_qi", "@indirect"],
         windows: Link {
             ld_flags: [
                 "-Wl,/DELAYLOAD:d3d11.dll",

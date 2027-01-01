@@ -1,11 +1,9 @@
 Package {
     name: "blood_win_text",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: [
-            "*",
-            "@indirect",
-        ],
+        symbols: ["CloseClipboard", "CloseHandle", "CoCreateInstance", "CoInitializeEx", "CoUninitialize", "CreateFileW", "D2D1CreateFactory", "D3D11CreateDevice", "DeleteFileW", "DWriteCreateFactory", "EmptyClipboard", "GetClipboardData", "GetProcessHeap", "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "HeapAlloc", "HeapFree", "ImmGetContext", "ImmReleaseContext", "ImmSetCompositionWindow", "KillTimer", "OpenClipboard", "PropVariantClear", "SetClipboardData", "SetTimer", "WriteFile", "@indirect"],
         windows: Link {
             libs: [
                 "d3d11",
