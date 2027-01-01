@@ -140,6 +140,7 @@ extern service BnDxgiTrimVtbl {
 
 // ---- Win32 UI Imports (Direct C ABI, No @indirect Mixed Here) ----
 extern service BnWin32Ui {
+    fn SetProcessDpiAwarenessContext(dpi_ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
     fn GetCommandLineW() -> u64 = "GetCommandLineW";
     fn GetKeyState(n_virt_key: i32) -> i16 = "GetKeyState";
     fn GetOpenFileNameW(ofn: u64) -> i32 = "GetOpenFileNameW";
@@ -882,6 +883,9 @@ pub fn run_interactive_gui() -> u8 needs {
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
     std.Unsafe,
 } {
+    // Per-Monitor DPI Awareness v2 for razor-sharp 1:1 ClearType rendering
+    let _ = BnWin32Ui.SetProcessDpiAwarenessContext(-4i64)
+
     let ui = runtime_ui_state_new()
     action_refresh_vault_sidebar(mut ui)
 

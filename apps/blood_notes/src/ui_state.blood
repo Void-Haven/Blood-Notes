@@ -39,12 +39,12 @@ pub enum UiClickOutcome {
     OpenSidebarPath(str)
 }
 
-// ---- Editor Metrics (96 DPI Baseline) ----
-pub const EDITOR_GUTTER_WIDTH: i32  = 48i32
-pub const EDITOR_LINE_HEIGHT: i32   = 22i32
+// ---- Editor Metrics (Per-Monitor DPI v2 Crisp ClearType Baseline) ----
+pub const EDITOR_GUTTER_WIDTH: i32  = 52i32
+pub const EDITOR_LINE_HEIGHT: i32   = 25i32
 pub const EDITOR_CHAR_WIDTH: i32    = 9i32
-pub const EDITOR_PAD_X: i32         = 14i32
-pub const EDITOR_PAD_Y: i32         = 12i32
+pub const EDITOR_PAD_X: i32         = 16i32
+pub const EDITOR_PAD_Y: i32         = 14i32
 
 // ---- Navigation Virtual Keys ----
 pub const BN_VK_BACK: u64           = 0x08u64
@@ -174,8 +174,9 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
     let (line0, col0) = vitae_doc.pt_byte_to_line_col(app.tabs[0u64].doc.active_text, end_byte)
     app.tabs[0u64].doc.caret_byte = end_byte
 
-    let init_note = vitae_doc.doc_to_note_json(app.tabs[0u64].doc)
-    let init_board = vitae_doc.canvas_from_note_json(init_note)
+    // Keep canvas_board clean of redundant welcome TextCard boxes so the user
+    // immediately sees the borderless Notepad++-style 1 2 3 ... live lines.
+    let init_board = vitae_doc.canvas_board_new()
 
     RuntimeUiState {
         app: app,
@@ -502,14 +503,19 @@ pub fn ui_canvas_lbuttondblclk(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
 }
 
 pub fn ui_active_text_card_caret_screen(ui: RuntimeUiState) -> (i32, i32, bool) {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
     if ui.editing_card_id == "" {
+        if ui_has_active_tab(ui) {
+            let cx = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + (ui.caret_col.to_i32() * EDITOR_CHAR_WIDTH)
+            let cy = vp.y + EDITOR_PAD_Y - ui.scroll_y + (ui.caret_line.to_i32() * EDITOR_LINE_HEIGHT)
+            return (cx, cy, true)
+        }
         return (0i32, 0i32, false)
     }
     match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
         .Some(ci) => {
             let card = ui.canvas_board.cards[ci]
-            let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
-            let vp = ui_canvas_viewport_rect(layout, ui)
             let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
             let c_pos = ui.editing_caret_byte.to_i32()
             let cx = x0.to_i32() + 12i32 + (c_pos % 28i32) * 7i32
@@ -1078,8 +1084,7 @@ pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_
             k += 1u64
         }
     }
-    let step_y = (delta / 120i32).to_f64() * 48.0
-    ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
+    ui_scroll_wheel(mut ui, delta)
 }
 
 pub fn ui_is_dark(ui: RuntimeUiState) -> bool {
@@ -1195,39 +1200,34 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
         ui.app.find.replacement = "${ui.app.find.replacement}${text}"
         return
     }
-    if ui.editing_card_id == "" && ui.armed_click_active {
-        vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
-        let new_id = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, ui.armed_world_x, ui.armed_world_y, text)
-        let blen = std.bytes.of_str(text).len()
-        ui.selected_card_id = new_id.clone()
-        ui.editing_card_id = new_id
-        ui.editing_caret_byte = blen
-        ui.editing_sel_anchor = blen
-        ui.armed_click_active = false
-        ui.last_edit_kind = LAST_EDIT_CANVAS
-        if ui_has_active_tab(ui) {
-            ui.app.tabs[ui.app.active_tab].dirty = true
-        }
-        return
-    }
     if ui.editing_card_id != "" || ui.selected_card_id != "" {
         if ui_canvas_append_to_selected_card(mut ui, text) {
             return
         }
     }
+    ui.armed_click_active = false
     if !ui_has_active_tab(ui) {
         let _ = app_new_vitae_tab(mut ui.app, "Untitled.vitae", "")
         ui.caret_byte = 0u64
+        ui.sel_anchor_byte = 0u64
     }
     let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    let sa = if ui.sel_anchor_byte > max_b { max_b } else { ui.sel_anchor_byte }
+    let sb = if ui.caret_byte > max_b { max_b } else { ui.caret_byte }
+    let before = if sa <= sb { sa } else { sb }
+    if sa != sb {
+        let hi = if sa <= sb { sb } else { sa }
+        let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, before, hi - before, sb, before)
+    }
     let byte_len = std.bytes.of_str(text).len()
-    let before = ui.caret_byte
     let after = before + byte_len
     vitae_doc.pt_insert_tx(mut ui.app.tabs[idx].doc.active_text, before, text, before, after, true)
     ui.caret_byte = after
     ui.sel_anchor_byte = after
     ui.app.tabs[idx].dirty = true
     ui.last_edit_was_ink = false
+    ui.last_edit_kind = LAST_EDIT_TEXT
     ui_sync_caret(mut ui)
     if ui.app.find.open {
         let _ = app_find_matches(mut ui.app)
@@ -1296,10 +1296,31 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
             return
         }
     }
-    if !ui_has_active_tab(ui) || ui.caret_byte == 0u64 {
+    if !ui_has_active_tab(ui) {
         return
     }
     let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    let sa = if ui.sel_anchor_byte > max_b { max_b } else { ui.sel_anchor_byte }
+    let sb = if ui.caret_byte > max_b { max_b } else { ui.caret_byte }
+    if sa != sb {
+        let lo = if sa <= sb { sa } else { sb }
+        let hi = if sa <= sb { sb } else { sa }
+        let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, lo, hi - lo, sb, lo)
+        ui.caret_byte = lo
+        ui.sel_anchor_byte = lo
+        ui.app.tabs[idx].dirty = true
+        ui.last_edit_was_ink = false
+        ui.last_edit_kind = LAST_EDIT_TEXT
+        ui_sync_caret(mut ui)
+        if ui.app.find.open {
+            let _ = app_find_matches(mut ui.app)
+        }
+        return
+    }
+    if ui.caret_byte == 0u64 {
+        return
+    }
     let full = vitae_doc.pt_to_str(ui.app.tabs[idx].doc.active_text)
     let raw = std.bytes.of_str(full)
     let b = raw.view_of()
@@ -1492,7 +1513,9 @@ pub fn ui_move_caret_ex(mut ui: RuntimeUiState, vk: u64, shift_held: bool) {
         let target = ui.caret_line + 10u64
         ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, target, ui.caret_col)
     }
-    ui.sel_anchor_byte = ui.caret_byte
+    if !shift_held {
+        ui.sel_anchor_byte = ui.caret_byte
+    }
     ui_sync_caret(mut ui)
 }
 
@@ -2095,15 +2118,43 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                             return .Handled
                         }
                         .None => {
-                            // Arm click-empty-canvas spot; TextCard is created on first WM_CHAR or dictation!
+                            // Never spawn a clunky TextCard box on empty canvas click!
+                            // Immediately place the borderless Notepad++ numbered-line caret.
                             ui.selected_card_id = ""
                             ui.editing_card_id = ""
                             ui.editing_caret_byte = 0u64
                             ui.editing_sel_anchor = 0u64
-                            ui.armed_click_active = true
-                            ui.armed_world_x = wx
-                            ui.armed_world_y = wy
-                            ui.app.status_message = "Click armed — start typing or dictating"
+                            ui.armed_click_active = false
+                            if ui_has_active_tab(ui) {
+                                let idx = ui.app.active_tab
+                                let text_x = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X
+                                let text_y = vp.y + EDITOR_PAD_Y - ui.scroll_y
+                                let rel_y = y - text_y
+                                let line_idx: u64 = if rel_y > 0i32 { (rel_y / EDITOR_LINE_HEIGHT).to_u64() } else { 0u64 }
+                                let rel_x = x - text_x
+                                let col_idx: u64 = if rel_x > 0i32 { ((rel_x + EDITOR_CHAR_WIDTH / 2i32) / EDITOR_CHAR_WIDTH).to_u64() } else { 0u64 }
+                                let total_lines = vitae_doc.pt_line_count(ui.app.tabs[idx].doc.active_text)
+                                if line_idx >= total_lines && line_idx < total_lines + 40u64 {
+                                    let add_count = (line_idx + 1u64) - total_lines
+                                    let nl_buf = std.bytes.Bytes.new()
+                                    let ni: u64 = 0u64
+                                    while ni < add_count {
+                                        nl_buf.push_byte(10u8)
+                                        ni += 1u64
+                                    }
+                                    let nl_str = try { nl_buf.to_str()? } catch { std.Malformed { .. } => "\n" }
+                                    let end_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+                                    let after_b = end_b + std.bytes.of_str(nl_str).len()
+                                    vitae_doc.pt_insert_tx(mut ui.app.tabs[idx].doc.active_text, end_b, nl_str, end_b, after_b, true)
+                                    ui.app.tabs[idx].dirty = true
+                                }
+                                let pt = ui.app.tabs[idx].doc.active_text
+                                ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, line_idx, col_idx)
+                                ui.sel_anchor_byte = ui.caret_byte
+                                ui.last_edit_kind = LAST_EDIT_TEXT
+                                ui_sync_caret(mut ui)
+                                ui.app.status_message = "Ln ${ui.caret_line + 1u64}, Col ${ui.caret_col + 1u64}"
+                            }
                             return .Handled
                         }
                     }
