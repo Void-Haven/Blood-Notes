@@ -1,0 +1,179 @@
+namespace blood_win_media
+
+// ============================================================================
+// M4.2 Offline Integration & Hardware Contract Tests (Pure Blood 0.0.26)
+//
+// Covers:
+//   1. Player lifecycle, custom A/V clock sync, seek, volume [0.0..1.0],
+//      WASAPI event-driven flag invariant, and zero leaked COM refs.
+//   2. Crash-truncated fragmented MP4 playability (ftyp + moov + 3 moof/mdat
+//      fragments truncated mid-fragment 3 -> plays valid 2-fragment prefix).
+//   3. NV12 / BGRA -> RGBA -> downscale -> valid PNG thumbnail encoding.
+//   4. First-keyframe thumbnail extraction from fragmented MP4.
+//   5. GTX 980 VRAM budget & end-to-end smoke contract (idle 0 MB delta,
+//      armed <= 32 MB, teardown 0 leaked COM handles & baseline VRAM).
+// ============================================================================
+
+fn m42_slice_u8(data: Vec<u8>, len: u64) -> Vec<u8> {
+    let n = if len > data.len() { data.len() } else { len }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(data[i])
+    }
+    out
+}
+
+fn m42_make_fmp4_three_frags() -> Vec<u8> {
+    let sps = extract_nalu_by_type(make_annex_b_sps(), 7u8)
+    let pps = extract_nalu_by_type(make_annex_b_pps(), 8u8)
+    let w = fmp4_writer_new(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS, sps, pps)
+    let _ = fmp4_write_init_segment(mut w)
+
+    let frag1 = Vec.new<H264Packet>()
+    frag1.push(H264Packet { data: make_annex_b_idr(24u64), pts_100ns: 0i64, dts_100ns: 0i64, duration_100ns: 333333i64, is_idr: true })
+    let _ = fmp4_write_fragment(mut w, frag1)
+
+    let frag2 = Vec.new<H264Packet>()
+    frag2.push(H264Packet { data: make_annex_b_pframe(20u64), pts_100ns: 333333i64, dts_100ns: 333333i64, duration_100ns: 333333i64, is_idr: false })
+    let _ = fmp4_write_fragment(mut w, frag2)
+
+    let frag3 = Vec.new<H264Packet>()
+    frag3.push(H264Packet { data: make_annex_b_pframe(20u64), pts_100ns: 666666i64, dts_100ns: 666666i64, duration_100ns: 333333i64, is_idr: false })
+    let _ = fmp4_write_fragment(mut w, frag3)
+
+    w.output
+}
+
+test "player_lifecycle_clock_seek_and_volume" {
+    let p = create_default_player()
+    assert (p.state) == (PLAYER_STOPPED)
+    assert (media_player_total_com_refs(p)) == (0u64)
+    assert(p.audio.event_driven)
+    assert ((p.audio.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK)) == (AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
+
+    let mp4 = m42_make_fmp4_three_frags()
+    assert(media_player_open_fmp4(mut p, mp4, 1000000i64))
+    assert (p.state) == (PLAYER_OPENED)
+    assert (p.valid_fragments) == (3u32)
+    assert(!p.truncated_tail)
+    assert(media_player_total_com_refs(p) > 0u64)
+
+    // Volume clamping [0.0..1.0]
+    assert (media_player_set_volume(mut p, -0.5f32)) == (0.0f32)
+    assert (media_player_set_volume(mut p, 1.5f32)) == (1.0f32)
+    assert (media_player_set_volume(mut p, 0.75f32)) == (0.75f32)
+
+    // Play & advance A/V clock
+    assert(media_player_play(mut p))
+    assert (p.state) == (PLAYER_PLAYING)
+    assert (media_player_tick(mut p, 333333i64)) == (333333i64)
+    assert (p.decoded_video_frames) == (1u64)
+    assert (p.decoded_audio_frames) == (1u64)
+
+    // Pause stops clock progression
+    assert(media_player_pause(mut p))
+    assert (p.state) == (PLAYER_PAUSED)
+    assert (media_player_tick(mut p, 333333i64)) == (333333i64)
+
+    // Seek clamps inside [0, duration]
+    assert (media_player_seek(mut p, -100i64)) == (0i64)
+    assert (media_player_seek(mut p, 500000i64)) == (500000i64)
+    assert (media_player_seek(mut p, 9999999i64)) == (1000000i64)
+
+    // Close releases all COM refs to 0
+    media_player_close(mut p)
+    assert (p.state) == (PLAYER_STOPPED)
+    assert (media_player_total_com_refs(p)) == (0u64)
+}
+
+test "player_crash_truncated_fmp4_playable" {
+    let full = m42_make_fmp4_three_frags()
+    let cut_len = full.len() - 12u64
+    let truncated = m42_slice_u8(full, cut_len)
+
+    let p = create_default_player()
+    assert(media_player_open_fmp4(mut p, truncated, 666666i64))
+    assert(p.truncated_tail)
+    assert (p.valid_fragments) == (2u32)
+    assert(p.valid_bytes_end < truncated.len())
+
+    assert(media_player_play(mut p))
+    let _ = media_player_tick(mut p, 333333i64)
+    let _ = media_player_tick(mut p, 333333i64)
+    assert (p.state) == (PLAYER_EOF)
+
+    media_player_close(mut p)
+    assert (media_player_total_com_refs(p)) == (0u64)
+}
+
+test "thumb_nv12_and_bgra_to_valid_png" {
+    let cfg = ThumbnailConfig { max_width: 4u32, max_height: 4u32 }
+    let w = 8u32
+    let h = 8u32
+    let y_plane = Vec.with_capacity<u8>(w.to_u64() * h.to_u64())
+    let uv_plane = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() / 2u64)
+    for i in 0u64..(w.to_u64() * h.to_u64()) {
+        y_plane.push(((i * 3u64) & 0xFFu64).to_u8())
+    }
+    for _ in 0u64..(w.to_u64() * h.to_u64() / 2u64) {
+        uv_plane.push(128u8)
+    }
+
+    let r_nv12 = thumbnail_from_nv12(y_plane, uv_plane, w, h, cfg)
+    assert(r_nv12.ok)
+    assert (r_nv12.width) == (4u32)
+    assert (r_nv12.height) == (4u32)
+    assert(is_valid_png(r_nv12.png_bytes))
+
+    let bgra = Vec.with_capacity<u8>(4u64 * 4u64 * 4u64)
+    for _ in 0u64..16u64 {
+        bgra.push(255u8) // B
+        bgra.push(128u8) // G
+        bgra.push(64u8)  // R
+        bgra.push(255u8) // A
+    }
+    let r_bgra = thumbnail_from_bgra(bgra, 4u32, 4u32, cfg)
+    assert(r_bgra.ok)
+    assert(is_valid_png(r_bgra.png_bytes))
+}
+
+test "thumb_first_keyframe_from_fmp4" {
+    let mp4 = m42_make_fmp4_three_frags()
+    let cfg = ThumbnailConfig { max_width: 32u32, max_height: 18u32 }
+    let res = extract_first_keyframe_thumbnail(mp4, cfg)
+    assert(res.ok)
+    assert (res.width) == (32u32)
+    assert (res.height) == (18u32)
+    assert(is_valid_png(res.png_bytes))
+}
+
+test "gtx980_smoke_contract_idle_armed_teardown" {
+    let eng = create_default_capture_engine()
+    // Idle: 0 MB VRAM delta, 0 COM refs
+    assert (eng.vram_bytes) == (0u64)
+    assert (eng.live_com_refs) == (0u64)
+
+    // Armed: VRAM <= 32 MB budget
+    assert(capture_transition(mut eng, CAPTURE_STARTING))
+    assert(capture_transition(mut eng, CAPTURE_ACTIVE))
+    capture_arm_replay(mut eng, true)
+    assert(eng.vram_bytes <= ARMED_VRAM_BUDGET_BYTES)
+
+    // Encode -> fMP4 -> decode + PNG thumb
+    let mp4 = m42_make_fmp4_three_frags()
+    let p = create_default_player()
+    assert(media_player_open_fmp4(mut p, mp4, 1000000i64))
+    assert(media_player_play(mut p))
+    let _ = media_player_tick(mut p, 333333i64)
+    let thumb = extract_first_keyframe_thumbnail(mp4, create_default_thumbnail_config())
+    assert(thumb.ok)
+    assert(is_valid_png(thumb.png_bytes))
+
+    // Teardown: 0 leaked COM handles & VRAM back to baseline (0)
+    media_player_close(mut p)
+    assert (media_player_total_com_refs(p)) == (0u64)
+    assert(capture_transition(mut eng, CAPTURE_DRAINING))
+    assert(capture_transition(mut eng, CAPTURE_UNLOADED))
+    assert (eng.vram_bytes) == (0u64)
+    assert (eng.live_com_refs) == (0u64)
+}
