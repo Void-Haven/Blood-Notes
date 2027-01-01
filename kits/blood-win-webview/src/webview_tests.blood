@@ -1,0 +1,170 @@
+/// Verification tests for `blood_win_webview`, including live Edge WebView2 COM roundtrip.
+namespace blood_win_webview
+
+const PM_REMOVE: u32 = 0x0001u32
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000u32
+
+extern service Wv2TestWin {
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn CreateWindowExW(ex_style: u32, class_name: u64, window_name: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, hinst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn PeekMessageW(msg_ptr: u64, hwnd: u64, min_msg: u32, max_msg: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn TranslateMessage(msg_ptr: u64) -> i32 = "TranslateMessage"
+    fn DispatchMessageW(msg_ptr: u64) -> i64 = "DispatchMessageW"
+    fn Sleep(ms: u32) = "Sleep"
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let hlen = hb.len()
+    let nlen = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let ok = true
+        let mut_ok = ok
+        let k: u64 = 0u64
+        while k < nlen {
+            if hb[i + k] != nb[k] {
+                mut_ok = false
+                break
+            }
+            k += 1u64
+        }
+        if mut_ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_alloc_u16(s: str) -> u64 needs { std.Unsafe, Wv2TestWin } {
+    let bs = std.bytes.of_str(s)
+    let len = bs.len()
+    let heap = Wv2TestWin.GetProcessHeap()
+    let mem = Wv2TestWin.HeapAlloc(heap, 8u32, (len + 1u64) * 2u64)
+    if mem == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < len {
+        std.ffi.MutPtr.write<u16>(std.ffi.MutPtr.from_raw<u16>(mem + i * 2u64), bs[i].to_u16())
+        i += 1u64
+    }
+    mem
+}
+
+test "wv2_runtime_discovered" {
+    provide { std.Unsafe } {
+        provide { Wv2WinApi } {
+            let ok = match webview2_find_runtime_dll() {
+                .Some(p) => str_contains(p, "EmbeddedBrowserWebView.dll"),
+                .None => false,
+            }
+            assert(ok)
+        }
+    }
+}
+
+test "wv2_embed_html_validation" {
+    assert(is_valid_youtube_video_id("dQw4w9WgXcQ"))
+    assert(!is_valid_youtube_video_id("short"))
+    assert(!is_valid_youtube_video_id("dQw4w9WgXcQ\"x"))
+    assert(!is_valid_youtube_video_id("<script>abc"))
+    match build_youtube_embed_html("dQw4w9WgXcQ", 42u32) {
+        .Ok(html) => {
+            assert(str_contains(html, "strict-origin-when-cross-origin"))
+            assert(str_contains(html, "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1&rel=0&playsinline=1&start=42"))
+        }
+        .Err(_) => assert(false),
+    }
+    match build_youtube_embed_html("bad/id/1234", 0u32) {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
+
+test "wv2_youtube_oembed_parse" {
+    let sample = "{\"title\":\"Hello \\\"Blood\\\" \\u0026 Notes\",\"author_name\":\"Void\\/Haven\"}"
+    match parse_youtube_oembed_json(sample) {
+        .Ok(pair) => {
+            assert(str_contains(pair.0, "Hello \"Blood\" & Notes"))
+            assert(str_contains(pair.1, "Void/Haven"))
+        }
+        .Err(_) => assert(false),
+    }
+    match youtube_thumb_cache_path("C:\\tmp", "dQw4w9WgXcQ") {
+        .Ok(p) => assert(str_contains(p, "yt_dQw4w9WgXcQ.jpg")),
+        .Err(_) => assert(false),
+    }
+    match youtube_thumb_cache_path("C:\\tmp", "../evil") {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
+
+test "wv2_live_com_roundtrip" {
+    provide { std.Unsafe } {
+        provide { Wv2TestWin } {
+            provide { Wv2WinApi } {
+                provide { Wv2ComVtbl } {
+                    provide { Wv2Sym } {
+                        provide { blood_win_com.CallbackApi } {
+                            provide { blood_win_storage.WinStorageIo } {
+                                provide { blood_win_storage.WinBCrypt } {
+                                    let hinst = Wv2TestWin.GetModuleHandleW(0u64)
+                                    let cls = test_alloc_u16("STATIC")
+                                    let title = test_alloc_u16("BloodNotesWv2Test")
+                                    let hwnd = Wv2TestWin.CreateWindowExW(0u32, cls, title, WS_OVERLAPPEDWINDOW, 0i32, 0i32, 640i32, 360i32, 0u64, 0u64, hinst, 0u64)
+                                    let heap = Wv2TestWin.GetProcessHeap()
+                                    let _ = Wv2TestWin.HeapFree(heap, 0u32, cls)
+                                    let _ = Wv2TestWin.HeapFree(heap, 0u32, title)
+                                    assert(hwnd != 0u64)
+
+                                    let handle = match webview2_create_youtube_host(hwnd, 0i32, 0i32, 640i32, 360i32, "dQw4w9WgXcQ", 10u32) {
+                                        .Ok(h) => h,
+                                        .Err(_) => {
+                                            let _ = Wv2TestWin.DestroyWindow(hwnd)
+                                            assert(false)
+                                            0u64
+                                        }
+                                    }
+
+                                    let msg_buf = Wv2TestWin.HeapAlloc(heap, 8u32, 48u64)
+                                    let iter: u32 = 0u32
+                                    while iter < 533u32 && !webview2_is_ready(handle) {
+                                        while Wv2TestWin.PeekMessageW(msg_buf, 0u64, 0u32, 0u32, PM_REMOVE) != 0i32 {
+                                            let _ = Wv2TestWin.TranslateMessage(msg_buf)
+                                            let _ = Wv2TestWin.DispatchMessageW(msg_buf)
+                                        }
+                                        Wv2TestWin.Sleep(15u32)
+                                        iter += 1u32
+                                    }
+                                    let _ = Wv2TestWin.HeapFree(heap, 0u32, msg_buf)
+
+                                    let ready = webview2_is_ready(handle)
+                                    let hr = webview2_last_hr(handle)
+                                    webview2_set_bounds(handle, 0i32, 0i32, 800i32, 450i32, true)
+                                    webview2_destroy(handle)
+                                    let _ = Wv2TestWin.DestroyWindow(hwnd)
+                                    assert(ready)
+                                    assert(hr == 0i32)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

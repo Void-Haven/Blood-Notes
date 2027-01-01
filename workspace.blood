@@ -21,6 +21,7 @@ Workspace {
         "kits/blood-win-stt",
         "kits/blood-win-media",
         "kits/blood-win-canvas",
+        "kits/blood-win-webview",
         "apps/blood_notes",
         "apps/blood_onnx_worker",
         "apps/blood_installer",

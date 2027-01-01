@@ -1,0 +1,551 @@
+/// Pure-Blood WinHTTP YouTube oEmbed metadata & thumbnail fetcher.
+namespace blood_win_webview
+
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0u32
+const WINHTTP_FLAG_SECURE: u32 = 0x00800000u32
+const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443u16
+
+const YT_JOB_MAGIC: u64 = 0x5954464554434831u64
+const YT_OFF_MAGIC: u64 = 0u64
+const YT_OFF_DONE: u64 = 8u64
+const YT_OFF_OK: u64 = 12u64
+const YT_OFF_VID_PTR: u64 = 16u64
+const YT_OFF_DIR_PTR: u64 = 24u64
+const YT_OFF_TITLE_PTR: u64 = 32u64
+const YT_OFF_AUTHOR_PTR: u64 = 40u64
+const YT_OFF_THUMB_PTR: u64 = 48u64
+const YT_OFF_ERR_PTR: u64 = 56u64
+const YT_OFF_THREAD: u64 = 64u64
+const YT_JOB_BYTES: u64 = 72u64
+
+pub struct YouTubeFetchedMeta {
+    pub ok: bool
+    pub title: str
+    pub author: str
+    pub thumb_path: str
+    pub error: str
+}
+
+extern service YtWinHttp {
+    fn WinHttpOpen(user_agent: u64, access_type: u32, proxy: u64, proxy_bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn WinHttpSetTimeouts(h: u64, resolve_ms: i32, connect_ms: i32, send_ms: i32, recv_ms: i32) -> i32 = "WinHttpSetTimeouts"
+    fn WinHttpConnect(h_session: u64, server: u64, port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn WinHttpOpenRequest(h_connect: u64, verb: u64, obj_name: u64, version: u64, referrer: u64, accept_types: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn WinHttpSendRequest(h_req: u64, headers: u64, headers_len: u32, optional: u64, optional_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest"
+    fn WinHttpReceiveResponse(h_req: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn WinHttpQueryDataAvailable(h_req: u64, out_avail: u64) -> i32 = "WinHttpQueryDataAvailable"
+    fn WinHttpReadData(h_req: u64, buf: u64, to_read: u32, out_read: u64) -> i32 = "WinHttpReadData"
+    fn WinHttpCloseHandle(h: u64) -> i32 = "WinHttpCloseHandle"
+    fn CreateThread(sec: u64, stack_size: u64, start_addr: u64, param: u64, flags: u32, out_tid: u64) -> u64 = "CreateThread"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+}
+
+extern service YtSym {
+    @c_symbol("yt_fetch_thread_proc") fn thread_proc() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+priv fn yt_rd_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(base + off))
+}
+
+priv fn yt_wr_u64(base: u64, off: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(base + off), val)
+}
+
+priv fn yt_rd_u32(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(base + off))
+}
+
+priv fn yt_wr_u32(base: u64, off: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(base + off), val)
+}
+
+priv fn yt_wr_u16(base: u64, off: u64, val: u16) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u16>(std.ffi.MutPtr.from_raw<u16>(base + off), val)
+}
+
+priv fn yt_alloc_zero(bytes: u64) -> u64 needs { YtWinHttp } {
+    let heap = YtWinHttp.GetProcessHeap()
+    if heap == 0u64 {
+        return 0u64
+    }
+    YtWinHttp.HeapAlloc(heap, 8u32, bytes)
+}
+
+priv fn yt_free(mem: u64) needs { YtWinHttp } {
+    if mem == 0u64 {
+        return
+    }
+    let heap = YtWinHttp.GetProcessHeap()
+    if heap != 0u64 {
+        let _ = YtWinHttp.HeapFree(heap, 0u32, mem)
+    }
+}
+
+priv fn yt_alloc_utf16_z(s: str) -> u64 needs { std.Unsafe, YtWinHttp } {
+    let bs = std.bytes.of_str(s)
+    let len = bs.len()
+    let mem = yt_alloc_zero((len + 1u64) * 2u64)
+    if mem == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < len {
+        yt_wr_u16(mem, i * 2u64, bs[i].to_u16())
+        i += 1u64
+    }
+    yt_wr_u16(mem, len * 2u64, 0u16)
+    mem
+}
+
+priv fn yt_alloc_cstr(s: str) -> u64 needs { std.Unsafe, YtWinHttp } {
+    let bs = std.bytes.of_str(s)
+    let len = bs.len()
+    let mem = yt_alloc_zero(len + 1u64)
+    if mem == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < len {
+        std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(mem + i), bs[i])
+        i += 1u64
+    }
+    std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(mem + len), 0u8)
+    mem
+}
+
+priv fn yt_read_cstr(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let b = std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(ptr + i))
+        if b == 0u8 {
+            break
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+// ---- Pure JSON oEmbed parser ----
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_i32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i32()
+    }
+    -1i32
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(63u8)
+    }
+}
+
+priv fn extract_json_string_field(json_text: str, key: str) -> Option<str> {
+    let jb = std.bytes.of_str(json_text)
+    let needle = std.bytes.of_str("\"${key}\"")
+    let jlen = jb.len()
+    let nlen = needle.len()
+    if jlen < nlen {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let found = false
+    let mut_found = found
+    while pos + nlen <= jlen {
+        let ok = true
+        let mut_ok = ok
+        let k: u64 = 0u64
+        while k < nlen {
+            if jb[pos + k] != needle[k] {
+                mut_ok = false
+                break
+            }
+            k += 1u64
+        }
+        if mut_ok {
+            mut_found = true
+            break
+        }
+        pos += 1u64
+    }
+    if !mut_found {
+        return .None
+    }
+    let i = pos + nlen
+    while i < jlen && (jb[i] == 32u8 || jb[i] == 9u8 || jb[i] == 10u8 || jb[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= jlen || jb[i] != 58u8 {
+        return .None
+    }
+    i += 1u64
+    while i < jlen && (jb[i] == 32u8 || jb[i] == 9u8 || jb[i] == 10u8 || jb[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= jlen || jb[i] != 34u8 {
+        return .None
+    }
+    i += 1u64
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    while i < jlen {
+        let b = jb[i]
+        if b == 34u8 {
+            let s = try {
+                out.to_str()?
+            } catch {
+                std.Malformed { .. } => { return .None }
+            }
+            return .Some(s)
+        }
+        if b == 92u8 && i + 1u64 < jlen {
+            let esc = jb[i + 1u64]
+            if esc == 34u8 {
+                out.push_byte(34u8)
+                i += 2u64
+                continue
+            }
+            if esc == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+                continue
+            }
+            if esc == 47u8 {
+                out.push_byte(47u8)
+                i += 2u64
+                continue
+            }
+            if esc == 110u8 {
+                out.push_byte(10u8)
+                i += 2u64
+                continue
+            }
+            if esc == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+                continue
+            }
+            if esc == 116u8 {
+                out.push_byte(9u8)
+                i += 2u64
+                continue
+            }
+            if esc == 117u8 && i + 5u64 < jlen {
+                let d0 = hex_val(jb[i + 2u64])
+                let d1 = hex_val(jb[i + 3u64])
+                let d2 = hex_val(jb[i + 4u64])
+                let d3 = hex_val(jb[i + 5u64])
+                if d0 >= 0i32 && d1 >= 0i32 && d2 >= 0i32 && d3 >= 0i32 {
+                    let cp = ((d0 << 12) | (d1 << 8) | (d2 << 4) | d3).to_u32()
+                    push_utf8_cp(mut out, cp)
+                    i += 6u64
+                    continue
+                }
+            }
+            out.push_byte(esc)
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+pub fn parse_youtube_oembed_json(json_text: str) -> Result<(str, str), str> {
+    let title = match extract_json_string_field(json_text, "title") {
+        .Some(t) => t,
+        .None => { return .Err("missing title in oEmbed JSON") }
+    }
+    let author = match extract_json_string_field(json_text, "author_name") {
+        .Some(a) => a,
+        .None => ""
+    }
+    .Ok((title, author))
+}
+
+pub fn youtube_thumb_cache_path(assets_dir: str, video_id: str) -> Result<str, str> {
+    if !is_valid_youtube_video_id(video_id) {
+        return .Err("invalid YouTube video ID")
+    }
+    .Ok("${assets_dir}\\yt_${video_id}.jpg")
+}
+
+// ---- WinHTTP HTTPS GET ----
+
+priv fn winhttp_get_bytes(host: str, path: str) -> Result<std.bytes.Bytes, str> needs { std.Unsafe, YtWinHttp } {
+    let w_ua = yt_alloc_utf16_z("BloodNotes/1.0")
+    let w_host = yt_alloc_utf16_z(host)
+    let w_verb = yt_alloc_utf16_z("GET")
+    let w_path = yt_alloc_utf16_z(path)
+    if w_ua == 0u64 || w_host == 0u64 || w_verb == 0u64 || w_path == 0u64 {
+        yt_free(w_ua)
+        yt_free(w_host)
+        yt_free(w_verb)
+        yt_free(w_path)
+        return .Err("out of memory")
+    }
+    let h_sess = YtWinHttp.WinHttpOpen(w_ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0u64, 0u64, 0u32)
+    yt_free(w_ua)
+    if h_sess == 0u64 {
+        yt_free(w_host)
+        yt_free(w_verb)
+        yt_free(w_path)
+        return .Err("WinHttpOpen failed")
+    }
+    let _ = YtWinHttp.WinHttpSetTimeouts(h_sess, 3000i32, 3000i32, 4000i32, 5000i32)
+    let h_conn = YtWinHttp.WinHttpConnect(h_sess, w_host, INTERNET_DEFAULT_HTTPS_PORT, 0u32)
+    yt_free(w_host)
+    if h_conn == 0u64 {
+        yt_free(w_verb)
+        yt_free(w_path)
+        let _ = YtWinHttp.WinHttpCloseHandle(h_sess)
+        return .Err("WinHttpConnect failed")
+    }
+    let h_req = YtWinHttp.WinHttpOpenRequest(h_conn, w_verb, w_path, 0u64, 0u64, 0u64, WINHTTP_FLAG_SECURE)
+    yt_free(w_verb)
+    yt_free(w_path)
+    if h_req == 0u64 {
+        let _ = YtWinHttp.WinHttpCloseHandle(h_conn)
+        let _ = YtWinHttp.WinHttpCloseHandle(h_sess)
+        return .Err("WinHttpOpenRequest failed")
+    }
+    let sent = YtWinHttp.WinHttpSendRequest(h_req, 0u64, 0u32, 0u64, 0u32, 0u32, 0u64)
+    if sent == 0i32 || YtWinHttp.WinHttpReceiveResponse(h_req, 0u64) == 0i32 {
+        let _ = YtWinHttp.WinHttpCloseHandle(h_req)
+        let _ = YtWinHttp.WinHttpCloseHandle(h_conn)
+        let _ = YtWinHttp.WinHttpCloseHandle(h_sess)
+        return .Err("WinHTTP request failed")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let avail_ptr = yt_alloc_zero(4u64)
+    let read_ptr = yt_alloc_zero(4u64)
+    let chunk_cap: u32 = 8192u32
+    let chunk = yt_alloc_zero(chunk_cap.to_u64())
+    if avail_ptr != 0u64 && read_ptr != 0u64 && chunk != 0u64 {
+        while true {
+            yt_wr_u32(avail_ptr, 0u64, 0u32)
+            if YtWinHttp.WinHttpQueryDataAvailable(h_req, avail_ptr) == 0i32 {
+                break
+            }
+            let avail = yt_rd_u32(avail_ptr, 0u64)
+            if avail == 0u32 {
+                break
+            }
+            let want = if avail > chunk_cap { chunk_cap } else { avail }
+            yt_wr_u32(read_ptr, 0u64, 0u32)
+            if YtWinHttp.WinHttpReadData(h_req, chunk, want, read_ptr) == 0i32 {
+                break
+            }
+            let got = yt_rd_u32(read_ptr, 0u64)
+            if got == 0u32 {
+                break
+            }
+            let i: u32 = 0u32
+            while i < got {
+                let b = std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(chunk + i.to_u64()))
+                out.push_byte(b)
+                i += 1u32
+            }
+        }
+    }
+    yt_free(avail_ptr)
+    yt_free(read_ptr)
+    yt_free(chunk)
+    let _ = YtWinHttp.WinHttpCloseHandle(h_req)
+    let _ = YtWinHttp.WinHttpCloseHandle(h_conn)
+    let _ = YtWinHttp.WinHttpCloseHandle(h_sess)
+    .Ok(out)
+}
+
+pub fn youtube_fetch_meta_and_thumb_sync(video_id: str, assets_dir: str) -> YouTubeFetchedMeta needs {
+    std.Unsafe,
+    YtWinHttp,
+    blood_win_storage.WinStorageIo,
+    blood_win_storage.WinBCrypt
+} {
+    let thumb_path = match youtube_thumb_cache_path(assets_dir, video_id) {
+        .Ok(p) => p,
+        .Err(e) => {
+            return YouTubeFetchedMeta { ok: false, title: "", author: "", thumb_path: "", error: e }
+        }
+    }
+    let oembed_path = "/oembed?url=https://www.youtube.com/watch?v=${video_id}&format=json"
+    let body_res = winhttp_get_bytes("www.youtube.com", oembed_path)
+    let title: str = ""
+    let author: str = ""
+    let mut_title = title
+    let mut_author = author
+    let mut_err: str = ""
+    match body_res {
+        .Ok(bs) => {
+            let txt = try {
+                bs.to_str()?
+            } catch {
+                std.Malformed { .. } => ""
+            }
+            match parse_youtube_oembed_json(txt) {
+                .Ok(pair) => {
+                    mut_title = pair.0
+                    mut_author = pair.1
+                }
+                .Err(e) => {
+                    mut_err = e
+                }
+            }
+        }
+        .Err(e) => {
+            mut_err = e
+        }
+    }
+
+    let mut_thumb: str = ""
+    if blood_win_storage.file_exists(thumb_path) {
+        mut_thumb = thumb_path
+    } else {
+        let img1 = winhttp_get_bytes("i.ytimg.com", "/vi/${video_id}/hqdefault.jpg")
+        match img1 {
+            .Ok(bs) => {
+                if bs.len() > 0u64 {
+                    let _ = blood_win_storage.atomic_write_file(thumb_path, bs.view_of())
+                    mut_thumb = thumb_path
+                }
+            }
+            .Err(_) => {
+                let img2 = winhttp_get_bytes("i.ytimg.com", "/vi/${video_id}/mqdefault.jpg")
+                match img2 {
+                    .Ok(bs2) => {
+                        if bs2.len() > 0u64 {
+                            let _ = blood_win_storage.atomic_write_file(thumb_path, bs2.view_of())
+                            mut_thumb = thumb_path
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let ok = mut_title.len() > 0u64 || mut_thumb.len() > 0u64
+    YouTubeFetchedMeta {
+        ok: ok,
+        title: mut_title,
+        author: mut_author,
+        thumb_path: mut_thumb,
+        error: if ok { "" } else { mut_err },
+    }
+}
+
+// ---- Non-blocking background fetch ----
+
+@export("yt_fetch_thread_proc")
+pub fn yt_fetch_thread_proc(param: u64) -> u32 {
+    if param == 0u64 {
+        return 1u32
+    }
+    provide { std.Unsafe } {
+        provide { YtWinHttp } {
+            provide { blood_win_storage.WinStorageIo } {
+                provide { blood_win_storage.WinBCrypt } {
+                    if yt_rd_u64(param, YT_OFF_MAGIC) != YT_JOB_MAGIC {
+                        return 1u32
+                    }
+                    let vid = yt_read_cstr(yt_rd_u64(param, YT_OFF_VID_PTR))
+                    let dir = yt_read_cstr(yt_rd_u64(param, YT_OFF_DIR_PTR))
+                    let meta = youtube_fetch_meta_and_thumb_sync(vid, dir)
+                    yt_wr_u64(param, YT_OFF_TITLE_PTR, yt_alloc_cstr(meta.title))
+                    yt_wr_u64(param, YT_OFF_AUTHOR_PTR, yt_alloc_cstr(meta.author))
+                    yt_wr_u64(param, YT_OFF_THUMB_PTR, yt_alloc_cstr(meta.thumb_path))
+                    yt_wr_u64(param, YT_OFF_ERR_PTR, yt_alloc_cstr(meta.error))
+                    yt_wr_u32(param, YT_OFF_OK, if meta.ok { 1u32 } else { 0u32 })
+                    yt_wr_u32(param, YT_OFF_DONE, 1u32)
+                    0u32
+                }
+            }
+        }
+    }
+}
+
+pub fn youtube_fetch_spawn_bg(video_id: str, assets_dir: str) -> u64 needs { std.Unsafe, YtWinHttp, YtSym } {
+    let job = yt_alloc_zero(YT_JOB_BYTES)
+    if job == 0u64 {
+        return 0u64
+    }
+    yt_wr_u64(job, YT_OFF_MAGIC, YT_JOB_MAGIC)
+    yt_wr_u32(job, YT_OFF_DONE, 0u32)
+    yt_wr_u64(job, YT_OFF_VID_PTR, yt_alloc_cstr(video_id))
+    yt_wr_u64(job, YT_OFF_DIR_PTR, yt_alloc_cstr(assets_dir))
+    let h = YtWinHttp.CreateThread(0u64, 0u64, YtSym.thread_proc().raw(), job, 0u32, 0u64)
+    if h == 0u64 {
+        yt_free(yt_rd_u64(job, YT_OFF_VID_PTR))
+        yt_free(yt_rd_u64(job, YT_OFF_DIR_PTR))
+        yt_free(job)
+        return 0u64
+    }
+    yt_wr_u64(job, YT_OFF_THREAD, h)
+    job
+}
+
+pub fn youtube_fetch_poll(handle: u64) -> Option<YouTubeFetchedMeta> needs { std.Unsafe } {
+    if handle == 0u64 || yt_rd_u64(handle, YT_OFF_MAGIC) != YT_JOB_MAGIC {
+        return .None
+    }
+    if yt_rd_u32(handle, YT_OFF_DONE) == 0u32 {
+        return .None
+    }
+    .Some(YouTubeFetchedMeta {
+        ok: yt_rd_u32(handle, YT_OFF_OK) != 0u32,
+        title: yt_read_cstr(yt_rd_u64(handle, YT_OFF_TITLE_PTR)),
+        author: yt_read_cstr(yt_rd_u64(handle, YT_OFF_AUTHOR_PTR)),
+        thumb_path: yt_read_cstr(yt_rd_u64(handle, YT_OFF_THUMB_PTR)),
+        error: yt_read_cstr(yt_rd_u64(handle, YT_OFF_ERR_PTR)),
+    })
+}
+
+pub fn youtube_fetch_free(handle: u64) needs { std.Unsafe, YtWinHttp } {
+    if handle == 0u64 || yt_rd_u64(handle, YT_OFF_MAGIC) != YT_JOB_MAGIC {
+        return
+    }
+    let h = yt_rd_u64(handle, YT_OFF_THREAD)
+    if h != 0u64 {
+        let _ = YtWinHttp.WaitForSingleObject(h, 2000u32)
+        let _ = YtWinHttp.CloseHandle(h)
+    }
+    yt_wr_u64(handle, YT_OFF_MAGIC, 0u64)
+    yt_free(yt_rd_u64(handle, YT_OFF_VID_PTR))
+    yt_free(yt_rd_u64(handle, YT_OFF_DIR_PTR))
+    yt_free(yt_rd_u64(handle, YT_OFF_TITLE_PTR))
+    yt_free(yt_rd_u64(handle, YT_OFF_AUTHOR_PTR))
+    yt_free(yt_rd_u64(handle, YT_OFF_THUMB_PTR))
+    yt_free(yt_rd_u64(handle, YT_OFF_ERR_PTR))
+    yt_free(handle)
+}
