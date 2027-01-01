@@ -40,8 +40,9 @@ blood-task-mgr.exe --help    # Print usage and exit 0
 | Metric | `blood-task-mgr.exe` | Windows `Taskmgr.exe` | Notes |
 | --- | ---: | ---: | --- |
 | Binary size | **254.5 KB (0.249 MB)** | 5,364.1 KB (5.238 MB) | **21.1x smaller** single `.exe` |
-| Steady-state Private RAM | **19.86 MB** | — | Measured 1.2 s after GUI launch |
-| Steady-state Working Set | **27.08 MB** | — | Measured 1.2 s after GUI launch |
-| Handle count | **224** | — | Measured 1.2 s after GUI launch |
+| Cold startup latency (to `MainWindowHandle`) | **1,246 ms** | UAC-gated | `Taskmgr.exe` requires elevation/UAC when launched headlessly |
+| Steady-state Private RAM | **20.28 MB** | UAC-gated | Measured 1.0 s after window creation |
+| Steady-state Working Set | **30.88 MB** | UAC-gated | Measured 1.0 s after window creation |
+| Handle count | **264** | UAC-gated | Measured 1.0 s after window creation |
 | `--json` snapshot latency | **778 ms** | N/A | Valid JSON, 245 live processes (includes 150 ms CPU delta sleep) |
 | NVML GPU detection | **NVIDIA GeForce GTX 980** | — | Graceful fallback on non-NVIDIA systems |

@@ -84,7 +84,7 @@ priv fn trim_ascii_lower(s: str) -> str {
     for i in start..end {
         out.push_byte(ascii_lower_byte(raw[i]))
     }
-    try { out.to_str()? } catch { _ => "" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
 }
 
 priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
@@ -94,12 +94,12 @@ priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
     if nb.len() > hb.len() { return false }
     let limit = hb.len() - nb.len() + 1u64
     for i in 0..limit {
-        let matched = true
-        for j in 0..nb.len() {
+        let matched = for j in 0..nb.len() {
             if ascii_lower_byte(hb[i + j]) != nb[j] {
-                matched = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if matched {
             return true
@@ -269,7 +269,7 @@ pub fn json_escape(s: str) -> str {
             out.push_byte(b)
         }
     }
-    try { out.to_str()? } catch { _ => "" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
 }
 
 pub fn filter_processes(items: [ProcessEntry], query: str) -> Vec<ProcessEntry> {
@@ -364,5 +364,5 @@ pub fn snapshot_to_json(summary: SystemSummary, items: [ProcessEntry]) -> str {
         out.push_str("\"status\":\"${status_esc}\"}")
     }
     out.push_str("]}")
-    try { out.to_str()? } catch { _ => "{\"summary\":{},\"processes\":[]}" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
 }

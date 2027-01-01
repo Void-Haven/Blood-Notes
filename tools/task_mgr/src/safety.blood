@@ -59,6 +59,7 @@ pub extern service SafetyCbSyms {
 }
 
 // ---- Public Types ----
+@derive(Copy)
 pub enum SafetyError {
     ProtectedPid
     CriticalProcess
@@ -68,6 +69,7 @@ pub enum SafetyError {
     TerminateFailed(u32)
 }
 
+@derive(Copy)
 pub enum CloseOutcome {
     ClosedGracefully
     TerminatedForced
@@ -229,7 +231,7 @@ pub fn extract_basename_lower(path_or_name: str) -> str {
     for i in start..end {
         out.push_byte(ascii_lower_byte(raw[i]))
     }
-    try { out.to_str()? } catch { _ => "" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
 }
 
 pub fn is_critical_process(pid: u32, self_pid: u32, name: str, exe_path: str) -> bool {

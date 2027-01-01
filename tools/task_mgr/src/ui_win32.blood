@@ -599,7 +599,7 @@ pub fn bytes_to_cstr_str(buf: [u8]) -> str {
     while n < buf.len() && buf[n] != 0u8 {
         n += 1
     }
-    try { std.text.from_utf8_slice(buf[0..n])? } catch { _ => "" }
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "?" }
 }
 
 pub fn cstr_ptr_to_str(raw: u64) -> str needs { std.Unsafe } {
@@ -612,7 +612,7 @@ pub fn cstr_ptr_to_str(raw: u64) -> str needs { std.Unsafe } {
         b.push_byte(ch)
         i += 1
     }
-    try { b.to_str()? } catch { _ => "" }
+    try { b.to_str()? } catch { std.Malformed { .. } => "?" }
 }
 
 pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
@@ -666,7 +666,7 @@ pub fn utf16_slice_to_str(buf: [u16]) -> str {
         }
         i += 1
     }
-    try { b.to_str()? } catch { _ => "" }
+    try { b.to_str()? } catch { std.Malformed { .. } => "?" }
 }
 
 pub fn write_cstr_fixed(dst_raw: u64, cap: u64, s: str) needs { std.Unsafe } {
