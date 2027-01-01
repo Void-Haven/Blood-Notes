@@ -2,12 +2,24 @@ namespace blood_notes
 
 // ---- Chrome Layout Metrics (pixels, 96 DPI baseline) ----
 pub const CHROME_TAB_STRIP_HEIGHT: i32  = 36i32
+pub const CHROME_TOOLBAR_HEIGHT: i32    = 36i32
 pub const CHROME_SIDEBAR_WIDTH: i32     = 240i32
 pub const CHROME_FIND_BAR_HEIGHT: i32   = 38i32
 pub const CHROME_STATUS_BAR_HEIGHT: i32 = 26i32
 pub const CHROME_TAB_PADDING_X: i32     = 14i32
 pub const CHROME_TAB_MIN_WIDTH: i32     = 120i32
 pub const CHROME_TAB_DIRTY_DOT_R: i32   = 4i32
+pub const CHROME_EDGE_PILL_WIDTH: i32   = 6i32
+pub const CHROME_EDGE_PILL_HEIGHT: i32  = 64i32
+pub const CHROME_TOAST_WIDTH: i32       = 280i32
+pub const CHROME_TOAST_HEIGHT: i32      = 72i32
+pub const CHROME_TOAST_MARGIN: i32      = 12i32
+
+// ---- Corner Toast Window Style / Capture-Exclusion Flags ----
+pub const BN_WS_EX_NOACTIVATE: u32       = 0x08000000u32
+pub const BN_WDA_EXCLUDEFROMCAPTURE: u32 = 0x00000011u32
+
+// Toolbar-only Action IDs (ACTION_TOGGLE_REPLAY, ACTION_INSERT_FLOWCHART) live in shell_capture.blood.
 
 @derive(Copy)
 pub struct ChromeRect {
@@ -19,48 +31,121 @@ pub struct ChromeRect {
 
 pub struct ChromeLayout {
     pub tab_strip: ChromeRect,
+    pub toolbar: ChromeRect,
     pub sidebar: ChromeRect,
     pub find_bar: ChromeRect,
     pub editor_area: ChromeRect,
     pub status_bar: ChromeRect,
+    pub edge_pill: ChromeRect,
+    pub toast: ChromeRect,
 }
 
-// Computes exact non-overlapping rects for Tab Strip, Sidebar, Find Bar,
-// Editor Area, and Status Bar.
-priv fn compute_chrome_layout(
+// Computes exact non-overlapping rects for Tab Strip, Toolbar, Sidebar,
+// Find Bar, Editor Area, Status Bar, right-edge live mic/capture pill,
+// and bottom-right corner toast.
+pub fn compute_chrome_layout(
     client_w: i32,
     client_h: i32,
     sidebar_open: bool,
     find_bar_open: bool,
 ) -> ChromeLayout {
     let w = if client_w < 320i32 { 320i32 } else { client_w }
-    let h = if client_h < 200i32 { 200i32 } else { client_h }
+    let h = if client_h < 240i32 { 240i32 } else { client_h }
 
     let tab_h = CHROME_TAB_STRIP_HEIGHT
+    let bar_h = CHROME_TOOLBAR_HEIGHT
     let status_h = CHROME_STATUS_BAR_HEIGHT
     let side_w = if sidebar_open { CHROME_SIDEBAR_WIDTH } else { 0i32 }
     let find_h = if find_bar_open { CHROME_FIND_BAR_HEIGHT } else { 0i32 }
+    let pill_w = CHROME_EDGE_PILL_WIDTH
 
-    let body_y = tab_h
-    let body_h = h - tab_h - status_h
+    let bar_y = tab_h
+    let body_y = tab_h + bar_h
+    let body_h = h - body_y - status_h
+    let usable_w = w - pill_w
     let content_x = side_w
-    let content_w = w - side_w
+    let content_w = if usable_w > side_w { usable_w - side_w } else { 0i32 }
     let editor_y = body_y + find_h
-    let editor_h = body_h - find_h
+    let editor_h = if body_h > find_h { body_h - find_h } else { 0i32 }
+
+    let pill_h = if CHROME_EDGE_PILL_HEIGHT < body_h { CHROME_EDGE_PILL_HEIGHT } else { body_h }
+    let pill_y = body_y + (body_h - pill_h) / 2i32
+
+    let toast_w = if CHROME_TOAST_WIDTH < content_w { CHROME_TOAST_WIDTH } else { content_w }
+    let toast_h = if CHROME_TOAST_HEIGHT < editor_h { CHROME_TOAST_HEIGHT } else { editor_h }
+    let toast_x = usable_w - toast_w - CHROME_TOAST_MARGIN
+    let toast_y = h - status_h - toast_h - CHROME_TOAST_MARGIN
 
     ChromeLayout {
         tab_strip: ChromeRect { x: 0i32, y: 0i32, w: w, h: tab_h },
+        toolbar: ChromeRect { x: 0i32, y: bar_y, w: w, h: bar_h },
         sidebar: ChromeRect { x: 0i32, y: body_y, w: side_w, h: body_h },
         find_bar: ChromeRect { x: content_x, y: body_y, w: content_w, h: find_h },
         editor_area: ChromeRect { x: content_x, y: editor_y, w: content_w, h: editor_h },
         status_bar: ChromeRect { x: 0i32, y: h - status_h, w: w, h: status_h },
+        edge_pill: ChromeRect { x: usable_w, y: pill_y, w: pill_w, h: pill_h },
+        toast: ChromeRect { x: if toast_x > 0i32 { toast_x } else { 0i32 }, y: if toast_y > 0i32 { toast_y } else { 0i32 }, w: toast_w, h: toast_h },
     }
 }
 
-// ---- Theme Colors (Night / Day) ----
+// ---- Toolbar Buttons & Hit-Testing ----
+pub struct ToolbarButton {
+    pub action_id: u32,
+    pub label: str,
+    pub rect: ChromeRect,
+}
+
+pub fn compute_toolbar_buttons(
+    toolbar: ChromeRect,
+    replay_armed: bool,
+    mic_muted: bool,
+) -> Vec<ToolbarButton> {
+    let buttons: Vec<ToolbarButton> = Vec.new<ToolbarButton>()
+    let pad_x = 6i32
+    let gap = 4i32
+    let btn_h = if toolbar.h > 8i32 { toolbar.h - 8i32 } else { toolbar.h }
+    let btn_y = toolbar.y + (toolbar.h - btn_h) / 2i32
+    let count = 12i32
+    let avail_w = toolbar.w - pad_x * 2i32 - gap * (count - 1i32)
+    let btn_w = if avail_w > count * 40i32 { avail_w / count } else { 40i32 }
+
+    let replay_label = if replay_armed { "Replay ON" } else { "Replay OFF" }
+    let mic_label = if mic_muted { "Mic Unmute" } else { "Mic Mute" }
+
+    let x = toolbar.x + pad_x
+    buttons.push(ToolbarButton { action_id: ACTION_SCREENSHOT,       label: "Screenshot",  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TRANSLATE_REGION, label: "Translate",   rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_CLIP_REPLAY,      label: "Clip",        rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_REPLAY,    label: replay_label,  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_DICTATION, label: "Dictate",     rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_RECORDING, label: "Record",      rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_MIC_KILL_SWITCH,  label: mic_label,     rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_INSERT_FLOWCHART, label: "Flowchart",   rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_INK,       label: "Ink",         rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_THEME,     label: "Theme",       rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_EXPORT_MD,        label: "Export .md",  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
+    buttons.push(ToolbarButton { action_id: ACTION_STOP_READING,     label: "Stop TTS",    rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } })
+    buttons
+}
+
+pub fn hit_test_toolbar(buttons: [ToolbarButton], x: i32, y: i32) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < buttons.len() {
+        let r = buttons[i].rect
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+            return .Some(buttons[i].action_id)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---- Theme Colors (Night / Day, GDI COLORREF 0x00BBGGRR) ----
 @derive(Copy)
 pub struct ChromeColors {
     pub bg: u32,
+    pub card_bg: u32,
+    pub card_text: u32,
     pub tab_strip_bg: u32,
     pub tab_active_bg: u32,
     pub sidebar_bg: u32,
@@ -71,36 +156,72 @@ pub struct ChromeColors {
     pub muted: u32,
     pub accent: u32,
     pub dirty_dot: u32,
+    pub stripe_info: u32,
+    pub stripe_warn: u32,
+    pub stripe_ok: u32,
+    pub stripe_err: u32,
+    pub arrow_color: u32,
 }
 
 pub fn chrome_colors_for_theme(is_dark: bool) -> ChromeColors {
     if is_dark {
         return ChromeColors {
-            bg:            0x001E1814u32,
-            tab_strip_bg:  0x0016110Eu32,
-            tab_active_bg: 0x002B221Du32,
-            sidebar_bg:    0x001A1410u32,
-            find_bar_bg:   0x00241C18u32,
-            status_bar_bg: 0x0014100Du32,
-            border:        0x003D312Au32,
-            text:          0x00F5EFEBu32,
-            muted:         0x00A8998Eu32,
-            accent:        0x00E9A50Eu32,
-            dirty_dot:     0x000B9EF5u32,
+            bg:            0x001B130Eu32, // #0E131B
+            card_bg:       0x00291D16u32, // #161D29
+            card_text:     0x00F4F0E6u32, // #E6F0F4
+            tab_strip_bg:  0x0016100Bu32, // #0B1016
+            tab_active_bg: 0x00291D16u32, // #161D29
+            sidebar_bg:    0x001F1610u32, // #10161F
+            find_bar_bg:   0x00241A13u32, // #131A24
+            status_bar_bg: 0x00140E0Au32, // #0A0E14
+            border:        0x00403126u32, // #263140
+            text:          0x00F4F0E6u32, // #E6F0F4
+            muted:         0x00A69688u32, // #8896A6
+            accent:        0x00F6B538u32, // #38B5F6
+            dirty_dot:     0x000B9EF5u32, // #F59E0B
+            stripe_info:   0x00F6823Bu32, // #3B82F6
+            stripe_warn:   0x000B9EF5u32, // #F59E0B
+            stripe_ok:     0x0081B910u32, // #10B981
+            stripe_err:    0x004444EFu32, // #EF4444
+            arrow_color:   0x000677D9u32, // #D97706
         }
     }
     ChromeColors {
-        bg:            0x00FAF8F6u32,
-        tab_strip_bg:  0x00ECE8E4u32,
-        tab_active_bg: 0x00FFFFFFu32,
-        sidebar_bg:    0x00F2EFEBu32,
-        find_bar_bg:   0x00F5F2EEu32,
-        status_bar_bg: 0x00E6E2DDu32,
-        border:        0x00CFC8C0u32,
-        text:          0x00221E1Bu32,
-        muted:         0x00665E57u32,
-        accent:        0x00C87A08u32,
-        dirty_dot:     0x002255DDu32,
+        bg:            0x00E2EFF5u32, // #F5EFE2 warm parchment
+        card_bg:       0x002E2623u32, // #23262E charcoal cards
+        card_text:     0x00E8F4FAu32, // #FAF4E8 cream text
+        tab_strip_bg:  0x00D8E6EEu32, // #EEE6D8
+        tab_active_bg: 0x00ECF4F9u32, // #F9F4EC
+        sidebar_bg:    0x00DDF0F4u32, // #F4F0DD
+        find_bar_bg:   0x00DCEAEFu32, // #EFEADC
+        status_bar_bg: 0x00D2E0E8u32, // #E8E0D2
+        border:        0x00B8C8D2u32, // #D2C8B8
+        text:          0x002E2623u32, // #23262E
+        muted:         0x00605C56u32, // #565C60
+        accent:        0x000677D9u32, // #D97706
+        dirty_dot:     0x002255DDu32, // #DD5522
+        stripe_info:   0x00EB6325u32, // #2563EB
+        stripe_warn:   0x000677D9u32, // #D97706
+        stripe_ok:     0x00699605u32, // #059669
+        stripe_err:    0x002626DCu32, // #DC2626
+        arrow_color:   0x000677D9u32, // #D97706 amber arrows
+    }
+}
+
+// ---- Corner Toast Descriptor ----
+pub struct ToastDescriptor {
+    pub title: str,
+    pub body: str,
+    pub ex_style: u32,
+    pub display_affinity: u32,
+}
+
+pub fn make_toast_descriptor(title: str, body: str) -> ToastDescriptor {
+    ToastDescriptor {
+        title: title.clone(),
+        body: body.clone(),
+        ex_style: BN_WS_EX_NOACTIVATE,
+        display_affinity: BN_WDA_EXCLUDEFROMCAPTURE,
     }
 }
 
