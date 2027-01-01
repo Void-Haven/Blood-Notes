@@ -1,0 +1,745 @@
+/// Pure-Blood UTF-8 Piece Table with cached per-piece newline counts,
+/// transactional grouped undo/redo with contiguous typing coalescing,
+/// and UTF-8 <-> UTF-16 offset conversion helpers.
+///
+/// Zero FFI (`caps: []`).
+namespace vitae_doc
+
+pub const PIECE_SRC_ORIGINAL: u8 = 0u8
+pub const PIECE_SRC_ADD: u8 = 1u8
+
+/// A contiguous byte span in either the immutable original buffer or append-only add buffer.
+@derive(Copy)
+pub struct Piece {
+    pub source: u8
+    pub start: u64
+    pub len: u64
+    pub newlines: u64
+}
+
+/// Edit operation kind for transactional undo/redo.
+@derive(Copy, Eq)
+pub enum EditKind {
+    Insert
+    Delete
+}
+
+/// A single atomic insert or delete operation recorded in an undo group.
+pub struct EditOp {
+    pub kind: EditKind
+    pub offset: u64
+    pub text: str
+    pub caret_before: u64
+    pub caret_after: u64
+}
+
+/// A grouped transaction of one or more edit operations.
+pub struct UndoGroup {
+    pub ops: Vec<EditOp>
+    pub caret_before: u64
+    pub caret_after: u64
+    pub coalescable: bool
+}
+
+/// UTF-8 Piece Table document with cached newline counts and transactional undo/redo.
+pub struct PieceTable {
+    pub orig: Vec<u8>
+    pub add: Vec<u8>
+    pub pieces: Vec<Piece>
+    pub total_bytes: u64
+    pub total_newlines: u64
+    pub undo_stack: Vec<UndoGroup>
+    pub redo_stack: Vec<UndoGroup>
+    pub active_tx: Option<UndoGroup>
+}
+
+/// Count `\n` bytes in a slice of `pt.orig` or `pt.add`.
+priv fn count_newlines_in_buf(pt: PieceTable, source: u8, start: u64, len: u64) -> u64 {
+    let count: u64 = 0u64
+    if source == PIECE_SRC_ORIGINAL {
+        let end = start + len
+        let i: u64 = start
+        while i < end {
+            if pt.orig[i] == 0x0Au8 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        let end = start + len
+        let i: u64 = start
+        while i < end {
+            if pt.add[i] == 0x0Au8 {
+                count += 1u64
+            }
+            i += 1u64
+        }
+    }
+    count
+}
+
+/// Return true if `text` is non-empty, single-line, and contains no ASCII whitespace.
+priv fn is_coalescable_typing(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0x0Au8 || b == 0x0Du8 || b == 0x20u8 || b == 0x09u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Create a new `PieceTable` initialized with UTF-8 string `s`.
+pub fn piece_table_from_str(s: str) -> PieceTable {
+    let raw = std.bytes.of_str(s)
+    let orig = Vec.with_capacity<u8>(raw.len())
+    let nl: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0x0Au8 {
+            nl += 1u64
+        }
+        orig.push(b)
+    }
+    let pieces = Vec.new<Piece>()
+    if orig.len() > 0u64 {
+        pieces.push(Piece {
+            source: PIECE_SRC_ORIGINAL,
+            start: 0u64,
+            len: orig.len(),
+            newlines: nl,
+        })
+    }
+    PieceTable {
+        orig: orig,
+        add: Vec.new<u8>(),
+        pieces: pieces,
+        total_bytes: raw.len(),
+        total_newlines: nl,
+        undo_stack: Vec.new<UndoGroup>(),
+        redo_stack: Vec.new<UndoGroup>(),
+        active_tx: .None,
+    }
+}
+
+/// Return total UTF-8 byte length of the document.
+pub fn pt_byte_len(pt: PieceTable) -> u64 {
+    pt.total_bytes
+}
+
+/// Return total number of lines in the document (always >= 1).
+pub fn pt_line_count(pt: PieceTable) -> u64 {
+    pt.total_newlines + 1u64
+}
+
+/// Materialize the entire document as a UTF-8 `str`.
+pub fn pt_to_str(pt: PieceTable) -> str {
+    let out = Vec.with_capacity<u8>(pt.total_bytes)
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        let end = p.start + p.len
+        if p.source == PIECE_SRC_ORIGINAL {
+            let i: u64 = p.start
+            while i < end {
+                out.push(pt.orig[i])
+                i += 1u64
+            }
+        } else {
+            let i: u64 = p.start
+            while i < end {
+                out.push(pt.add[i])
+                i += 1u64
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Return the starting UTF-8 byte offset of `line_idx` (0-based).
+/// Uses cached per-piece `newlines` counts to skip untouched pieces in O(1) per piece.
+pub fn pt_line_start_byte(pt: PieceTable, line_idx: u64) -> u64 {
+    if line_idx == 0u64 {
+        return 0u64
+    }
+    if line_idx > pt.total_newlines {
+        return pt.total_bytes
+    }
+    let seen_nl: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        if seen_nl + p.newlines < line_idx {
+            seen_nl += p.newlines
+            byte_pos += p.len
+        } else {
+            for i in 0u64..p.len {
+                let b = if p.source == PIECE_SRC_ORIGINAL {
+                    pt.orig[p.start + i]
+                } else {
+                    pt.add[p.start + i]
+                }
+                if b == 0x0Au8 {
+                    seen_nl += 1u64
+                    if seen_nl == line_idx {
+                        return byte_pos + i + 1u64
+                    }
+                }
+            }
+            byte_pos += p.len
+        }
+    }
+    pt.total_bytes
+}
+
+/// Return the UTF-8 text of `line_idx` (0-based) without trailing `\n`.
+pub fn pt_line_text(pt: PieceTable, line_idx: u64) -> str {
+    if line_idx > pt.total_newlines {
+        return ""
+    }
+    let start = pt_line_start_byte(pt, line_idx)
+    let end = if line_idx < pt.total_newlines {
+        pt_line_start_byte(pt, line_idx + 1u64) - 1u64
+    } else {
+        pt.total_bytes
+    }
+    if end <= start {
+        return ""
+    }
+    let out = Vec.with_capacity<u8>(end - start)
+    let pos: u64 = 0u64
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        let p_end = pos + p.len
+        if p_end > start && pos < end {
+            let s_rel = if start > pos { start - pos } else { 0u64 }
+            let e_rel = if end < p_end { end - pos } else { p.len }
+            if p.source == PIECE_SRC_ORIGINAL {
+                for i in s_rel..e_rel {
+                    out.push(pt.orig[p.start + i])
+                }
+            } else {
+                for i in s_rel..e_rel {
+                    out.push(pt.add[p.start + i])
+                }
+            }
+        }
+        pos = p_end
+        if pos >= end {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert a UTF-8 byte offset to `(line_idx, col_bytes)` (both 0-based).
+pub fn pt_byte_to_line_col(pt: PieceTable, byte_off: u64) -> (u64, u64) {
+    let target = if byte_off > pt.total_bytes { pt.total_bytes } else { byte_off }
+    let line: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let last_nl_plus_one: u64 = 0u64
+
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        if byte_pos + p.len <= target {
+            if p.newlines > 0u64 {
+                line += p.newlines
+                // Find the last `\n` in this piece by scanning backwards.
+                let k: u64 = p.len
+                while k > 0u64 {
+                    k -= 1u64
+                    let b = if p.source == PIECE_SRC_ORIGINAL {
+                        pt.orig[p.start + k]
+                    } else {
+                        pt.add[p.start + k]
+                    }
+                    if b == 0x0Au8 {
+                        last_nl_plus_one = byte_pos + k + 1u64
+                        break
+                    }
+                }
+            }
+            byte_pos += p.len
+        } else {
+            let limit = target - byte_pos
+            for i in 0u64..limit {
+                let b = if p.source == PIECE_SRC_ORIGINAL {
+                    pt.orig[p.start + i]
+                } else {
+                    pt.add[p.start + i]
+                }
+                if b == 0x0Au8 {
+                    line += 1u64
+                    last_nl_plus_one = byte_pos + i + 1u64
+                }
+            }
+            break
+        }
+    }
+    (line, target - last_nl_plus_one)
+}
+
+/// Convert `(line_idx, col_bytes)` (both 0-based) to a clamped UTF-8 byte offset.
+pub fn pt_line_col_to_byte(pt: PieceTable, line_idx: u64, col_bytes: u64) -> u64 {
+    let clamped_line = if line_idx > pt.total_newlines { pt.total_newlines } else { line_idx }
+    let line_start = pt_line_start_byte(pt, clamped_line)
+    let line_end = if clamped_line < pt.total_newlines {
+        pt_line_start_byte(pt, clamped_line + 1u64) - 1u64
+    } else {
+        pt.total_bytes
+    }
+    let line_len = if line_end >= line_start { line_end - line_start } else { 0u64 }
+    let clamped_col = if col_bytes > line_len { line_len } else { col_bytes }
+    line_start + clamped_col
+}
+
+/// Raw insert of UTF-8 `text` at `byte_off`, updating pieces, cached newlines, and `total_bytes`.
+pub fn pt_insert(mut pt: PieceTable, byte_off: u64, text: str) {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0u64 {
+        return
+    }
+    let off = if byte_off > pt.total_bytes { pt.total_bytes } else { byte_off }
+    let add_start = pt.add.len()
+    let new_nl: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0x0Au8 {
+            new_nl += 1u64
+        }
+        pt.add.push(b)
+    }
+    let new_piece = Piece {
+        source: PIECE_SRC_ADD,
+        start: add_start,
+        len: raw.len(),
+        newlines: new_nl,
+    }
+
+    let next_pieces = Vec.with_capacity<Piece>(pt.pieces.len() + 2u64)
+    let pos: u64 = 0u64
+    let inserted: bool = false
+
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        if !inserted && off == pos {
+            next_pieces.push(new_piece)
+            inserted = true
+            next_pieces.push(p)
+        } else if !inserted && off > pos && off < pos + p.len {
+            let rel = off - pos
+            let left_nl = count_newlines_in_buf(pt, p.source, p.start, rel)
+            let right_nl = p.newlines - left_nl
+            next_pieces.push(Piece {
+                source: p.source,
+                start: p.start,
+                len: rel,
+                newlines: left_nl,
+            })
+            next_pieces.push(new_piece)
+            next_pieces.push(Piece {
+                source: p.source,
+                start: p.start + rel,
+                len: p.len - rel,
+                newlines: right_nl,
+            })
+            inserted = true
+        } else {
+            next_pieces.push(p)
+        }
+        pos += p.len
+    }
+    if !inserted {
+        next_pieces.push(new_piece)
+    }
+
+    pt.pieces = next_pieces
+    pt.total_bytes += raw.len()
+    pt.total_newlines += new_nl
+}
+
+/// Raw delete of `del_len` bytes starting at `byte_off`. Returns the deleted UTF-8 text.
+pub fn pt_delete(mut pt: PieceTable, byte_off: u64, del_len: u64) -> str {
+    if del_len == 0u64 || byte_off >= pt.total_bytes {
+        return ""
+    }
+    let actual_len = if byte_off + del_len > pt.total_bytes {
+        pt.total_bytes - byte_off
+    } else {
+        del_len
+    }
+    let del_start = byte_off
+    let del_end = byte_off + actual_len
+
+    let deleted = Vec.with_capacity<u8>(actual_len)
+    let next_pieces = Vec.with_capacity<Piece>(pt.pieces.len() + 1u64)
+    let pos: u64 = 0u64
+    let removed_nl: u64 = 0u64
+
+    for pi in 0u64..pt.pieces.len() {
+        let p = pt.pieces[pi]
+        let p_end = pos + p.len
+        if p_end <= del_start || pos >= del_end {
+            next_pieces.push(p)
+        } else {
+            let keep_left = if del_start > pos { del_start - pos } else { 0u64 }
+            let keep_right_start = if del_end < p_end { del_end - pos } else { p.len }
+            let keep_right = p.len - keep_right_start
+
+            for i in keep_left..keep_right_start {
+                let b = if p.source == PIECE_SRC_ORIGINAL {
+                    pt.orig[p.start + i]
+                } else {
+                    pt.add[p.start + i]
+                }
+                if b == 0x0Au8 {
+                    removed_nl += 1u64
+                }
+                deleted.push(b)
+            }
+
+            if keep_left > 0u64 {
+                let left_nl = count_newlines_in_buf(pt, p.source, p.start, keep_left)
+                next_pieces.push(Piece {
+                    source: p.source,
+                    start: p.start,
+                    len: keep_left,
+                    newlines: left_nl,
+                })
+            }
+            if keep_right > 0u64 {
+                let right_nl = count_newlines_in_buf(pt, p.source, p.start + keep_right_start, keep_right)
+                next_pieces.push(Piece {
+                    source: p.source,
+                    start: p.start + keep_right_start,
+                    len: keep_right,
+                    newlines: right_nl,
+                })
+            }
+        }
+        pos = p_end
+    }
+
+    pt.pieces = next_pieces
+    pt.total_bytes -= actual_len
+    pt.total_newlines -= removed_nl
+    deleted.to_str() ?? ""
+}
+
+/// Begin an explicit grouped transaction with initial caret offset `caret`.
+pub fn pt_begin_tx(mut pt: PieceTable, caret: u64) {
+    pt.active_tx = .Some(UndoGroup {
+        ops: Vec.new<EditOp>(),
+        caret_before: caret,
+        caret_after: caret,
+        coalescable: false,
+    })
+}
+
+/// Commit the active transaction (if any) onto `undo_stack` and clear `redo_stack`.
+pub fn pt_commit_tx(mut pt: PieceTable, caret: u64) {
+    let tx = std.mem.replace(mut pt.active_tx, .None)
+    match tx {
+        .Some(g) => {
+            if g.ops.len() > 0u64 {
+                let committed = UndoGroup {
+                    ops: g.ops,
+                    caret_before: g.caret_before,
+                    caret_after: caret,
+                    coalescable: false,
+                }
+                pt.undo_stack.push(committed)
+                pt.redo_stack.clear()
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Roll back the active transaction, reverting all its ops in reverse order,
+/// and return its `caret_before`.
+pub fn pt_rollback_tx(mut pt: PieceTable) -> u64 {
+    let tx = std.mem.replace(mut pt.active_tx, .None)
+    match tx {
+        .Some(g) => {
+            let i = g.ops.len()
+            while i > 0u64 {
+                i -= 1u64
+                let op = g.ops[i]
+                if op.kind == .Insert {
+                    let _ = pt_delete(mut pt, op.offset, std.bytes.of_str(op.text).len())
+                } else {
+                    pt_insert(mut pt, op.offset, op.text)
+                }
+            }
+            g.caret_before
+        }
+        .None => 0u64
+    }
+}
+
+/// Transactional insert with optional contiguous single-line non-whitespace coalescing.
+pub fn pt_insert_tx(mut pt: PieceTable, byte_off: u64, text: str, caret_before: u64, caret_after: u64, coalescable: bool) {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0u64 {
+        return
+    }
+    pt_insert(mut pt, byte_off, text)
+    let op = EditOp {
+        kind: .Insert,
+        offset: byte_off,
+        text: text.clone(),
+        caret_before: caret_before,
+        caret_after: caret_after,
+    }
+
+    let tx = std.mem.replace(mut pt.active_tx, .None)
+    match tx {
+        .Some(g) => {
+            g.ops.push(op)
+            pt.active_tx = .Some(UndoGroup {
+                ops: g.ops,
+                caret_before: g.caret_before,
+                caret_after: caret_after,
+                coalescable: g.coalescable,
+            })
+            return
+        }
+        .None => {}
+    }
+
+    let can_coalesce = coalescable && is_coalescable_typing(text)
+    if can_coalesce && pt.undo_stack.len() > 0u64 {
+        let top_idx = pt.undo_stack.len() - 1u64
+        let top = pt.undo_stack[top_idx]
+        if top.coalescable && top.ops.len() > 0u64 {
+            let last_op = top.ops[top.ops.len() - 1u64]
+            if last_op.kind == .Insert && last_op.offset + std.bytes.of_str(last_op.text).len() == byte_off {
+                let coalesced = try {
+                    let g = pt.undo_stack.pop()?
+                    g.ops.push(EditOp {
+                        kind: .Insert,
+                        offset: byte_off,
+                        text: text.clone(),
+                        caret_before: caret_before,
+                        caret_after: caret_after,
+                    })
+                    pt.undo_stack.push(UndoGroup {
+                        ops: g.ops,
+                        caret_before: g.caret_before,
+                        caret_after: caret_after,
+                        coalescable: true,
+                    })
+                    pt.redo_stack.clear()
+                    true
+                } catch {
+                    std.NotFound { .. } => false
+                }
+                if coalesced {
+                    return
+                }
+            }
+        }
+    }
+
+    let ops = Vec.new<EditOp>()
+    ops.push(op)
+    pt.undo_stack.push(UndoGroup {
+        ops: ops,
+        caret_before: caret_before,
+        caret_after: caret_after,
+        coalescable: can_coalesce,
+    })
+    pt.redo_stack.clear()
+}
+
+/// Transactional delete. Returns the deleted UTF-8 text.
+pub fn pt_delete_tx(mut pt: PieceTable, byte_off: u64, del_len: u64, caret_before: u64, caret_after: u64) -> str {
+    let deleted = pt_delete(mut pt, byte_off, del_len)
+    if std.bytes.of_str(deleted).len() == 0u64 {
+        return deleted
+    }
+    let op = EditOp {
+        kind: .Delete,
+        offset: byte_off,
+        text: deleted.clone(),
+        caret_before: caret_before,
+        caret_after: caret_after,
+    }
+
+    let tx = std.mem.replace(mut pt.active_tx, .None)
+    match tx {
+        .Some(g) => {
+            g.ops.push(op)
+            pt.active_tx = .Some(UndoGroup {
+                ops: g.ops,
+                caret_before: g.caret_before,
+                caret_after: caret_after,
+                coalescable: false,
+            })
+            return deleted
+        }
+        .None => {}
+    }
+
+    let ops = Vec.new<EditOp>()
+    ops.push(op)
+    pt.undo_stack.push(UndoGroup {
+        ops: ops,
+        caret_before: caret_before,
+        caret_after: caret_after,
+        coalescable: false,
+    })
+    pt.redo_stack.clear()
+    deleted
+}
+
+/// Undo the top `UndoGroup` on `undo_stack`, moving it to `redo_stack`.
+/// Returns `Some(caret_before)` if an undo occurred, or `None` if `undo_stack` is empty.
+pub fn pt_undo(mut pt: PieceTable) -> Option<u64> {
+    try {
+        let g = pt.undo_stack.pop()?
+        let i = g.ops.len()
+        while i > 0u64 {
+            i -= 1u64
+            let op = g.ops[i]
+            if op.kind == .Insert {
+                let _ = pt_delete(mut pt, op.offset, std.bytes.of_str(op.text).len())
+            } else {
+                pt_insert(mut pt, op.offset, op.text)
+            }
+        }
+        let caret = g.caret_before
+        pt.redo_stack.push(g)
+        .Some(caret)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// Redo the top `UndoGroup` on `redo_stack`, moving it back to `undo_stack`.
+/// Returns `Some(caret_after)` if a redo occurred, or `None` if `redo_stack` is empty.
+pub fn pt_redo(mut pt: PieceTable) -> Option<u64> {
+    try {
+        let g = pt.redo_stack.pop()?
+        for i in 0u64..g.ops.len() {
+            let op = g.ops[i]
+            if op.kind == .Insert {
+                pt_insert(mut pt, op.offset, op.text)
+            } else {
+                let _ = pt_delete(mut pt, op.offset, std.bytes.of_str(op.text).len())
+            }
+        }
+        let caret = g.caret_after
+        pt.undo_stack.push(g)
+        .Some(caret)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// Convert UTF-8 bytes into a `Vec<u16>` of UTF-16 code units (without NUL terminator).
+pub fn utf8_bytes_to_utf16(src: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(src.len())
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let b0 = src[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = src[i + 1u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x1Fu32) << 6u32) | b1
+            out.push(cp.to_u16())
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = src[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = src[i + 2u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2
+            out.push(cp.to_u16())
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = src[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = src[i + 2u64].to_u32() & 0x3Fu32
+            let b3 = src[i + 3u64].to_u32() & 0x3Fu32
+            let cp = ((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+            if cp >= 0x10000u32 {
+                let v = cp - 0x10000u32
+                let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+                out.push(hi)
+                out.push(lo)
+            } else {
+                out.push(cp.to_u16())
+            }
+            i += 4u64
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Convert a UTF-8 byte offset within `s` to its corresponding UTF-16 code-unit offset.
+pub fn utf8_to_utf16_offset(s: str, byte_off: u64) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let limit = if byte_off > raw.len() { raw.len() } else { byte_off }
+    let i: u64 = 0u64
+    let u16_pos: u64 = 0u64
+    while i < limit {
+        let b0 = raw[i].to_u32()
+        if b0 < 0x80u32 {
+            i += 1u64
+            u16_pos += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < raw.len() {
+            i += 2u64
+            u16_pos += 1u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < raw.len() {
+            i += 3u64
+            u16_pos += 1u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < raw.len() {
+            i += 4u64
+            u16_pos += 2u64
+        } else {
+            i += 1u64
+            u16_pos += 1u64
+        }
+    }
+    u16_pos
+}
+
+/// Convert a UTF-16 code-unit offset within `s` to its corresponding UTF-8 byte offset.
+pub fn utf16_to_utf8_offset(s: str, u16_off: u64) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let i: u64 = 0u64
+    let u16_pos: u64 = 0u64
+    while i < n && u16_pos < u16_off {
+        let b0 = raw[i].to_u32()
+        if b0 < 0x80u32 {
+            i += 1u64
+            u16_pos += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            i += 2u64
+            u16_pos += 1u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            i += 3u64
+            u16_pos += 1u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            if u16_pos + 2u64 > u16_off {
+                break
+            }
+            i += 4u64
+            u16_pos += 2u64
+        } else {
+            i += 1u64
+            u16_pos += 1u64
+        }
+    }
+    i
+}

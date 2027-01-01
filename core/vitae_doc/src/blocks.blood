@@ -1,0 +1,135 @@
+namespace vitae_doc
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1u32
+
+@derive(std.Json)
+pub struct TextBlockData {
+    pub id: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct ImageBlockData {
+    pub id: str
+    pub asset_sha256: str
+    pub width: u32
+    pub height: u32
+    pub alt: str
+    pub caption: str
+}
+
+@derive(std.Json)
+pub struct TranslationPairData {
+    pub id: str
+    pub source_text: str
+    pub target_text: str
+    pub source_lang: str
+    pub target_lang: str
+    pub screenshot_sha256: str
+}
+
+@derive(std.Json)
+pub struct VideoClipData {
+    pub id: str
+    pub duration_ms: u64
+    pub thumb_sha256: str
+    pub asset_sha256: str
+    pub caption: str
+}
+
+@derive(std.Json)
+pub struct FlowchartNode {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub notes: str
+    pub link: str
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct FlowchartEdge {
+    pub from_id: str
+    pub to_id: str
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct FlowchartBlockData {
+    pub id: str
+    pub nodes: Vec<FlowchartNode>
+    pub edges: Vec<FlowchartEdge>
+}
+
+@derive(Copy, std.Json)
+pub struct InkPoint {
+    pub x: f64
+    pub y: f64
+    pub pressure: f64
+}
+
+@derive(std.Json)
+pub struct InkStroke {
+    pub color_hex: str
+    pub width: f64
+    pub points: Vec<InkPoint>
+}
+
+@derive(std.Json)
+pub struct DrawingBlockData {
+    pub id: str
+    pub width: u32
+    pub height: u32
+    pub strokes: Vec<InkStroke>
+}
+
+@derive(std.Json)
+pub enum Block {
+    Text(TextBlockData)
+    Image(ImageBlockData)
+    TranslationPair(TranslationPairData)
+    VideoClip(VideoClipData)
+    Flowchart(FlowchartBlockData)
+    Drawing(DrawingBlockData)
+}
+
+@derive(std.Json)
+pub struct NoteJson {
+    pub schema_version: u32
+    pub title: str
+    pub theme: str
+    pub blocks: Vec<Block>
+}
+
+pub fn encode_note_json(note: NoteJson) -> str {
+    std.json.encode(note)
+}
+
+pub fn decode_note_json(raw: str) -> Result<NoteJson, str> {
+    try {
+        .Ok(std.json.decode<NoteJson>(raw)?)
+    } catch {
+        _ => .Err("invalid note.json")
+    }
+}
+
+pub fn migrate_note_json(raw: str) -> Result<NoteJson, str> {
+    let note = match decode_note_json(raw) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if note.schema_version > CURRENT_SCHEMA_VERSION {
+        return .Err("unsupported future schema_version: ${note.schema_version}")
+    }
+    if note.schema_version == 0u32 {
+        let migrated_theme = if note.theme == "" { "night" } else { note.theme }
+        return .Ok(NoteJson {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            title: note.title,
+            theme: migrated_theme,
+            blocks: note.blocks,
+        })
+    }
+    .Ok(note)
+}

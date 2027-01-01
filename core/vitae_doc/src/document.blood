@@ -1,0 +1,203 @@
+namespace vitae_doc
+
+@derive(Copy, Eq)
+pub enum LineEnding {
+    Lf
+    Crlf
+}
+
+@derive(Copy, Eq)
+pub enum DocMode {
+    Plain
+    Vitae
+}
+
+pub struct Document {
+    pub mode: DocMode
+    pub line_ending: LineEnding
+    pub has_utf8_bom: bool
+    pub title: str
+    pub theme: ThemeMode
+    pub active_text: PieceTable
+    pub blocks: Vec<Block>
+    pub caret_byte: u64
+    pub scroll_y: f64
+}
+
+pub fn doc_open_plain(raw_bytes: [u8], title: str) -> Result<Document, str> {
+    let has_bom = raw_bytes.len() >= 3u64
+        && raw_bytes[0u64] == 0xEFu8
+        && raw_bytes[1u64] == 0xBBu8
+        && raw_bytes[2u64] == 0xBFu8
+
+    let start: u64 = if has_bom { 3u64 } else { 0u64 }
+    let body = raw_bytes[start..raw_bytes.len()]
+
+    let has_crlf = false
+    let normalized = Vec.with_capacity<u8>(body.len())
+    let i: u64 = 0u64
+    while i < body.len() {
+        if body[i] == 13u8 && (i + 1u64) < body.len() && body[i + 1u64] == 10u8 {
+            has_crlf = true
+            normalized.push(10u8)
+            i = i + 2u64
+        } else {
+            normalized.push(body[i])
+            i = i + 1u64
+        }
+    }
+
+    let text_res: Result<str, str> = try {
+        .Ok(std.text.from_utf8_slice(normalized.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid UTF-8 in plain document")
+    }
+    let text = match text_res {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+
+    let le = if has_crlf { LineEnding.Crlf } else { LineEnding.Lf }
+
+    .Ok(Document {
+        mode: DocMode.Plain,
+        line_ending: le,
+        has_utf8_bom: has_bom,
+        title: title.clone(),
+        theme: ThemeMode.Night,
+        active_text: piece_table_from_str(text),
+        blocks: Vec.new<Block>(),
+        caret_byte: 0u64,
+        scroll_y: 0.0,
+    })
+}
+
+pub fn doc_save_plain(doc: Document) -> Vec<u8> {
+    let text = pt_to_str(doc.active_text)
+    let raw = std.bytes.of_str(text)
+    let extra: u64 = if doc.has_utf8_bom { 3u64 } else { 0u64 }
+    let out = Vec.with_capacity<u8>(raw.len() + extra)
+
+    if doc.has_utf8_bom {
+        out.push(0xEFu8)
+        out.push(0xBBu8)
+        out.push(0xBFu8)
+    }
+
+    let bytes = raw.view_of()
+    match doc.line_ending {
+        .Lf => {
+            for i in 0u64..bytes.len() {
+                out.push(bytes[i])
+            }
+        }
+        .Crlf => {
+            for i in 0u64..bytes.len() {
+                if bytes[i] == 10u8 {
+                    out.push(13u8)
+                    out.push(10u8)
+                } else {
+                    out.push(bytes[i])
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn doc_promote_to_vitae(mut doc: Document) -> bool {
+    match doc.mode {
+        .Vitae => false
+        .Plain => {
+            doc.mode = DocMode.Vitae
+            if doc.blocks.len() == 0u64 {
+                let initial_text = pt_to_str(doc.active_text)
+                doc.blocks.push(Block.Text(TextBlockData {
+                    id: "block-0",
+                    text: initial_text,
+                }))
+            }
+            true
+        }
+    }
+}
+
+fn theme_to_str(mode: ThemeMode) -> str {
+    match mode {
+        .Day => "day"
+        .Night => "night"
+    }
+}
+
+fn str_to_theme(s: str) -> ThemeMode {
+    if s == "day" || s == "Day" {
+        ThemeMode.Day
+    } else {
+        ThemeMode.Night
+    }
+}
+
+pub fn doc_to_note_json(doc: Document) -> NoteJson {
+    let out_blocks = Vec.with_capacity<Block>(doc.blocks.len() + 1u64)
+    let active_str = pt_to_str(doc.active_text)
+    if doc.blocks.len() == 0u64 {
+        out_blocks.push(Block.Text(TextBlockData {
+            id: "block-0",
+            text: active_str,
+        }))
+    } else {
+        let updated_first = false
+        for i in 0u64..doc.blocks.len() {
+            let b = doc.blocks[i]
+            if !updated_first {
+                match b {
+                    .Text(tb) => {
+                        out_blocks.push(Block.Text(TextBlockData {
+                            id: tb.id.clone(),
+                            text: active_str.clone(),
+                        }))
+                        updated_first = true
+                    }
+                    _ => out_blocks.push(b.clone())
+                }
+            } else {
+                out_blocks.push(b.clone())
+            }
+        }
+    }
+
+    NoteJson {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: doc.title.clone(),
+        theme: theme_to_str(doc.theme),
+        blocks: out_blocks,
+    }
+}
+
+pub fn doc_from_note_json(note: NoteJson) -> Document {
+    let first_text = ""
+    let found_text = false
+    for i in 0u64..note.blocks.len() {
+        if !found_text {
+            match note.blocks[i] {
+                .Text(tb) => {
+                    first_text = tb.text.clone()
+                    found_text = true
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Document {
+        mode: DocMode.Vitae,
+        line_ending: LineEnding.Lf,
+        has_utf8_bom: false,
+        title: note.title.clone(),
+        theme: str_to_theme(note.theme),
+        active_text: piece_table_from_str(first_text),
+        blocks: note.blocks.clone(),
+        caret_byte: 0u64,
+        scroll_y: 0.0,
+    }
+}

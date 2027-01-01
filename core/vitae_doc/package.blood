@@ -1,0 +1,5 @@
+Package {
+    name: "vitae_doc",
+    version: "0.1.0",
+    caps: [],
+}

@@ -1,0 +1,224 @@
+namespace vitae_doc
+
+test "theme_night_and_day_exact_rgb" {
+    let night = theme_for(ThemeMode.Night)
+    assert color_hex(night.bg) == "#0E131B"
+    assert color_hex(night.card_bg) == "#161D29"
+    assert color_hex(night.text) == "#E6EDF7"
+    assert color_hex(night.ink) == "#E6EDF7"
+    assert color_hex(night.accent_trigger) == "#EAB308"
+    assert color_hex(night.accent_step) == "#06B6D4"
+    assert color_hex(night.accent_decision) == "#A855F7"
+    assert color_hex(night.accent_outside) == "#EF4444"
+    assert color_hex(night.accent_output) == "#22C55E"
+    assert color_hex(night.arrow) == "#EAB308"
+
+    let day = theme_for(ThemeMode.Day)
+    assert color_hex(day.bg) == "#F5EFE2"
+    assert color_hex(day.card_bg) == "#23262E"
+    assert color_hex(day.text) == "#FAF4E8"
+    assert color_hex(day.ink) == "#1C1F26"
+    assert color_hex(day.accent_trigger) == "#EAB308"
+    assert color_hex(day.accent_step) == "#06B6D4"
+    assert color_hex(day.accent_decision) == "#A855F7"
+    assert color_hex(day.accent_outside) == "#EF4444"
+    assert color_hex(day.accent_output) == "#22C55E"
+    assert color_hex(day.arrow) == "#D97706"
+}
+
+test "note_json_roundtrip_and_migration" {
+    let blocks = Vec.new<Block>()
+    blocks.push(Block.Text(TextBlockData { id: "t1", text: "Hello Vitae" }))
+    blocks.push(Block.TranslationPair(TranslationPairData {
+        id: "tr1",
+        source_text: "Bonjour",
+        target_text: "Hello",
+        source_lang: "fr",
+        target_lang: "en",
+        screenshot_sha256: "abc123",
+    }))
+
+    let note = NoteJson {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: "Demo Note",
+        theme: "night",
+        blocks: blocks,
+    }
+
+    let encoded = encode_note_json(note)
+    let decoded_ok = match decode_note_json(encoded) {
+        .Ok(n) => n.schema_version == 1u32 && n.title == "Demo Note" && n.blocks.len() == 2u64
+        .Err(_) => false
+    }
+    assert decoded_ok
+
+    // Schema v0 -> v1 migration
+    let v0_note = NoteJson {
+        schema_version: 0u32,
+        title: "Legacy",
+        theme: "",
+        blocks: Vec.new<Block>(),
+    }
+    let v0_raw = encode_note_json(v0_note)
+    let mig_ok = match migrate_note_json(v0_raw) {
+        .Ok(n) => n.schema_version == CURRENT_SCHEMA_VERSION && n.theme == "night"
+        .Err(_) => false
+    }
+    assert mig_ok
+
+    // Future schema version rejected
+    let v99_note = NoteJson {
+        schema_version: 99u32,
+        title: "Future",
+        theme: "day",
+        blocks: Vec.new<Block>(),
+    }
+    let v99_raw = encode_note_json(v99_note)
+    let future_rejected = match migrate_note_json(v99_raw) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert future_rejected
+}
+
+test "plain_mode_bom_and_crlf_roundtrip" {
+    let raw = Vec.new<u8>()
+    raw.push(0xEFu8)
+    raw.push(0xBBu8)
+    raw.push(0xBFu8)
+    let body = std.bytes.of_str("line1\r\nline2\r\n")
+    let bv = body.view_of()
+    for i in 0u64..bv.len() {
+        raw.push(bv[i])
+    }
+
+    let doc = match doc_open_plain(raw.view_of(), "readme.txt") {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    assert doc.mode == DocMode.Plain
+    assert doc.has_utf8_bom
+    assert doc.line_ending == LineEnding.Crlf
+    assert pt_to_str(doc.active_text) == "line1\nline2\n"
+
+    let saved = doc_save_plain(doc)
+    assert saved.len() == raw.len()
+    for i in 0u64..raw.len() {
+        assert saved[i] == raw[i]
+    }
+}
+
+test "plain_to_vitae_promotion_preserves_state_and_undo" {
+    let raw = std.bytes.of_str("hello")
+    let doc = match doc_open_plain(raw.view_of(), "scratch.txt") {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    pt_insert_tx(mut doc.active_text, 5u64, " world", 5u64, 11u64, false)
+    doc.caret_byte = 11u64
+    doc.scroll_y = 142.5
+
+    let promoted = doc_promote_to_vitae(mut doc)
+    assert promoted
+    assert doc.mode == DocMode.Vitae
+    assert doc.caret_byte == 11u64
+    assert doc.scroll_y == 142.5
+    assert pt_to_str(doc.active_text) == "hello world"
+
+    // Promoting again returns false
+    assert !doc_promote_to_vitae(mut doc)
+
+    // Undo history is preserved across promotion
+    let undone = pt_undo(mut doc.active_text)
+    let undo_ok = match undone {
+        .Some(c) => c == 5u64
+        .None => false
+    }
+    assert undo_ok
+    assert pt_to_str(doc.active_text) == "hello"
+}
+
+test "search_index_across_text_translation_and_flowchart" {
+    let blocks = Vec.new<Block>()
+    blocks.push(Block.Text(TextBlockData {
+        id: "b0",
+        text: "Blood Notes local-first editor",
+    }))
+    blocks.push(Block.TranslationPair(TranslationPairData {
+        id: "b1",
+        source_text: "Katakana Sakura",
+        target_text: "Cherry Blossom",
+        source_lang: "ja",
+        target_lang: "en",
+        screenshot_sha256: "",
+    }))
+    let nodes = Vec.new<FlowchartNode>()
+    nodes.push(FlowchartNode {
+        id: "n1",
+        kind: "trigger",
+        title: "Hotkey Capture",
+        notes: "Triggers blossom OCR pipeline",
+        link: "",
+        x: 0.0,
+        y: 0.0,
+    })
+    blocks.push(Block.Flowchart(FlowchartBlockData {
+        id: "b2",
+        nodes: nodes,
+        edges: Vec.new<FlowchartEdge>(),
+    }))
+
+    let idx = search_index_build(blocks.view_of())
+
+    let r_blood = search_index_query(idx, "BLOOD")
+    assert r_blood.len() == 1u64 && r_blood[0u64] == 0u64
+
+    let r_sakura = search_index_query(idx, "sakura")
+    assert r_sakura.len() == 1u64 && r_sakura[0u64] == 1u64
+
+    let r_blossom = search_index_query(idx, "Blossom")
+    assert r_blossom.len() == 2u64 && r_blossom[0u64] == 1u64 && r_blossom[1u64] == 2u64
+
+    let r_hotkey = search_index_query(idx, "hotkey")
+    assert r_hotkey.len() == 1u64 && r_hotkey[0u64] == 2u64
+}
+
+test "find_and_replace_all_grouped_undo" {
+    let opts = FindOptions { case_sensitive: false, whole_word: true }
+    let text = "cat catalog Cat cAt"
+    let hits = find_all_in_str(text, "cat", opts)
+    assert hits.len() == 3u64
+
+    let next_ok = match find_next_in_str(text, "cat", 4u64, opts) {
+        .Some((s, e)) => s == 12u64 && e == 15u64
+        .None => false
+    }
+    assert next_ok
+
+    let prev_ok = match find_prev_in_str(text, "cat", 12u64, opts) {
+        .Some((s, e)) => s == 0u64 && e == 3u64
+        .None => false
+    }
+    assert prev_ok
+
+    let pt = piece_table_from_str(text)
+    let replaced = replace_all_in_pt(mut pt, "cat", "dog", opts, 0u64)
+    assert replaced == 3u64
+    assert pt_to_str(pt) == "dog catalog dog dog"
+
+    // Single undo reverts all 3 replacements!
+    let undo_ok = match pt_undo(mut pt) {
+        .Some(_) => true
+        .None => false
+    }
+    assert undo_ok
+    assert pt_to_str(pt) == "cat catalog Cat cAt"
+}

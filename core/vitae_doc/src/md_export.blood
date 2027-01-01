@@ -1,0 +1,114 @@
+namespace vitae_doc
+
+pub struct AssetExportEntry {
+    pub asset_sha256: str
+    pub rel_path: str
+    pub kind: str
+}
+
+pub struct MdExportResult {
+    pub markdown: str
+    pub assets: Vec<AssetExportEntry>
+}
+
+priv fn push_s(mut buf: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    buf.push_bytes(b.view_of())
+}
+
+pub fn export_note_to_markdown(note: NoteJson, asset_dir: str) -> MdExportResult {
+    let md = std.bytes.Bytes.new()
+    let assets = Vec.new<AssetExportEntry>()
+
+    push_s(mut md, "# ")
+    push_s(mut md, note.title)
+    push_s(mut md, "\n\n")
+
+    for i in 0u64..note.blocks.len() {
+        match note.blocks[i] {
+            .Text(tb) => {
+                push_s(mut md, tb.text)
+                push_s(mut md, "\n\n")
+            }
+            .Image(ib) => {
+                let rel = "${asset_dir}/${ib.asset_sha256}.png"
+                assets.push(AssetExportEntry {
+                    asset_sha256: ib.asset_sha256.clone(),
+                    rel_path: rel.clone(),
+                    kind: "image",
+                })
+                push_s(mut md, "![${ib.alt}](${rel})\n")
+                if ib.caption != "" {
+                    push_s(mut md, "*${ib.caption}*\n")
+                }
+                push_s(mut md, "\n")
+            }
+            .TranslationPair(tp) => {
+                push_s(mut md, "> **${tp.source_lang}:** ${tp.source_text}\n")
+                push_s(mut md, "> **${tp.target_lang}:** ${tp.target_text}\n")
+                if tp.screenshot_sha256 != "" {
+                    let rel = "${asset_dir}/${tp.screenshot_sha256}.png"
+                    assets.push(AssetExportEntry {
+                        asset_sha256: tp.screenshot_sha256.clone(),
+                        rel_path: rel.clone(),
+                        kind: "screenshot",
+                    })
+                    push_s(mut md, "\n![screenshot](${rel})\n")
+                }
+                push_s(mut md, "\n")
+            }
+            .VideoClip(vc) => {
+                let vid_rel = "${asset_dir}/${vc.asset_sha256}.mp4"
+                assets.push(AssetExportEntry {
+                    asset_sha256: vc.asset_sha256.clone(),
+                    rel_path: vid_rel.clone(),
+                    kind: "video",
+                })
+                if vc.thumb_sha256 != "" {
+                    let thumb_rel = "${asset_dir}/${vc.thumb_sha256}.png"
+                    assets.push(AssetExportEntry {
+                        asset_sha256: vc.thumb_sha256.clone(),
+                        rel_path: thumb_rel.clone(),
+                        kind: "thumbnail",
+                    })
+                    push_s(mut md, "[![video thumbnail](${thumb_rel})](${vid_rel})\n")
+                } else {
+                    push_s(mut md, "[Video Clip (${vc.duration_ms} ms)](${vid_rel})\n")
+                }
+                if vc.caption != "" {
+                    push_s(mut md, "*${vc.caption}*\n")
+                }
+                push_s(mut md, "\n")
+            }
+            .Flowchart(fc) => {
+                push_s(mut md, "```mermaid\nflowchart TD\n")
+                for n_idx in 0u64..fc.nodes.len() {
+                    let node = fc.nodes[n_idx]
+                    push_s(mut md, "    ${node.id}[\"${node.title}\"]\n")
+                }
+                for e_idx in 0u64..fc.edges.len() {
+                    let edge = fc.edges[e_idx]
+                    if edge.label != "" {
+                        push_s(mut md, "    ${edge.from_id} -->|${edge.label}| ${edge.to_id}\n")
+                    } else {
+                        push_s(mut md, "    ${edge.from_id} --> ${edge.to_id}\n")
+                    }
+                }
+                push_s(mut md, "```\n\n")
+            }
+            .Drawing(dr) => {
+                push_s(mut md, "<!-- drawing: ${dr.id} (${dr.width}x${dr.height}, ${dr.strokes.len()} strokes) -->\n\n")
+            }
+        }
+    }
+
+    let out_str = try {
+        std.text.from_utf8_slice(md.view_of())?
+    } catch {
+        std.Malformed { .. } => "<!-- utf8-error -->"
+    }
+    MdExportResult {
+        markdown: out_str,
+        assets: assets,
+    }
+}
