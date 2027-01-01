@@ -1,0 +1,388 @@
+namespace blood_win_media
+
+// ============================================================================
+// Pure-Blood Replay Ring Buffers & Annex-B H.264 NALU Parser
+// ============================================================================
+
+@derive(Copy)
+pub struct AnnexBNalu {
+    pub offset: u64
+    pub len: u64
+    pub start_code_len: u64
+    pub nalu_type: u8
+}
+
+pub struct H264Packet {
+    pub data: Vec<u8>
+    pub pts_100ns: i64
+    pub dts_100ns: i64
+    pub duration_100ns: i64
+    pub is_idr: bool
+}
+
+pub struct H264ReplayRing {
+    pub cap_bytes: u64
+    pub total_bytes: u64
+    pub evicted_packets: u64
+    pub evicted_bytes: u64
+    pub pushed_packets: u64
+    pub dropped_oversize: u64
+    pub armed: bool
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+    pub packets: Vec<H264Packet>
+}
+
+pub struct RingSnapshot {
+    pub packets: Vec<H264Packet>
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+    pub total_bytes: u64
+    pub has_idr: bool
+}
+
+pub struct AudioPacket {
+    pub data: Vec<u8>
+    pub pts_100ns: i64
+    pub duration_100ns: i64
+    pub sample_rate: u32
+    pub channels: u16
+}
+
+pub struct AudioReplayRing {
+    pub cap_bytes: u64
+    pub total_bytes: u64
+    pub evicted_packets: u64
+    pub evicted_bytes: u64
+    pub pushed_packets: u64
+    pub dropped_oversize: u64
+    pub armed: bool
+    pub packets: Vec<AudioPacket>
+}
+
+fn clone_bytes(src: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+fn slice_bytes(src: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    if start >= end || start >= src.len() {
+        return Vec.new<u8>()
+    }
+    let clamped_end = if end > src.len() { src.len() } else { end }
+    let out = Vec.with_capacity<u8>(clamped_end - start)
+    for i in start..clamped_end {
+        out.push(src[i])
+    }
+    out
+}
+
+fn clone_h264_packet(p: H264Packet) -> H264Packet {
+    H264Packet {
+        data: clone_bytes(p.data),
+        pts_100ns: p.pts_100ns,
+        dts_100ns: p.dts_100ns,
+        duration_100ns: p.duration_100ns,
+        is_idr: p.is_idr,
+    }
+}
+
+fn clone_audio_packet(p: AudioPacket) -> AudioPacket {
+    AudioPacket {
+        data: clone_bytes(p.data),
+        pts_100ns: p.pts_100ns,
+        duration_100ns: p.duration_100ns,
+        sample_rate: p.sample_rate,
+        channels: p.channels,
+    }
+}
+
+// ---- Annex-B Parsing ----
+
+pub fn parse_annex_b_nalus(data: Vec<u8>) -> Vec<AnnexBNalu> {
+    let out = Vec.new<AnnexBNalu>()
+    let n = data.len()
+    if n < 4u64 {
+        return out
+    }
+
+    let i: u64 = 0u64
+    let cur_offset: u64 = 0u64
+    let cur_sc_len: u64 = 0u64
+    let cur_type: u8 = 0u8
+    let have_nalu: bool = false
+
+    while i + 2u64 < n {
+        let sc_len: u64 = 0u64
+        if i + 3u64 < n && data[i] == 0u8 && data[i + 1u64] == 0u8 && data[i + 2u64] == 0u8 && data[i + 3u64] == 1u8 {
+            sc_len = 4u64
+        } else if data[i] == 0u8 && data[i + 1u64] == 0u8 && data[i + 2u64] == 1u8 {
+            sc_len = 3u64
+        }
+
+        if sc_len > 0u64 {
+            if have_nalu {
+                let nalu_len = if i > cur_offset { i - cur_offset } else { 0u64 }
+                out.push(AnnexBNalu {
+                    offset: cur_offset,
+                    len: nalu_len,
+                    start_code_len: cur_sc_len,
+                    nalu_type: cur_type,
+                })
+            }
+            let payload_start = i + sc_len
+            if payload_start < n {
+                cur_offset = payload_start
+                cur_sc_len = sc_len
+                cur_type = data[payload_start] & 0x1Fu8
+                have_nalu = true
+            } else {
+                have_nalu = false
+            }
+            i = payload_start
+        } else {
+            i += 1u64
+        }
+    }
+
+    if have_nalu && cur_offset < n {
+        out.push(AnnexBNalu {
+            offset: cur_offset,
+            len: n - cur_offset,
+            start_code_len: cur_sc_len,
+            nalu_type: cur_type,
+        })
+    }
+
+    out
+}
+
+pub fn annex_b_has_idr(data: Vec<u8>) -> bool {
+    let nalus = parse_annex_b_nalus(data)
+    for i in 0u64..nalus.len() {
+        if nalus[i].nalu_type == 5u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn extract_nalu_by_type(data: Vec<u8>, target_type: u8) -> Vec<u8> {
+    let nalus = parse_annex_b_nalus(data)
+    for i in 0u64..nalus.len() {
+        if nalus[i].nalu_type == target_type {
+            return slice_bytes(data, nalus[i].offset, nalus[i].offset + nalus[i].len)
+        }
+    }
+    Vec.new<u8>()
+}
+
+// ---- H.264 Replay Ring ----
+
+pub fn h264_ring_new(cap_bytes: u64) -> H264ReplayRing {
+    H264ReplayRing {
+        cap_bytes: cap_bytes,
+        total_bytes: 0u64,
+        evicted_packets: 0u64,
+        evicted_bytes: 0u64,
+        pushed_packets: 0u64,
+        dropped_oversize: 0u64,
+        armed: false,
+        sps: Vec.new<u8>(),
+        pps: Vec.new<u8>(),
+        packets: Vec.new<H264Packet>(),
+    }
+}
+
+pub fn h264_ring_set_armed(mut r: H264ReplayRing, armed: bool) {
+    r.armed = armed
+}
+
+pub fn h264_ring_push(
+    mut r: H264ReplayRing,
+    data: Vec<u8>,
+    pts_100ns: i64,
+    dts_100ns: i64,
+    duration_100ns: i64
+) -> bool {
+    if !r.armed || r.cap_bytes == 0u64 || data.len() == 0u64 {
+        return false
+    }
+    let pkt_len = data.len()
+    if pkt_len > r.cap_bytes {
+        r.dropped_oversize += 1u64
+        return false
+    }
+
+    let sps = extract_nalu_by_type(data, 7u8)
+    if sps.len() > 0u64 {
+        r.sps = sps
+    }
+    let pps = extract_nalu_by_type(data, 8u8)
+    if pps.len() > 0u64 {
+        r.pps = pps
+    }
+    let is_idr = annex_b_has_idr(data)
+
+    while r.total_bytes + pkt_len > r.cap_bytes && r.packets.len() > 0u64 {
+        let evicted_len = r.packets[0u64].data.len()
+        let next = Vec.with_capacity<H264Packet>(r.packets.len() - 1u64)
+        for i in 1u64..r.packets.len() {
+            next.push(clone_h264_packet(r.packets[i]))
+        }
+        r.packets = next
+        if r.total_bytes >= evicted_len {
+            r.total_bytes -= evicted_len
+        } else {
+            r.total_bytes = 0u64
+        }
+        r.evicted_packets += 1u64
+        r.evicted_bytes += evicted_len
+    }
+
+    r.packets.push(H264Packet {
+        data: data.clone(),
+        pts_100ns: pts_100ns,
+        dts_100ns: dts_100ns,
+        duration_100ns: duration_100ns,
+        is_idr: is_idr,
+    })
+    r.total_bytes += pkt_len
+    r.pushed_packets += 1u64
+    true
+}
+
+pub fn h264_ring_clear(mut r: H264ReplayRing) {
+    r.packets.clear()
+    r.total_bytes = 0u64
+    r.sps.clear()
+    r.pps.clear()
+}
+
+pub fn h264_ring_snapshot_from_idr(r: H264ReplayRing) -> RingSnapshot {
+    let idr_idx: u64 = 0u64
+    let found: bool = false
+    for i in 0u64..r.packets.len() {
+        if r.packets[i].is_idr {
+            idr_idx = i
+            found = true
+            break
+        }
+    }
+
+    if !found {
+        return RingSnapshot {
+            packets: Vec.new<H264Packet>(),
+            sps: clone_bytes(r.sps),
+            pps: clone_bytes(r.pps),
+            total_bytes: 0u64,
+            has_idr: false,
+        }
+    }
+
+    let out = Vec.with_capacity<H264Packet>(r.packets.len() - idr_idx)
+    let total: u64 = 0u64
+    for i in idr_idx..r.packets.len() {
+        let pkt = clone_h264_packet(r.packets[i])
+        total += pkt.data.len()
+        out.push(pkt)
+    }
+
+    RingSnapshot {
+        packets: out,
+        sps: clone_bytes(r.sps),
+        pps: clone_bytes(r.pps),
+        total_bytes: total,
+        has_idr: true,
+    }
+}
+
+// ---- Audio Replay Ring ----
+
+pub fn audio_ring_new(cap_bytes: u64) -> AudioReplayRing {
+    AudioReplayRing {
+        cap_bytes: cap_bytes,
+        total_bytes: 0u64,
+        evicted_packets: 0u64,
+        evicted_bytes: 0u64,
+        pushed_packets: 0u64,
+        dropped_oversize: 0u64,
+        armed: false,
+        packets: Vec.new<AudioPacket>(),
+    }
+}
+
+pub fn audio_ring_set_armed(mut r: AudioReplayRing, armed: bool) {
+    r.armed = armed
+}
+
+pub fn audio_ring_push(
+    mut r: AudioReplayRing,
+    data: Vec<u8>,
+    pts_100ns: i64,
+    duration_100ns: i64,
+    sample_rate: u32,
+    channels: u16
+) -> bool {
+    if !r.armed || r.cap_bytes == 0u64 || data.len() == 0u64 {
+        return false
+    }
+    let pkt_len = data.len()
+    if pkt_len > r.cap_bytes {
+        r.dropped_oversize += 1u64
+        return false
+    }
+
+    while r.total_bytes + pkt_len > r.cap_bytes && r.packets.len() > 0u64 {
+        let evicted_len = r.packets[0u64].data.len()
+        let next = Vec.with_capacity<AudioPacket>(r.packets.len() - 1u64)
+        for i in 1u64..r.packets.len() {
+            next.push(clone_audio_packet(r.packets[i]))
+        }
+        r.packets = next
+        if r.total_bytes >= evicted_len {
+            r.total_bytes -= evicted_len
+        } else {
+            r.total_bytes = 0u64
+        }
+        r.evicted_packets += 1u64
+        r.evicted_bytes += evicted_len
+    }
+
+    r.packets.push(AudioPacket {
+        data: data.clone(),
+        pts_100ns: pts_100ns,
+        duration_100ns: duration_100ns,
+        sample_rate: sample_rate,
+        channels: channels,
+    })
+    r.total_bytes += pkt_len
+    r.pushed_packets += 1u64
+    true
+}
+
+pub fn audio_ring_clear(mut r: AudioReplayRing) {
+    r.packets.clear()
+    r.total_bytes = 0u64
+}
+
+pub fn audio_ring_slice_pts(
+    r: AudioReplayRing,
+    start_pts_100ns: i64,
+    end_pts_100ns: i64
+) -> Vec<AudioPacket> {
+    let out = Vec.new<AudioPacket>()
+    if end_pts_100ns < start_pts_100ns {
+        return out
+    }
+    for i in 0u64..r.packets.len() {
+        let p = r.packets[i]
+        if p.pts_100ns >= start_pts_100ns && p.pts_100ns <= end_pts_100ns {
+            out.push(clone_audio_packet(p))
+        }
+    }
+    out
+}

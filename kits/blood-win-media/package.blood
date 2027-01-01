@@ -1,0 +1,27 @@
+Package {
+    name: "blood_win_media",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "d3d11",
+                "dxgi",
+                "mfplat",
+                "mfuuid",
+                "mfreadwrite",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "kernel32",
+                "gdi32",
+                "user32",
+                "advapi32",
+                "windowscodecs",
+            ],
+        },
+    },
+}

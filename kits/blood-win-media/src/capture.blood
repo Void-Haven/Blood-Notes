@@ -1,0 +1,152 @@
+namespace blood_win_media
+
+// ============================================================================
+// Screen Capture State Machine & DXGI Backoff (Pure Blood 0.0.26)
+// ============================================================================
+
+pub const CAPTURE_UNLOADED: u32 = 0u32
+pub const CAPTURE_STARTING: u32 = 1u32
+pub const CAPTURE_ACTIVE: u32 = 2u32
+pub const CAPTURE_DRAINING: u32 = 3u32
+
+pub const DXGI_ERROR_ACCESS_LOST: i32 = -2005270490i32
+pub const DXGI_ERROR_DEVICE_REMOVED: i32 = -2005270523i32
+pub const DXGI_ERROR_DEVICE_RESET: i32 = -2005270521i32
+
+@derive(Copy)
+pub struct BackoffState {
+    pub base_ms: u32
+    pub max_ms: u32
+    pub cur_ms: u32
+    pub attempts: u32
+}
+
+pub fn backoff_new(base_ms: u32, max_ms: u32) -> BackoffState {
+    let safe_base = if base_ms == 0u32 { BACKOFF_BASE_MS } else { base_ms }
+    let safe_max = if max_ms < safe_base { safe_base } else { max_ms }
+    BackoffState {
+        base_ms: safe_base,
+        max_ms: safe_max,
+        cur_ms: safe_base,
+        attempts: 0u32,
+    }
+}
+
+pub fn backoff_next_delay_ms(mut b: BackoffState) -> u32 {
+    let delay = b.cur_ms
+    b.attempts += 1u32
+    let doubled = if b.cur_ms > b.max_ms / 2u32 {
+        b.max_ms
+    } else {
+        b.cur_ms * 2u32
+    }
+    b.cur_ms = if doubled > b.max_ms { b.max_ms } else { doubled }
+    delay
+}
+
+pub fn backoff_reset(mut b: BackoffState) {
+    b.cur_ms = b.base_ms
+    b.attempts = 0u32
+}
+
+@derive(Copy)
+pub struct CaptureConfig {
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub gop_seconds: u32
+    pub pool_count: u64
+}
+
+pub fn capture_config_default() -> CaptureConfig {
+    CaptureConfig {
+        width: DEFAULT_VIDEO_WIDTH,
+        height: DEFAULT_VIDEO_HEIGHT,
+        fps: DEFAULT_VIDEO_FPS,
+        gop_seconds: DEFAULT_GOP_SECONDS,
+        pool_count: NV12_POOL_COUNT,
+    }
+}
+
+pub struct CaptureEngine {
+    pub state: u32
+    pub config: CaptureConfig
+    pub replay_armed: bool
+    pub live_com_refs: u64
+    pub vram_bytes: u64
+    pub nv12_write_idx: u64
+    pub nv12_read_idx: u64
+    pub frames_captured: u64
+    pub backoff: BackoffState
+}
+
+pub fn capture_engine_new(config: CaptureConfig) -> CaptureEngine {
+    CaptureEngine {
+        state: CAPTURE_UNLOADED,
+        config: config,
+        replay_armed: false,
+        live_com_refs: 0u64,
+        vram_bytes: 0u64,
+        nv12_write_idx: 0u64,
+        nv12_read_idx: 0u64,
+        frames_captured: 0u64,
+        backoff: backoff_new(BACKOFF_BASE_MS, BACKOFF_MAX_MS),
+    }
+}
+
+fn nv12_surface_bytes(w: u32, h: u32) -> u64 {
+    let pixels = (w.to_u64()) * (h.to_u64())
+    (pixels * 3u64) / 2u64
+}
+
+pub fn capture_transition(mut eng: CaptureEngine, target: u32) -> bool {
+    let cur = eng.state
+    if cur == CAPTURE_UNLOADED && target == CAPTURE_STARTING {
+        eng.state = CAPTURE_STARTING
+        return true
+    }
+    if cur == CAPTURE_STARTING && target == CAPTURE_ACTIVE {
+        eng.state = CAPTURE_ACTIVE
+        eng.live_com_refs = eng.config.pool_count + 1u64
+        eng.vram_bytes = nv12_surface_bytes(eng.config.width, eng.config.height) * eng.config.pool_count
+        return true
+    }
+    if cur == CAPTURE_ACTIVE && target == CAPTURE_DRAINING {
+        eng.state = CAPTURE_DRAINING
+        return true
+    }
+    if (cur == CAPTURE_DRAINING || cur == CAPTURE_STARTING) && target == CAPTURE_UNLOADED {
+        capture_teardown(mut eng)
+        return true
+    }
+    false
+}
+
+pub fn capture_arm_replay(mut eng: CaptureEngine, armed: bool) {
+    eng.replay_armed = armed
+}
+
+pub fn capture_simulate_frame(mut eng: CaptureEngine) -> bool {
+    if eng.state != CAPTURE_ACTIVE {
+        return false
+    }
+    let pool = if eng.config.pool_count == 0u64 { NV12_POOL_COUNT } else { eng.config.pool_count }
+    let slot = eng.nv12_write_idx
+    eng.nv12_read_idx = slot
+    eng.nv12_write_idx = (slot + 1u64) % pool
+    eng.frames_captured += 1u64
+    true
+}
+
+pub fn capture_teardown(mut eng: CaptureEngine) {
+    eng.state = CAPTURE_UNLOADED
+    eng.live_com_refs = 0u64
+    eng.vram_bytes = 0u64
+    eng.nv12_write_idx = 0u64
+    eng.nv12_read_idx = 0u64
+    backoff_reset(mut eng.backoff)
+}
+
+pub fn capture_is_device_error(hr: i32) -> bool {
+    hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+}

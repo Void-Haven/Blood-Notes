@@ -1,0 +1,104 @@
+namespace blood_win_media
+
+// ============================================================================
+// WASAPI Audio Capture State & PCM16 Mixing (Pure Blood 0.0.26)
+// ============================================================================
+
+@derive(Copy)
+pub struct AudioCaptureConfig {
+    pub sample_rate: u32
+    pub channels: u16
+    pub event_driven: bool
+    pub ring_cap_bytes: u64
+}
+
+pub fn audio_capture_config_default() -> AudioCaptureConfig {
+    AudioCaptureConfig {
+        sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
+        channels: DEFAULT_AUDIO_CHANNELS,
+        event_driven: true,
+        ring_cap_bytes: AUDIO_RING_CAP_BYTES,
+    }
+}
+
+pub fn mix_pcm16_sample(a: i16, b: i16) -> i16 {
+    let sum: i32 = a.to_i32() + b.to_i32()
+    if sum > 32767i32 {
+        32767i16
+    } else if sum < -32768i32 {
+        -32768i16
+    } else {
+        sum.to_i16()
+    }
+}
+
+pub fn mix_pcm16_buffers(a: Vec<i16>, b: Vec<i16>) -> Vec<i16> {
+    let len_a = a.len()
+    let len_b = b.len()
+    let out_len = if len_a > len_b { len_a } else { len_b }
+    let out = Vec.with_capacity<i16>(out_len)
+    for i in 0u64..out_len {
+        let sa = if i < len_a { a[i] } else { 0i16 }
+        let sb = if i < len_b { b[i] } else { 0i16 }
+        out.push(mix_pcm16_sample(sa, sb))
+    }
+    out
+}
+
+pub fn pcm16_to_bytes_le(samples: Vec<i16>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(samples.len() * 2u64)
+    for i in 0u64..samples.len() {
+        let v: i32 = samples[i].to_i32() & 65535i32
+        let lo: u8 = (v & 255i32).to_u8()
+        let hi: u8 = ((v >> 8i32) & 255i32).to_u8()
+        out.push(lo)
+        out.push(hi)
+    }
+    out
+}
+
+pub fn bytes_le_to_pcm16(bytes: Vec<u8>) -> Vec<i16> {
+    let count = bytes.len() / 2u64
+    let out = Vec.with_capacity<i16>(count)
+    for i in 0u64..count {
+        let lo: i32 = bytes[i * 2u64].to_i32() & 255i32
+        let hi: i32 = bytes[i * 2u64 + 1u64].to_i32() & 255i32
+        let raw: i32 = lo | (hi << 8i32)
+        let signed: i32 = if raw >= 32768i32 { raw - 65536i32 } else { raw }
+        out.push(signed.to_i16())
+    }
+    out
+}
+
+pub struct WasapiCaptureState {
+    pub config: AudioCaptureConfig
+    pub running: bool
+    pub event_driven: bool
+    pub live_com_refs: u64
+    pub frames_captured: u64
+}
+
+pub fn wasapi_capture_new(config: AudioCaptureConfig) -> WasapiCaptureState {
+    WasapiCaptureState {
+        config: config,
+        running: false,
+        event_driven: config.event_driven,
+        live_com_refs: 0u64,
+        frames_captured: 0u64,
+    }
+}
+
+pub fn wasapi_capture_start(mut st: WasapiCaptureState) -> bool {
+    if st.running {
+        return false
+    }
+    st.running = true
+    st.event_driven = st.config.event_driven
+    st.live_com_refs = 2u64
+    true
+}
+
+pub fn wasapi_capture_stop(mut st: WasapiCaptureState) {
+    st.running = false
+    st.live_com_refs = 0u64
+}
