@@ -1,0 +1,469 @@
+namespace blood_win_storage
+
+// ---- Win32 File & Directory Constants ----
+pub const INVALID_HANDLE_VALUE: u64         = 0xFFFFFFFFFFFFFFFFu64
+pub const INVALID_FILE_ATTRIBUTES: u32      = 0xFFFFFFFFu32
+
+pub const GENERIC_READ: u32                 = 0x80000000u32
+pub const GENERIC_WRITE: u32                = 0x40000000u32
+
+pub const FILE_SHARE_READ: u32              = 0x00000001u32
+pub const FILE_SHARE_WRITE: u32             = 0x00000002u32
+pub const FILE_SHARE_DELETE: u32            = 0x00000004u32
+
+pub const CREATE_NEW: u32                   = 1u32
+pub const CREATE_ALWAYS: u32                = 2u32
+pub const OPEN_EXISTING: u32                = 3u32
+pub const OPEN_ALWAYS: u32                  = 4u32
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32     = 0x00000010u32
+pub const FILE_ATTRIBUTE_NORMAL: u32        = 0x00000080u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400u32
+
+pub const FILE_BEGIN: u32                   = 0u32
+pub const FILE_CURRENT: u32                 = 1u32
+pub const FILE_END: u32                     = 2u32
+
+pub const REPLACEFILE_WRITE_THROUGH: u32    = 0x00000001u32
+pub const MOVEFILE_REPLACE_EXISTING: u32    = 0x00000001u32
+pub const MOVEFILE_WRITE_THROUGH: u32       = 0x00000008u32
+
+// ---- Win32 Error Codes ----
+pub const ERROR_FILE_NOT_FOUND: u32         = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32         = 3u32
+pub const ERROR_ACCESS_DENIED: u32          = 5u32
+pub const ERROR_NO_MORE_FILES: u32          = 18u32
+pub const ERROR_SHARING_VIOLATION: u32      = 32u32
+pub const ERROR_ALREADY_EXISTS: u32         = 183u32
+
+// ---- Win32 FindFirstFileExW Constants ----
+pub const FIND_EX_INFO_BASIC: u32           = 1u32
+pub const FIND_EX_SEARCH_NAME_MATCH: u32    = 0u32
+pub const FIND_FIRST_EX_LARGE_FETCH: u32    = 2u32
+// sizeof(WIN32_FIND_DATAW) on x64 = 592 bytes; cFileName starts at offset 44 (260 WCHARs = 520 bytes)
+pub const WIN32_FIND_DATAW_SIZE: u64        = 592u64
+pub const WIN32_FIND_DATAW_ATTR_OFF: u64    = 0u64
+pub const WIN32_FIND_DATAW_NAME_OFF: u64    = 44u64
+pub const WIN32_FIND_DATAW_NAME_MAX_WCHARS: u64 = 260u64
+
+// ---- Windows CNG BCrypt Constants ----
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002u32
+
+// ---- Win32 Kernel32 FFI Service ----
+pub extern service WinStorageIo {
+    fn CreateFileW(@ptr path: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, tmpl: u64) -> u64 = "CreateFileW";
+    fn ReadFile(h: u64, @ptr mut buf: [u8], to_read: u32, mut read_out: u32, ovl: u64) -> i32 = "ReadFile";
+    fn WriteFile(h: u64, @ptr buf: [u8], to_write: u32, mut written: u32, ovl: u64) -> i32 = "WriteFile";
+    fn SetFilePointerEx(h: u64, dist: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx";
+    fn SetEndOfFile(h: u64) -> i32 = "SetEndOfFile";
+    fn GetFileSizeEx(h: u64, mut sz: i64) -> i32 = "GetFileSizeEx";
+    fn FlushFileBuffers(h: u64) -> i32 = "FlushFileBuffers";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn DeleteFileW(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn RemoveDirectoryW(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn CreateDirectoryW(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn ReplaceFileW(@ptr replaced: [u16], @ptr replacement: [u16], backup: u64, flags: u32, excl: u64, resv: u64) -> i32 = "ReplaceFileW";
+    fn MoveFileExW(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn Sleep(ms: u32) = "Sleep";
+    fn GetEnvironmentVariableW(@ptr name: [u16], @ptr mut buf: [u16], size: u32) -> u32 = "GetEnvironmentVariableW";
+    fn GetTempPathW(buf_len: u32, @ptr mut buf: [u16]) -> u32 = "GetTempPathW";
+    fn FindFirstFileExW(@ptr file_name: [u16], info_level: u32, @ptr mut find_data: [u8], search_op: u32, search_filter: u64, additional_flags: u32) -> u64 = "FindFirstFileExW";
+    fn FindNextFileW(hfind: u64, @ptr mut find_data: [u8]) -> i32 = "FindNextFileW";
+    fn FindClose(hfind: u64) -> i32 = "FindClose";
+    fn QueryPerformanceCounter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn QueryPerformanceFrequency(mut freq: i64) -> i32 = "QueryPerformanceFrequency";
+}
+
+// ---- Windows CNG BCrypt FFI Service ----
+pub extern service WinBCrypt {
+    fn BCryptOpenAlgorithmProvider(mut alg: u64, @ptr alg_id: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn BCryptCloseAlgorithmProvider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    fn BCryptCreateHash(alg: u64, mut hhash: u64, obj: u64, obj_len: u32, secret: u64, secret_len: u32, flags: u32) -> i32 = "BCryptCreateHash";
+    fn BCryptHashData(hhash: u64, @ptr input: [u8], input_len: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn BCryptFinishHash(hhash: u64, @ptr mut out: [u8], out_len: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn BCryptDestroyHash(hhash: u64) -> i32 = "BCryptDestroyHash";
+    fn BCryptGenRandom(alg: u64, @ptr mut buf: [u8], buf_len: u32, flags: u32) -> i32 = "BCryptGenRandom";
+}
+
+// ---- Lifetime Keep Helpers ----
+pub fn keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
+
+pub fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+// ---- UTF-8 <-> UTF-16LE Helpers ----
+pub fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        // Replacement char U+FFFD
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+pub fn utf16_slice_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let n = units.len()
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i]
+        if u == 0u16 {
+            break
+        }
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < n {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + (((u - 0xD800u16).to_u32() << 10) | (lo - 0xDC00u16).to_u32())
+                push_utf8_cp(mut out, cp)
+                i += 2u64
+            } else {
+                push_utf8_cp(mut out, 0xFFFDu32)
+                i += 1u64
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "?"
+    }
+}
+
+pub fn utf16le_bytes_to_utf8(raw: [u8], byte_off: u64, max_wchars: u64) -> str {
+    let units = Vec.with_capacity<u16>(max_wchars)
+    let i: u64 = 0u64
+    while i < max_wchars && (byte_off + i * 2u64 + 1u64) < raw.len() {
+        let u = rd16_le(raw, byte_off + i * 2u64)
+        if u == 0u16 {
+            break
+        }
+        units.push(u)
+        i += 1u64
+    }
+    utf16_slice_to_utf8(units.view_of())
+}
+
+// ---- Little-Endian Readers ----
+pub fn rd16_le(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    b0 | (b1 << 8)
+}
+
+pub fn rd32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn rd64_le(data: [u8], off: u64) -> u64 {
+    let lo = rd32_le(data, off).to_u64()
+    let hi = rd32_le(data, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+// ---- High-Resolution Timer Helpers ----
+pub fn qpc_freq() -> i64 needs { WinStorageIo } {
+    let f: i64 = 0i64
+    let _ = WinStorageIo.QueryPerformanceFrequency(mut f)
+    if f <= 0i64 { 1i64 } else { f }
+}
+
+pub fn qpc_now() -> i64 needs { WinStorageIo } {
+    let c: i64 = 0i64
+    let _ = WinStorageIo.QueryPerformanceCounter(mut c)
+    c
+}
+
+pub fn elapsed_us(start: i64, end: i64, freq: i64) -> u64 {
+    if end <= start || freq <= 0i64 {
+        return 0u64
+    }
+    let delta = (end - start).to_u64()
+    let f = freq.to_u64()
+    (delta * 1000000u64) / f
+}
+
+// ---- Low-Level Win32 File I/O Helpers ----
+pub fn open_read(path: str) -> u64 needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinStorageIo.CreateFileW(
+        w.view_of(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    keep_u16(w)
+    h
+}
+
+pub fn open_write_create(path: str) -> u64 needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinStorageIo.CreateFileW(
+        w.view_of(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        0u64,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    keep_u16(w)
+    h
+}
+
+pub fn open_rw_always(path: str) -> u64 needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinStorageIo.CreateFileW(
+        w.view_of(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        0u64,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    keep_u16(w)
+    h
+}
+
+pub fn write_all(h: u64, data: [u8]) -> bool needs { WinStorageIo } {
+    let total = data.len()
+    let off: u64 = 0u64
+    while off < total {
+        let rem = total - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let wrote: u32 = 0u32
+        let sl = data[off..(off + chunk.to_u64())]
+        if WinStorageIo.WriteFile(h, sl, chunk, mut wrote, 0u64) == 0i32 || wrote == 0u32 {
+            return false
+        }
+        off += wrote.to_u64()
+    }
+    true
+}
+
+pub fn read_exact(h: u64, mut buf: Vec<u8>, want: u64) -> bool needs { WinStorageIo } {
+    let off: u64 = 0u64
+    while off < want {
+        let rem = want - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let got: u32 = 0u32
+        if WinStorageIo.ReadFile(h, mut buf.items.slice_mut(off, off + chunk.to_u64()), chunk, mut got, 0u64) == 0i32 || got == 0u32 {
+            return false
+        }
+        off += got.to_u64()
+    }
+    true
+}
+
+pub fn read_file_all(path: str) -> Result<Vec<u8>, str> needs { WinStorageIo } {
+    let h = open_read(path)
+    if h == INVALID_HANDLE_VALUE {
+        return .Err("failed to open file for reading: ${path}")
+    }
+    let sz = file_size(h)
+    let buf = Vec.filled<u8>(sz, 0u8)
+    if sz > 0u64 && !read_exact(h, mut buf, sz) {
+        close_file(h)
+        return .Err("failed to read ${sz} bytes from: ${path}")
+    }
+    close_file(h)
+    .Ok(buf)
+}
+
+pub fn file_size(h: u64) -> u64 needs { WinStorageIo } {
+    let sz: i64 = 0i64
+    if WinStorageIo.GetFileSizeEx(h, mut sz) == 0i32 || sz < 0i64 {
+        return 0u64
+    }
+    sz.to_u64()
+}
+
+pub fn seek_abs(h: u64, pos: u64) -> bool needs { WinStorageIo } {
+    let new_pos: i64 = 0i64
+    WinStorageIo.SetFilePointerEx(h, pos.to_i64(), mut new_pos, FILE_BEGIN) != 0i32
+}
+
+pub fn seek_end(h: u64) -> u64 needs { WinStorageIo } {
+    let new_pos: i64 = 0i64
+    if WinStorageIo.SetFilePointerEx(h, 0i64, mut new_pos, FILE_END) == 0i32 || new_pos < 0i64 {
+        return 0u64
+    }
+    new_pos.to_u64()
+}
+
+pub fn flush_file(h: u64) -> bool needs { WinStorageIo } {
+    WinStorageIo.FlushFileBuffers(h) != 0i32
+}
+
+pub fn close_file(h: u64) needs { WinStorageIo } {
+    if h != INVALID_HANDLE_VALUE && h != 0u64 {
+        let _ = WinStorageIo.CloseHandle(h)
+    }
+}
+
+pub fn delete_file(path: str) -> bool needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let ok = WinStorageIo.DeleteFileW(w.view_of()) != 0i32
+    keep_u16(w)
+    ok
+}
+
+pub fn remove_dir(path: str) -> bool needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let ok = WinStorageIo.RemoveDirectoryW(w.view_of()) != 0i32
+    keep_u16(w)
+    ok
+}
+
+pub fn path_attributes(path: str) -> u32 needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let attr = WinStorageIo.GetFileAttributesW(w.view_of())
+    keep_u16(w)
+    attr
+}
+
+pub fn file_exists(path: str) -> bool needs { WinStorageIo } {
+    let attr = path_attributes(path)
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+pub fn dir_exists(path: str) -> bool needs { WinStorageIo } {
+    let attr = path_attributes(path)
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+}
+
+pub fn make_dir(path: str) -> bool needs { WinStorageIo } {
+    let w = utf8_to_utf16_z(path)
+    let ok = WinStorageIo.CreateDirectoryW(w.view_of(), 0u64) != 0i32
+    keep_u16(w)
+    if ok {
+        return true
+    }
+    WinStorageIo.GetLastError() == ERROR_ALREADY_EXISTS || dir_exists(path)
+}
+
+pub fn ensure_dir_all(path: str) -> Result<(), str> needs { WinStorageIo } {
+    if path.is_empty() {
+        return .Err("empty directory path")
+    }
+    if dir_exists(path) {
+        return .Ok(())
+    }
+    let raw = std.bytes.of_str(path)
+    let n = raw.len()
+    let i: u64 = 0u64
+    // Skip drive prefix like "C:\" or "\\?\C:\"
+    if n >= 7u64 && raw[0] == 92u8 && raw[1] == 92u8 && raw[2] == 63u8 && raw[3] == 92u8 && raw[5] == 58u8 {
+        i = 7u64
+    } else if n >= 3u64 && raw[1] == 58u8 && (raw[2] == 92u8 || raw[2] == 47u8) {
+        i = 3u64
+    }
+    while i <= n {
+        if i == n || raw[i] == 92u8 || raw[i] == 47u8 {
+            if i > 0u64 {
+                let prefix = path[0..i]
+                if !prefix.ends_with(":") && !dir_exists(prefix) {
+                    if !make_dir(prefix) {
+                        return .Err("failed to create directory: ${prefix}")
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+// ---- Environment & Temp Directory Helpers ----
+pub fn get_env_var(name: str) -> Option<str> needs { WinStorageIo } {
+    let wname = utf8_to_utf16_z(name)
+    let buf = Vec.filled<u16>(1024u64, 0u16)
+    let got = WinStorageIo.GetEnvironmentVariableW(wname.view_of(), mut buf.items.slice_mut(0u64, 1024u64), 1024u32)
+    keep_u16(wname)
+    if got == 0u32 {
+        return .None
+    }
+    if got < 1024u32 {
+        return .Some(utf16_slice_to_utf8(buf.view_of()[0..got.to_u64()]))
+    }
+    let big_len = got.to_u64() + 1u64
+    let big = Vec.filled<u16>(big_len, 0u16)
+    let wname2 = utf8_to_utf16_z(name)
+    let got2 = WinStorageIo.GetEnvironmentVariableW(wname2.view_of(), mut big.items.slice_mut(0u64, big_len), big_len.to_u32())
+    keep_u16(wname2)
+    if got2 == 0u32 || got2 >= big_len.to_u32() {
+        return .None
+    }
+    .Some(utf16_slice_to_utf8(big.view_of()[0..got2.to_u64()]))
+}
+
+pub fn get_temp_dir() -> Result<str, str> needs { WinStorageIo } {
+    let buf = Vec.filled<u16>(512u64, 0u16)
+    let got = WinStorageIo.GetTempPathW(512u32, mut buf.items.slice_mut(0u64, 512u64))
+    if got == 0u32 || got >= 512u32 {
+        return .Err("GetTempPathW failed")
+    }
+    .Ok(utf16_slice_to_utf8(buf.view_of()[0..got.to_u64()]))
+}
+
+// ---- Windows CNG Random Bytes ----
+pub fn random_bytes(len: u64) -> Result<Vec<u8>, str> needs { WinBCrypt } {
+    let out = Vec.filled<u8>(len, 0u8)
+    if len == 0u64 {
+        return .Ok(out)
+    }
+    let rc = WinBCrypt.BCryptGenRandom(0u64, mut out.items.slice_mut(0u64, len), len.to_u32(), BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    if rc != 0i32 {
+        return .Err("BCryptGenRandom failed: ${rc}")
+    }
+    .Ok(out)
+}
