@@ -1,0 +1,601 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Rich World-Space Ink Palette, 7 Tools, Spatial Eraser & Sidecar Codec (#68)
+// Pure Blood 0.0.26 — Wave A
+// ============================================================================
+
+pub const INK_SIDECAR_ENTRY: str = "ink.json"
+
+pub struct InkColorSwatch {
+    pub index: u32
+    pub name: str
+    pub hex: str
+    pub colorref: u32
+    pub highlighter_colorref: u32
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum InkBrushPreset {
+    Thin
+    Medium
+    Thick
+    Marker
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum InkToolKind {
+    Pen
+    Highlighter
+    Line
+    Arrow
+    Box
+    Circle
+    Eraser
+}
+
+@derive(Copy, std.Json)
+pub struct WorldInkPt {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct WorldInkStroke {
+    pub id: u64
+    pub tool: InkToolKind
+    pub color_index: u32
+    pub color_hex: str
+    pub colorref: u32
+    pub width_world: f64
+    pub is_highlighter: bool
+    pub points: Vec<WorldInkPt>
+    pub start_x: f64
+    pub start_y: f64
+    pub end_x: f64
+    pub end_y: f64
+}
+
+@derive(std.Json)
+pub struct WorldInkState {
+    pub active_tool: InkToolKind
+    pub active_color_index: u32
+    pub active_brush: InkBrushPreset
+    pub strokes: Vec<WorldInkStroke>
+    pub next_id: u64
+}
+
+pub struct WorldInkUndoStack {
+    pub undo_snapshots: Vec<str>
+    pub max_depth: u64
+}
+
+@derive(Copy)
+pub struct ArrowHeadPts {
+    pub tip_x: f64
+    pub tip_y: f64
+    pub left_x: f64
+    pub left_y: f64
+    pub right_x: f64
+    pub right_y: f64
+}
+
+// ---- Private Math & Helper Functions (ink_pal_* prefix) ----
+
+priv fn ink_pal_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn ink_pal_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn ink_pal_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn ink_pal_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn ink_pal_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0u64..20u64 {
+        g = 0.5 * (g + (x / g))
+    }
+    g
+}
+
+priv fn ink_pal_dist_point_to_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let wx = px - ax
+    let wy = py - ay
+    let len_sq = vx * vx + vy * vy
+    if len_sq <= 0.0000000001 {
+        return ink_pal_sqrt(wx * wx + wy * wy)
+    }
+    let t = ink_pal_clamp((wx * vx + wy * vy) / len_sq, 0.0, 1.0)
+    let cx = ax + t * vx
+    let cy = ay + t * vy
+    let dx = px - cx
+    let dy = py - cy
+    ink_pal_sqrt(dx * dx + dy * dy)
+}
+
+priv fn ink_pal_dist_to_ellipse_perimeter(
+    px: f64,
+    py: f64,
+    start_x: f64,
+    start_y: f64,
+    end_x: f64,
+    end_y: f64
+) -> f64 {
+    let cx = (start_x + end_x) * 0.5
+    let cy = (start_y + end_y) * 0.5
+    let rx = ink_pal_abs(end_x - start_x) * 0.5
+    let ry = ink_pal_abs(end_y - start_y) * 0.5
+    if rx <= 0.000001 && ry <= 0.000001 {
+        let dx = px - cx
+        let dy = py - cy
+        return ink_pal_sqrt(dx * dx + dy * dy)
+    }
+
+    // 64-segment closed polyline approximation around the ellipse perimeter.
+    // cos(2*pi/64) and sin(2*pi/64)
+    let step_cos: f64 = 0.9951847266721969
+    let step_sin: f64 = 0.0980171403295606
+    let cur_cos: f64 = 1.0
+    let cur_sin: f64 = 0.0
+    let prev_x = cx + rx
+    let prev_y = cy
+    let best: f64 = 1000000000000.0
+
+    for _ in 0u64..64u64 {
+        let next_cos = cur_cos * step_cos - cur_sin * step_sin
+        let next_sin = cur_sin * step_cos + cur_cos * step_sin
+        let nx = cx + rx * next_cos
+        let ny = cy + ry * next_sin
+        let d = ink_pal_dist_point_to_seg(px, py, prev_x, prev_y, nx, ny)
+        if d < best {
+            best = d
+        }
+        cur_cos = next_cos
+        cur_sin = next_sin
+        prev_x = nx
+        prev_y = ny
+    }
+    best
+}
+
+priv fn ink_pal_push_undo(mut undo: WorldInkUndoStack, snapshot: str) {
+    if undo.max_depth == 0u64 {
+        return
+    }
+    while undo.undo_snapshots.len() >= undo.max_depth {
+        let trimmed = Vec.with_capacity<str>(undo.undo_snapshots.len() - 1u64)
+        for i in 1u64..undo.undo_snapshots.len() {
+            trimmed.push(undo.undo_snapshots[i].clone())
+        }
+        undo.undo_snapshots = trimmed
+    }
+    undo.undo_snapshots.push(snapshot.clone())
+}
+
+priv fn ink_pal_clone_stroke(s: WorldInkStroke) -> WorldInkStroke {
+    let pts = Vec.with_capacity<WorldInkPt>(s.points.len())
+    for i in 0u64..s.points.len() {
+        pts.push(s.points[i])
+    }
+    WorldInkStroke {
+        id: s.id,
+        tool: s.tool,
+        color_index: s.color_index,
+        color_hex: s.color_hex.clone(),
+        colorref: s.colorref,
+        width_world: s.width_world,
+        is_highlighter: s.is_highlighter,
+        points: pts,
+        start_x: s.start_x,
+        start_y: s.start_y,
+        end_x: s.end_x,
+        end_y: s.end_y,
+    }
+}
+
+priv fn ink_pal_is_freehand(tool: InkToolKind) -> bool {
+    match tool {
+        InkToolKind.Pen => true,
+        InkToolKind.Highlighter => true,
+        _ => false,
+    }
+}
+
+priv fn ink_pal_is_shape(tool: InkToolKind) -> bool {
+    match tool {
+        InkToolKind.Line => true,
+        InkToolKind.Arrow => true,
+        InkToolKind.Box => true,
+        InkToolKind.Circle => true,
+        _ => false,
+    }
+}
+
+priv fn ink_pal_stroke_hit(stroke: WorldInkStroke, wx: f64, wy: f64, eraser_radius_world: f64) -> bool {
+    let threshold = ink_pal_max(0.0, eraser_radius_world) + ink_pal_max(0.0, stroke.width_world) * 0.5
+    match stroke.tool {
+        InkToolKind.Pen => {
+            let n = stroke.points.len()
+            if n == 0u64 {
+                return false
+            }
+            if n == 1u64 {
+                let dx = wx - stroke.points[0u64].x
+                let dy = wy - stroke.points[0u64].y
+                return ink_pal_sqrt(dx * dx + dy * dy) <= threshold
+            }
+            for i in 0u64..(n - 1u64) {
+                let a = stroke.points[i]
+                let b = stroke.points[i + 1u64]
+                if ink_pal_dist_point_to_seg(wx, wy, a.x, a.y, b.x, b.y) <= threshold {
+                    return true
+                }
+            }
+            false
+        },
+        InkToolKind.Highlighter => {
+            let n = stroke.points.len()
+            if n == 0u64 {
+                return false
+            }
+            if n == 1u64 {
+                let dx = wx - stroke.points[0u64].x
+                let dy = wy - stroke.points[0u64].y
+                return ink_pal_sqrt(dx * dx + dy * dy) <= threshold
+            }
+            for i in 0u64..(n - 1u64) {
+                let a = stroke.points[i]
+                let b = stroke.points[i + 1u64]
+                if ink_pal_dist_point_to_seg(wx, wy, a.x, a.y, b.x, b.y) <= threshold {
+                    return true
+                }
+            }
+            false
+        },
+        InkToolKind.Line => {
+            ink_pal_dist_point_to_seg(wx, wy, stroke.start_x, stroke.start_y, stroke.end_x, stroke.end_y) <= threshold
+        },
+        InkToolKind.Arrow => {
+            ink_pal_dist_point_to_seg(wx, wy, stroke.start_x, stroke.start_y, stroke.end_x, stroke.end_y) <= threshold
+        },
+        InkToolKind.Box => {
+            let x0 = ink_pal_min(stroke.start_x, stroke.end_x)
+            let y0 = ink_pal_min(stroke.start_y, stroke.end_y)
+            let x1 = ink_pal_max(stroke.start_x, stroke.end_x)
+            let y1 = ink_pal_max(stroke.start_y, stroke.end_y)
+            if ink_pal_dist_point_to_seg(wx, wy, x0, y0, x1, y0) <= threshold { return true }
+            if ink_pal_dist_point_to_seg(wx, wy, x1, y0, x1, y1) <= threshold { return true }
+            if ink_pal_dist_point_to_seg(wx, wy, x1, y1, x0, y1) <= threshold { return true }
+            if ink_pal_dist_point_to_seg(wx, wy, x0, y1, x0, y0) <= threshold { return true }
+            false
+        },
+        InkToolKind.Circle => {
+            ink_pal_dist_to_ellipse_perimeter(wx, wy, stroke.start_x, stroke.start_y, stroke.end_x, stroke.end_y) <= threshold
+        },
+        InkToolKind.Eraser => false,
+    }
+}
+
+// ---- 1. 8-Color Swatch Palette & 4 Brush Thicknesses ----
+
+pub fn ink_palette_swatches() -> Vec<InkColorSwatch> {
+    let out = Vec.with_capacity<InkColorSwatch>(8u64)
+    out.push(InkColorSwatch {
+        index: 0u32,
+        name: "Cyan",
+        hex: "#22D3EE",
+        colorref: 0x00EED322u32,
+        highlighter_colorref: 0x00FCF3A5u32,
+    })
+    out.push(InkColorSwatch {
+        index: 1u32,
+        name: "Yellow",
+        hex: "#F5C542",
+        colorref: 0x0042C5F5u32,
+        highlighter_colorref: 0x008AF0FEu32,
+    })
+    out.push(InkColorSwatch {
+        index: 2u32,
+        name: "Red",
+        hex: "#F23B4E",
+        colorref: 0x004E3BF2u32,
+        highlighter_colorref: 0x00A5A5FCu32,
+    })
+    out.push(InkColorSwatch {
+        index: 3u32,
+        name: "Green",
+        hex: "#10B981",
+        colorref: 0x0081B910u32,
+        highlighter_colorref: 0x00D0F3A7u32,
+    })
+    out.push(InkColorSwatch {
+        index: 4u32,
+        name: "Purple",
+        hex: "#A855F7",
+        colorref: 0x00F755A8u32,
+        highlighter_colorref: 0x00FED6DDu32,
+    })
+    out.push(InkColorSwatch {
+        index: 5u32,
+        name: "Orange",
+        hex: "#F97316",
+        colorref: 0x001673F9u32,
+        highlighter_colorref: 0x0074BAFDu32,
+    })
+    out.push(InkColorSwatch {
+        index: 6u32,
+        name: "White/Cream",
+        hex: "#F8FAFC",
+        colorref: 0x00FCFAF8u32,
+        highlighter_colorref: 0x00C7F3FEu32,
+    })
+    out.push(InkColorSwatch {
+        index: 7u32,
+        name: "Charcoal",
+        hex: "#111827",
+        colorref: 0x00271811u32,
+        highlighter_colorref: 0x00E1D5CBu32,
+    })
+    out
+}
+
+priv fn ink_pal_clone_swatch(s: InkColorSwatch) -> InkColorSwatch {
+    InkColorSwatch {
+        index: s.index,
+        name: s.name.clone(),
+        hex: s.hex.clone(),
+        colorref: s.colorref,
+        highlighter_colorref: s.highlighter_colorref,
+    }
+}
+
+pub fn ink_swatch_by_index(idx: u32) -> InkColorSwatch {
+    let swatches = ink_palette_swatches()
+    if idx.to_u64() < swatches.len() {
+        return ink_pal_clone_swatch(swatches[idx.to_u64()])
+    }
+    ink_pal_clone_swatch(swatches[0u64])
+}
+
+pub fn ink_brush_width_px(preset: InkBrushPreset) -> f64 {
+    match preset {
+        InkBrushPreset.Thin => 2.0,
+        InkBrushPreset.Medium => 4.0,
+        InkBrushPreset.Thick => 8.0,
+        InkBrushPreset.Marker => 16.0,
+    }
+}
+
+// ---- 2. World-Coordinate Ink State & Undo Stack ----
+
+pub fn world_ink_state_new() -> WorldInkState {
+    WorldInkState {
+        active_tool: InkToolKind.Pen,
+        active_color_index: 0u32,
+        active_brush: InkBrushPreset.Medium,
+        strokes: Vec.new<WorldInkStroke>(),
+        next_id: 1u64,
+    }
+}
+
+pub fn world_ink_undo_stack_new() -> WorldInkUndoStack {
+    WorldInkUndoStack {
+        undo_snapshots: Vec.new<str>(),
+        max_depth: 64u64,
+    }
+}
+
+// ---- 3. Interactive Lifecycle ----
+
+pub fn world_ink_begin_stroke(state: WorldInkState, wx: f64, wy: f64) -> WorldInkStroke {
+    let swatch = ink_swatch_by_index(state.active_color_index)
+    let base_width = ink_brush_width_px(state.active_brush)
+    let is_hi = match state.active_tool {
+        InkToolKind.Highlighter => true,
+        _ => false,
+    }
+    let width = if is_hi { base_width * 2.5 } else { base_width }
+    let cref = if is_hi { swatch.highlighter_colorref } else { swatch.colorref }
+    let pts = Vec.new<WorldInkPt>()
+    if ink_pal_is_freehand(state.active_tool) {
+        pts.push(WorldInkPt { x: wx, y: wy })
+    }
+    WorldInkStroke {
+        id: 0u64,
+        tool: state.active_tool,
+        color_index: swatch.index,
+        color_hex: swatch.hex.clone(),
+        colorref: cref,
+        width_world: width,
+        is_highlighter: is_hi,
+        points: pts,
+        start_x: wx,
+        start_y: wy,
+        end_x: wx,
+        end_y: wy,
+    }
+}
+
+pub fn world_ink_extend_stroke(mut stroke: WorldInkStroke, wx: f64, wy: f64) {
+    if ink_pal_is_freehand(stroke.tool) {
+        let n = stroke.points.len()
+        if n == 0u64 {
+            stroke.points.push(WorldInkPt { x: wx, y: wy })
+            stroke.end_x = wx
+            stroke.end_y = wy
+            return
+        }
+        let prev = stroke.points[n - 1u64]
+        let dx = wx - prev.x
+        let dy = wy - prev.y
+        if (dx * dx + dy * dy) >= 1.0 {
+            stroke.points.push(WorldInkPt { x: wx, y: wy })
+            stroke.end_x = wx
+            stroke.end_y = wy
+        }
+        return
+    }
+    if ink_pal_is_shape(stroke.tool) {
+        stroke.end_x = wx
+        stroke.end_y = wy
+    }
+}
+
+pub fn world_ink_commit_stroke(
+    mut state: WorldInkState,
+    mut undo: WorldInkUndoStack,
+    stroke: WorldInkStroke
+) -> bool {
+    match stroke.tool {
+        InkToolKind.Eraser => return false,
+        InkToolKind.Pen => {
+            if stroke.points.len() == 0u64 {
+                return false
+            }
+        },
+        InkToolKind.Highlighter => {
+            if stroke.points.len() == 0u64 {
+                return false
+            }
+        },
+        _ => {
+            let dx = stroke.end_x - stroke.start_x
+            let dy = stroke.end_y - stroke.start_y
+            if ink_pal_sqrt(dx * dx + dy * dy) < 2.0 {
+                return false
+            }
+        },
+    }
+
+    ink_pal_push_undo(mut undo, encode_world_ink_json(state))
+    let committed = ink_pal_clone_stroke(stroke)
+    committed.id = state.next_id
+    state.next_id = state.next_id + 1u64
+    state.strokes.push(committed)
+    true
+}
+
+pub fn world_ink_erase_at(
+    mut state: WorldInkState,
+    mut undo: WorldInkUndoStack,
+    wx: f64,
+    wy: f64,
+    eraser_radius_world: f64
+) -> u64 {
+    let n = state.strokes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+
+    let kept = Vec.with_capacity<WorldInkStroke>(n)
+    let erased: u64 = 0u64
+    for i in 0u64..n {
+        let s = state.strokes[i]
+        if ink_pal_stroke_hit(s, wx, wy, eraser_radius_world) {
+            erased = erased + 1u64
+        } else {
+            kept.push(ink_pal_clone_stroke(s))
+        }
+    }
+
+    if erased == 0u64 {
+        return 0u64
+    }
+
+    ink_pal_push_undo(mut undo, encode_world_ink_json(state))
+    state.strokes = kept
+    erased
+}
+
+pub fn world_ink_undo(mut state: WorldInkState, mut undo: WorldInkUndoStack) -> bool {
+    if undo.undo_snapshots.len() == 0u64 {
+        return false
+    }
+    let snapshot = try {
+        undo.undo_snapshots.pop()?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    match decode_world_ink_json(snapshot) {
+        .Ok(restored) => {
+            state.active_tool = restored.active_tool
+            state.active_color_index = restored.active_color_index
+            state.active_brush = restored.active_brush
+            state.strokes = restored.strokes
+            state.next_id = restored.next_id
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn world_ink_clear_all(mut state: WorldInkState, mut undo: WorldInkUndoStack) -> u64 {
+    let count = state.strokes.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    ink_pal_push_undo(mut undo, encode_world_ink_json(state))
+    state.strokes = Vec.new<WorldInkStroke>()
+    count
+}
+
+// ---- 4. Arrowhead Geometry Helper ----
+
+pub fn compute_arrow_head(x0: f64, y0: f64, x1: f64, y1: f64, head_len: f64) -> ArrowHeadPts {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = ink_pal_sqrt(dx * dx + dy * dy)
+    let hl = ink_pal_max(0.0, head_len)
+    if len <= 0.000001 || hl <= 0.000001 {
+        return ArrowHeadPts {
+            tip_x: x1,
+            tip_y: y1,
+            left_x: x1,
+            left_y: y1,
+            right_x: x1,
+            right_y: y1,
+        }
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let px = -uy
+    let py = ux
+    let base_x = x1 - ux * hl
+    let base_y = y1 - uy * hl
+    let half_w = hl * 0.5
+    ArrowHeadPts {
+        tip_x: x1,
+        tip_y: y1,
+        left_x: base_x + px * half_w,
+        left_y: base_y + py * half_w,
+        right_x: base_x - px * half_w,
+        right_y: base_y - py * half_w,
+    }
+}
+
+// ---- 5. Sidecar JSON Codec ----
+
+pub fn encode_world_ink_json(state: WorldInkState) -> str {
+    std.json.encode(state)
+}
+
+pub fn decode_world_ink_json(raw: str) -> Result<WorldInkState, str> {
+    try {
+        .Ok(std.json.decode<WorldInkState>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid ink.json")
+    }
+}
