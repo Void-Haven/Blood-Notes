@@ -99,6 +99,18 @@ pub fn export_note_to_markdown(note: NoteJson, asset_dir: str) -> MdExportResult
             .Drawing(dr) => {
                 push_s(mut md, "<!-- drawing: ${dr.id} (${dr.width}x${dr.height}, ${dr.strokes.len()} strokes) -->\n\n")
             }
+            .YouTubeEmbed(yt) => {
+                let label = if yt.title != "" { yt.title.clone() } else { yt.video_id.clone() }
+                push_s(mut md, "[${label}](${yt.canonical_url})")
+                if yt.author != "" {
+                    push_s(mut md, " — ${yt.author}")
+                }
+                if yt.start_seconds > 0u32 {
+                    let ts = format_youtube_timestamp(yt.start_seconds)
+                    push_s(mut md, " (${ts})")
+                }
+                push_s(mut md, "\n\n")
+            }
         }
     }
 

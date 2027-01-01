@@ -46,6 +46,49 @@ pub struct CanvasCard {
     pub video_volume: f64
     pub video_muted: bool
     pub video_loop: bool
+    pub youtube_id: str
+    pub youtube_url: str
+    pub youtube_author: str
+    pub youtube_start_sec: u32
+    pub youtube_thumb_path: str
+}
+
+@derive(std.Json)
+priv struct LegacyCanvasCard {
+    pub id: str
+    pub kind: CanvasCardKind
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub aspect_locked: bool
+    pub aspect_ratio: f64
+    pub title: str
+    pub body: str
+    pub notes: str
+    pub link: str
+    pub asset_sha256: str
+    pub thumb_sha256: str
+    pub source_text: str
+    pub target_text: str
+    pub duration_ms: u64
+    pub img_zoom: f64
+    pub img_pan_x: f64
+    pub img_pan_y: f64
+    pub video_pos_ms: u64
+    pub video_volume: f64
+    pub video_muted: bool
+    pub video_loop: bool
+}
+
+@derive(std.Json)
+priv struct LegacyCanvasBoard {
+    pub schema_version: u32
+    pub layout_mode: FlowLayoutMode
+    pub camera: CanvasCamera
+    pub cards: Vec<LegacyCanvasCard>
+    pub connectors: Vec<CanvasConnector>
+    pub next_seq: u64
 }
 
 @derive(std.Json)
@@ -138,6 +181,11 @@ pub fn canvas_add_text_card_at(mut board: CanvasBoard, wx: f64, wy: f64, initial
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
 }
@@ -178,6 +226,11 @@ pub fn canvas_add_image_card(
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
 }
@@ -220,6 +273,11 @@ pub fn canvas_add_image_card_sized(
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
 }
@@ -262,6 +320,11 @@ pub fn canvas_add_video_card(
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
 }
@@ -300,6 +363,11 @@ pub fn canvas_add_translation_card(
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
 }
@@ -337,8 +405,88 @@ pub fn canvas_add_flow_node_at(
         video_volume: 1.0,
         video_muted: false,
         video_loop: false,
+        youtube_id: "",
+        youtube_url: "",
+        youtube_author: "",
+        youtube_start_sec: 0u32,
+        youtube_thumb_path: "",
     })
     id
+}
+
+pub fn canvas_card_is_youtube(card: CanvasCard) -> bool {
+    card.youtube_id != ""
+}
+
+pub fn canvas_add_youtube_card(
+    mut board: CanvasBoard,
+    x: f64,
+    y: f64,
+    info: YouTubeLinkInfo,
+    title: str,
+    author: str,
+) -> str {
+    let id = next_id(mut board, "yt")
+    let eff_title = if title != "" { title.clone() } else { info.video_id.clone() }
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.VideoClipCard,
+        x: x,
+        y: y,
+        w: DEFAULT_YOUTUBE_CARD_W,
+        h: DEFAULT_YOUTUBE_CARD_H,
+        aspect_locked: true,
+        aspect_ratio: DEFAULT_YOUTUBE_CARD_W / DEFAULT_YOUTUBE_CARD_H,
+        title: eff_title,
+        body: "",
+        notes: "",
+        link: info.canonical_url.clone(),
+        asset_sha256: "",
+        thumb_sha256: "",
+        source_text: "",
+        target_text: "",
+        duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
+        youtube_id: info.video_id.clone(),
+        youtube_url: info.canonical_url.clone(),
+        youtube_author: author.clone(),
+        youtube_start_sec: info.start_seconds,
+        youtube_thumb_path: "",
+    })
+    id
+}
+
+pub fn canvas_update_youtube_metadata(
+    mut board: CanvasBoard,
+    card_id: str,
+    title: str,
+    author: str,
+    thumb_path: str,
+) -> bool {
+    for i in 0u64..board.cards.len() {
+        if board.cards[i].id == card_id {
+            if !canvas_card_is_youtube(board.cards[i]) {
+                return false
+            }
+            if title != "" {
+                board.cards[i].title = title.clone()
+            }
+            if author != "" {
+                board.cards[i].youtube_author = author.clone()
+            }
+            if thumb_path != "" {
+                board.cards[i].youtube_thumb_path = thumb_path.clone()
+            }
+            return true
+        }
+    }
+    false
 }
 
 pub fn find_card_index(board: CanvasBoard, card_id: str) -> Option<u64> {
@@ -631,6 +779,55 @@ pub fn decode_canvas_json(raw: str) -> Result<CanvasBoard, str> {
     try {
         .Ok(std.json.decode<CanvasBoard>(raw)?)
     } catch {
-        _ => .Err("invalid canvas.json")
+        _ => {
+            try {
+                let legacy = std.json.decode<LegacyCanvasBoard>(raw)?
+                let cards = Vec.with_capacity<CanvasCard>(legacy.cards.len())
+                for i in 0u64..legacy.cards.len() {
+                    let lc = legacy.cards[i]
+                    cards.push(CanvasCard {
+                        id: lc.id.clone(),
+                        kind: lc.kind,
+                        x: lc.x,
+                        y: lc.y,
+                        w: lc.w,
+                        h: lc.h,
+                        aspect_locked: lc.aspect_locked,
+                        aspect_ratio: lc.aspect_ratio,
+                        title: lc.title.clone(),
+                        body: lc.body.clone(),
+                        notes: lc.notes.clone(),
+                        link: lc.link.clone(),
+                        asset_sha256: lc.asset_sha256.clone(),
+                        thumb_sha256: lc.thumb_sha256.clone(),
+                        source_text: lc.source_text.clone(),
+                        target_text: lc.target_text.clone(),
+                        duration_ms: lc.duration_ms,
+                        img_zoom: lc.img_zoom,
+                        img_pan_x: lc.img_pan_x,
+                        img_pan_y: lc.img_pan_y,
+                        video_pos_ms: lc.video_pos_ms,
+                        video_volume: lc.video_volume,
+                        video_muted: lc.video_muted,
+                        video_loop: lc.video_loop,
+                        youtube_id: "",
+                        youtube_url: "",
+                        youtube_author: "",
+                        youtube_start_sec: 0u32,
+                        youtube_thumb_path: "",
+                    })
+                }
+                .Ok(CanvasBoard {
+                    schema_version: legacy.schema_version,
+                    layout_mode: legacy.layout_mode,
+                    camera: legacy.camera,
+                    cards: cards,
+                    connectors: legacy.connectors,
+                    next_seq: legacy.next_seq,
+                })
+            } catch {
+                _ => .Err("invalid canvas.json")
+            }
+        }
     }
 }

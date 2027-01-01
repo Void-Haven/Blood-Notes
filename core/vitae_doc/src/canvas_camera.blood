@@ -12,6 +12,8 @@ pub const DEFAULT_TEXT_CARD_W: f64 = 320.0
 pub const DEFAULT_TEXT_CARD_H: f64 = 120.0
 pub const DEFAULT_FLOW_NODE_W: f64 = 180.0
 pub const DEFAULT_FLOW_NODE_H: f64 = 72.0
+pub const DEFAULT_YOUTUBE_CARD_W: f64 = 560.0
+pub const DEFAULT_YOUTUBE_CARD_H: f64 = 348.0
 
 pub const CARD_MIN_W: f64 = 96.0
 pub const CARD_MIN_H: f64 = 48.0

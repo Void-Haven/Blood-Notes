@@ -1,0 +1,320 @@
+namespace vitae_doc
+
+priv fn yt_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+test "youtube_video_id_validation" {
+    assert(is_valid_youtube_video_id("dQw4w9WgXcQ"))
+    assert(is_valid_youtube_video_id("abc_123-XYZ"))
+    assert(!is_valid_youtube_video_id(""))
+    assert(!is_valid_youtube_video_id("short"))
+    assert(!is_valid_youtube_video_id("toolong12345"))
+    assert(!is_valid_youtube_video_id("bad!char123"))
+    assert(!is_valid_youtube_video_id("bad space12"))
+}
+
+test "youtube_timestamp_parsing_and_formatting" {
+    assert(parse_youtube_timestamp_str("0") == 0u32)
+    assert(parse_youtube_timestamp_str("90") == 90u32)
+    assert(parse_youtube_timestamp_str("45s") == 45u32)
+    assert(parse_youtube_timestamp_str("1m30s") == 90u32)
+    assert(parse_youtube_timestamp_str("1H2M3S") == 3723u32)
+    assert(parse_youtube_timestamp_str("2m") == 120u32)
+    assert(parse_youtube_timestamp_str("1h") == 3600u32)
+    assert(parse_youtube_timestamp_str("") == 0u32)
+    assert(parse_youtube_timestamp_str("abc") == 0u32)
+    assert(parse_youtube_timestamp_str("1m30x") == 0u32)
+
+    assert(format_youtube_timestamp(0u32) == "0:00")
+    assert(format_youtube_timestamp(9u32) == "0:09")
+    assert(format_youtube_timestamp(90u32) == "1:30")
+    assert(format_youtube_timestamp(3665u32) == "1:01:05")
+}
+
+test "youtube_url_formats_and_trimming" {
+    // 1. watch?v= with extra params & timestamp
+    let u1 = match parse_youtube_url("  \"https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123&t=1m30s\"  ") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u1.video_id == "dQw4w9WgXcQ")
+    assert(u1.start_seconds == 90u32)
+    assert(u1.canonical_url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90")
+    assert(u1.embed_url == "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?autoplay=1&rel=0&start=90")
+    assert(u1.thumbnail_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+    assert(u1.oembed_url == "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=json")
+
+    // 2. youtu.be/<ID>?t=90
+    let u2 = match parse_youtube_url("<https://youtu.be/dQw4w9WgXcQ?si=abc&t=90>") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u2.video_id == "dQw4w9WgXcQ")
+    assert(u2.start_seconds == 90u32)
+
+    // 3. youtube.com/shorts/<ID>
+    let u3 = match parse_youtube_url("http://m.youtube.com/shorts/abc_123-XYZ") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u3.video_id == "abc_123-XYZ")
+    assert(u3.start_seconds == 0u32)
+    assert(u3.canonical_url == "https://www.youtube.com/watch?v=abc_123-XYZ")
+
+    // 4. youtube.com/live/<ID> with start=45
+    let u4 = match parse_youtube_url("https://music.youtube.com/live/dQw4w9WgXcQ?start=45") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u4.video_id == "dQw4w9WgXcQ")
+    assert(u4.start_seconds == 45u32)
+
+    // 5. youtube.com/embed/<ID> with #t=2m10s
+    let u5 = match parse_youtube_url("https://www.youtube.com/embed/dQw4w9WgXcQ#t=2m10s") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u5.video_id == "dQw4w9WgXcQ")
+    assert(u5.start_seconds == 130u32)
+
+    // 6. youtube-nocookie.com/embed/<ID>
+    let u6 = match parse_youtube_url("'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0'") {
+        .Some(info) => info
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(u6.video_id == "dQw4w9WgXcQ")
+    assert(u6.start_seconds == 0u32)
+}
+
+test "youtube_url_security_rejections" {
+    assert(parse_youtube_url("").is_none())
+    assert(parse_youtube_url("   ").is_none())
+    assert(parse_youtube_url("https://evil-youtube.com/watch?v=dQw4w9WgXcQ").is_none())
+    assert(parse_youtube_url("https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ").is_none())
+    assert(parse_youtube_url("https://example.com/watch?v=dQw4w9WgXcQ").is_none())
+    assert(parse_youtube_url("javascript:alert(1)").is_none())
+    assert(parse_youtube_url("file:///C:/youtube.com/watch?v=dQw4w9WgXcQ").is_none())
+    assert(parse_youtube_url("https://youtube.com/watch?v=short").is_none())
+    assert(parse_youtube_url("https://youtube.com/watch?v=toolong123456").is_none())
+    assert(parse_youtube_url("https://youtube.com/watch?v=<script>123").is_none())
+    assert(parse_youtube_url("https://user@youtube.com/watch?v=dQw4w9WgXcQ").is_none())
+    assert(parse_youtube_url("https://youtube.com/watch?v=dQw4w9WgXcQ<script>").is_none())
+    assert(parse_youtube_url("https://youtube.com/watch?v=dQw4w9 WgXcQ").is_none())
+}
+
+test "youtube_oembed_json_parsing" {
+    let valid = "{\"title\":\"Hello \\\"Blood\\\" \\u0026 Notes\",\"author_name\":\"Dev\\\\Channel\",\"height\":200,\"width\":356,\"thumbnail_url\":\"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg\",\"nested\":{\"a\":1,\"b\":\"x\"},\"arr\":[1,2,true,null]}"
+    match parse_youtube_oembed_json(valid) {
+        .Some((title, author)) => {
+            assert(title == "Hello \"Blood\" & Notes")
+            assert(author == "Dev\\Channel")
+        }
+        .None => assert(false)
+    }
+
+    // Missing author_name
+    assert(parse_youtube_oembed_json("{\"title\":\"Only Title\"}").is_none())
+    // Empty title
+    assert(parse_youtube_oembed_json("{\"title\":\"\",\"author_name\":\"Someone\"}").is_none())
+    // Malformed / empty
+    assert(parse_youtube_oembed_json("").is_none())
+    assert(parse_youtube_oembed_json("not json").is_none())
+    assert(parse_youtube_oembed_json("{\"title\":\"A\",\"author_name\":\"B\"}").is_some())
+}
+
+test "youtube_canvas_card_lifecycle_and_legacy_decode" {
+    let info = match parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=1m15s") {
+        .Some(i) => i
+        .None => {
+            assert(false)
+            return
+        }
+    }
+
+    let board = canvas_board_new()
+    let hist = canvas_undo_history_new(16u64)
+    let id = canvas_add_youtube_card(mut board, 120.0, 80.0, info, "", "")
+    assert(board.cards.len() == 1u64)
+    assert(canvas_card_is_youtube(board.cards[0u64]))
+    assert(board.cards[0u64].kind == CanvasCardKind.VideoClipCard)
+    assert(yt_approx_eq(board.cards[0u64].w, DEFAULT_YOUTUBE_CARD_W, 0.01))
+    assert(yt_approx_eq(board.cards[0u64].h, DEFAULT_YOUTUBE_CARD_H, 0.01))
+    assert(board.cards[0u64].title == "dQw4w9WgXcQ")
+    assert(board.cards[0u64].youtube_start_sec == 75u32)
+
+    assert(canvas_update_youtube_metadata(mut board, id, "Rickroll", "Official Channel", "thumb_cache/yt.png"))
+    assert(board.cards[0u64].title == "Rickroll")
+    assert(board.cards[0u64].youtube_author == "Official Channel")
+    assert(board.cards[0u64].youtube_thumb_path == "thumb_cache/yt.png")
+
+    // Resize
+    assert(canvas_resize_card(mut board, id, 640.0, 400.0, true))
+    assert(yt_approx_eq(board.cards[0u64].w, 640.0, 0.01))
+    assert(yt_approx_eq(board.cards[0u64].h, 400.0, 0.01))
+
+    // Delete + Undo
+    canvas_undo_push(mut hist, board)
+    assert(canvas_delete_card(mut board, id))
+    assert(board.cards.len() == 0u64)
+    let restored = match canvas_undo_pop(mut hist) {
+        .Some(b) => b
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(restored.cards.len() == 1u64)
+    assert(canvas_card_is_youtube(restored.cards[0u64]))
+    assert(restored.cards[0u64].youtube_id == "dQw4w9WgXcQ")
+    assert(restored.cards[0u64].youtube_author == "Official Channel")
+
+    // encode/decode canvas.json round-trip
+    let encoded = encode_canvas_json(restored)
+    let decoded = match decode_canvas_json(encoded) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(decoded.cards.len() == 1u64)
+    assert(decoded.cards[0u64].youtube_id == "dQw4w9WgXcQ")
+    assert(decoded.cards[0u64].youtube_url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=75")
+    assert(decoded.cards[0u64].youtube_thumb_path == "thumb_cache/yt.png")
+
+    // Legacy pre-YouTube canvas.json decode
+    let legacy = "{\"schema_version\":2,\"layout_mode\":\"Free\",\"camera\":{\"cam_x\":0.0,\"cam_y\":0.0,\"zoom\":1.0},\"cards\":[{\"id\":\"card-1\",\"kind\":\"TextCard\",\"x\":10.0,\"y\":20.0,\"w\":320.0,\"h\":120.0,\"aspect_locked\":false,\"aspect_ratio\":2.66,\"title\":\"\",\"body\":\"Legacy text\",\"notes\":\"\",\"link\":\"\",\"asset_sha256\":\"\",\"thumb_sha256\":\"\",\"source_text\":\"\",\"target_text\":\"\",\"duration_ms\":0,\"img_zoom\":1.0,\"img_pan_x\":0.0,\"img_pan_y\":0.0,\"video_pos_ms\":0,\"video_volume\":1.0,\"video_muted\":false,\"video_loop\":false}],\"connectors\":[],\"next_seq\":2}"
+    let legacy_decoded = match decode_canvas_json(legacy) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(legacy_decoded.cards.len() == 1u64)
+    assert(legacy_decoded.cards[0u64].body == "Legacy text")
+    assert(!canvas_card_is_youtube(legacy_decoded.cards[0u64]))
+    assert(legacy_decoded.cards[0u64].youtube_start_sec == 0u32)
+}
+
+test "youtube_note_sync_search_md_and_vitae_archive_roundtrip" {
+    let info = match parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90") {
+        .Some(i) => i
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    let board = canvas_board_new()
+    let _id = canvas_add_youtube_card(mut board, 50.0, 60.0, info, "Pure Blood Demo", "Blood Team")
+    let base_note = NoteJson {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: "YT Note",
+        theme: "night",
+        blocks: Vec.new<Block>(),
+    }
+
+    let synced = canvas_sync_to_note_json(board, base_note)
+    assert(synced.blocks.len() == 1u64)
+
+    // Search indexes title and author
+    let sidx = search_index_build(synced.blocks.view_of())
+    assert(search_index_query(sidx, "pure").len() == 1u64)
+    assert(search_index_query(sidx, "team").len() == 1u64)
+
+    // Markdown export includes title, URL, author, and timestamp
+    let md_res = export_note_to_markdown(synced, "assets")
+    assert(find_all_in_str(md_res.markdown, "Pure Blood Demo", FindOptions { case_sensitive: true, whole_word: false }).len() >= 1u64)
+    assert(find_all_in_str(md_res.markdown, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90", FindOptions { case_sensitive: true, whole_word: false }).len() >= 1u64)
+    assert(find_all_in_str(md_res.markdown, "1:30", FindOptions { case_sensitive: true, whole_word: false }).len() >= 1u64)
+
+    // Round-trip back to canvas
+    let rehydrated = canvas_from_note_json(synced)
+    assert(rehydrated.cards.len() == 1u64)
+    assert(canvas_card_is_youtube(rehydrated.cards[0u64]))
+    assert(rehydrated.cards[0u64].youtube_id == "dQw4w9WgXcQ")
+    assert(rehydrated.cards[0u64].title == "Pure Blood Demo")
+    assert(rehydrated.cards[0u64].youtube_author == "Blood Team")
+    assert(rehydrated.cards[0u64].youtube_start_sec == 90u32)
+    assert(yt_approx_eq(rehydrated.cards[0u64].x, 50.0, 0.01))
+    assert(yt_approx_eq(rehydrated.cards[0u64].y, 60.0, 0.01))
+
+    // .vitae ZIP archive round-trip with note.json + canvas.json
+    let note_str = encode_note_json(synced)
+    let canvas_str = encode_canvas_json(board)
+    let entries = Vec.new<ZipEntryInput>()
+    entries.push(ZipEntryInput {
+        name: "note.json",
+        data: std.bytes.of_str(note_str),
+        compress: true,
+    })
+    entries.push(ZipEntryInput {
+        name: CANVAS_SIDECAR_ENTRY,
+        data: std.bytes.of_str(canvas_str),
+        compress: true,
+    })
+    let zip_bytes = match encode_vitae_archive(entries.view_of()) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let archive = match decode_vitae_archive(zip_bytes.view_of(), default_zip_limits()) {
+        .Ok(a) => a
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let note_raw = try {
+        let nb = archive.entries.get("note.json")?
+        std.text.from_utf8_slice(nb.view_of())?
+    } catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let canvas_raw = try {
+        let cb = archive.entries.get(CANVAS_SIDECAR_ENTRY)?
+        std.text.from_utf8_slice(cb.view_of())?
+    } catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(decode_note_json(note_raw).is_ok())
+    let arc_canvas = match decode_canvas_json(canvas_raw) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(arc_canvas.cards.len() == 1u64)
+    assert(canvas_card_is_youtube(arc_canvas.cards[0u64]))
+    assert(arc_canvas.cards[0u64].youtube_id == "dQw4w9WgXcQ")
+}
