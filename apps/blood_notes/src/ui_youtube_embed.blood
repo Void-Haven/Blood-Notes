@@ -33,7 +33,7 @@ pub fn compute_youtube_card_controls(card_rect: ChromeRect) -> YouTubeCardContro
     let bx = bar_rect.x + 8i32
     let play_btn = ChromeRect { x: bx, y: by, w: 66i32, h: bh }
     let full_btn = ChromeRect { x: bx + 74i32, y: by, w: 58i32, h: bh }
-    let open_btn = ChromeRect { x: bar_rect.x + bar_rect.w - 72i32, y: by, w: 64i32, h: bh }
+    let open_btn = ChromeRect { x: bar_rect.x + bar_rect.w - 88i32, y: by, w: 64i32, h: bh }
     YouTubeCardControls {
         card_rect: card_rect,
         video_rect: video_rect,
@@ -112,7 +112,11 @@ pub fn ui_embed_youtube_url(hwnd: u64, mut ui: RuntimeUiState, raw_url: str) -> 
 
             // Non-blocking background oEmbed & thumbnail fetch ONLY when attached to a live window
             if hwnd != 0u64 {
-                let assets_dir = "assets/youtube"
+                let assets_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+                    .Some(v) => "${v}\\BloodNotes\\assets\\youtube"
+                    .None => "assets\\youtube"
+                }
+                let _ = blood_win_storage.ensure_dir_all(assets_dir.clone())
                 let job = blood_win_webview.youtube_fetch_spawn_bg(info.video_id.clone(), assets_dir)
                 if job != 0u64 {
                     ui.yt_pending_card_ids.push(card_id)
@@ -303,6 +307,13 @@ pub fn ui_handle_youtube_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, 
             let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[ci].x + ui.canvas_board.cards[ci].w, ui.canvas_board.cards[ci].y + ui.canvas_board.cards[ci].h, vp.x.to_f64(), vp.y.to_f64())
             let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
             if rect_hit(cr, mx, my) {
+                // Allow normal canvas drag/delete on top 26px header and resize on bottom-right 20x20 grip
+                if my < cr.y + 26i32 {
+                    return false
+                }
+                if mx >= cr.x + cr.w - 20i32 && my >= cr.y + cr.h - 20i32 {
+                    return false
+                }
                 let ctrl = compute_youtube_card_controls(cr)
                 match hit_test_youtube_card_controls(ctrl, mx, my) {
                     .PlayStop => {
@@ -333,7 +344,10 @@ pub fn ui_handle_youtube_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, 
                     }
                     .VideoArea => {
                         ui.selected_card_id = cid.clone()
-                        if ui.active_yt_card_id != cid || ui.active_yt_handle == 0u64 {
+                        let ptx = ctrl.video_rect.x + (ctrl.video_rect.w - 120i32) / 2i32
+                        let pty = ctrl.video_rect.y + (ctrl.video_rect.h - 72i32) / 2i32
+                        let play_hit = ChromeRect { x: ptx, y: pty, w: 120i32, h: 72i32 }
+                        if rect_hit(play_hit, mx, my) && (ui.active_yt_card_id != cid || ui.active_yt_handle == 0u64) {
                             ui_play_youtube_card(hwnd, mut ui, ci)
                             return true
                         }

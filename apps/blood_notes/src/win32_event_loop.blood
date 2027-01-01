@@ -16,6 +16,7 @@ priv fn map_keyboard_shortcut(vk: u64, ctrl: bool, shift: bool) -> i32 {
         if vk == BN_VK_I { return BN_ACTION_GLOBAL_INSIGHT }
         if vk == BN_VK_T { return BN_ACTION_TOGGLE_THEME }
         if vk == BN_VK_E { return BN_ACTION_EXPORT_MD }
+        if vk == 0x59u64 { return ACTION_EMBED_YOUTUBE.to_i32() }
         return BN_ACTION_NONE
     }
     if vk == BN_VK_A { return BN_ACTION_SELECT_ALL }
@@ -94,6 +95,8 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
             action_dispatch(hwnd, mut ui, ACTION_TOGGLE_THEME)
         } else if action == BN_ACTION_EXPORT_MD {
             action_dispatch(hwnd, mut ui, ACTION_EXPORT_MD)
+        } else if action == ACTION_EMBED_YOUTUBE.to_i32() {
+            action_dispatch(hwnd, mut ui, ACTION_EMBED_YOUTUBE)
         } else if action == BN_ACTION_GLOBAL_SEARCH {
             action_dispatch(hwnd, mut ui, ACTION_SCREENSHOT)
         } else if action == BN_ACTION_GLOBAL_OPEN {
