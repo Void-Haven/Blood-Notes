@@ -1,0 +1,199 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// journal.blood — Atomic undo journal and guarded mutation wrapper
+// ============================================================================
+
+pub fn default_journal_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if base.len() == 0u64 {
+        return "startup_journal.json"
+    }
+    "$base\\BloodNotes\\tools\\startup_journal.json"
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = raw[i]
+        if b == '\\' || b == '/' {
+            let out = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < i {
+                out.push_byte(raw[j])
+                j += 1u64
+            }
+            return out.to_str() ?? ""
+        }
+    }
+    ""
+}
+
+pub fn load_journal(path: str) -> JournalStore needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0u64 {
+        return JournalStore { version: 1u32, entries: [] }
+    }
+    std.json.decode<JournalStore>(text) ?? JournalStore { version: 1u32, entries: [] }
+}
+
+pub fn save_journal_atomic(path: str, store: JournalStore) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = parent_dir_of(path)
+    if dir.len() > 0u64 {
+        let mk_res = std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("Failed to create journal parent directory") }
+        let _ = mk_res
+    }
+
+    let encoded = std.json.encode_pretty(store)
+    let raw_bytes = std.bytes.of_str(encoded)
+    let tmp_path = "$path.tmp"
+
+    let w_tmp = std.sys.Fs.write(tmp_path, raw_bytes) catch { _ => return .Err("Failed to write temporary journal file") }
+    let _ = w_tmp
+
+    let w_main = std.sys.Fs.write(path, raw_bytes) catch { _ => return .Err("Failed to write journal file") }
+    let _ = w_main
+
+    let _ = std.sys.Fs.remove(tmp_path) ?? ()
+    .Ok(())
+}
+
+priv fn clone_journal_entry(e: JournalEntry) -> JournalEntry {
+    JournalEntry {
+        id: e.id.clone(),
+        timestamp_utc: e.timestamp_utc.clone(),
+        item_kind: e.item_kind.clone(),
+        target: e.target.clone(),
+        scope: e.scope.clone(),
+        prior_state: e.prior_state.clone(),
+        new_state: e.new_state.clone(),
+        restored: e.restored,
+    }
+}
+
+pub struct JournalMutationSpec {
+    pub item_kind: str
+    pub target: str
+    pub scope: str
+    pub prior_state: str
+    pub new_state: str
+    pub timestamp_utc: str
+}
+
+pub fn append_journal_entry(
+    path: str,
+    spec: JournalMutationSpec,
+) -> Result<JournalEntry, str> needs { std.sys.Fs } {
+    let store = load_journal(path)
+    let next_num = store.entries.len() + 1u64
+    let entry = JournalEntry {
+        id: "j-$next_num",
+        timestamp_utc: spec.timestamp_utc.clone(),
+        item_kind: spec.item_kind.clone(),
+        target: spec.target.clone(),
+        scope: spec.scope.clone(),
+        prior_state: spec.prior_state.clone(),
+        new_state: spec.new_state.clone(),
+        restored: false,
+    }
+    store.entries.push(clone_journal_entry(entry))
+    match save_journal_atomic(path, store) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => return .Ok(entry),
+    }
+}
+
+pub fn mark_journal_restored(path: str, entry_id: str) -> Result<JournalEntry, str> needs { std.sys.Fs } {
+    let store = load_journal(path)
+    let updated: Vec<JournalEntry> = []
+    let found_entry: Option<JournalEntry> = .None
+    let already_restored = false
+
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        let e = store.entries[i]
+        if e.id == entry_id {
+            if e.restored {
+                already_restored = true
+                updated.push(clone_journal_entry(e))
+            } else {
+                let ne = JournalEntry {
+                    id: e.id.clone(),
+                    timestamp_utc: e.timestamp_utc.clone(),
+                    item_kind: e.item_kind.clone(),
+                    target: e.target.clone(),
+                    scope: e.scope.clone(),
+                    prior_state: e.prior_state.clone(),
+                    new_state: e.new_state.clone(),
+                    restored: true,
+                }
+                found_entry = .Some(clone_journal_entry(ne))
+                updated.push(ne)
+            }
+        } else {
+            updated.push(clone_journal_entry(e))
+        }
+        i += 1u64
+    }
+
+    if already_restored {
+        return .Err("Journal entry already restored")
+    }
+
+    match found_entry {
+        .None => return .Err("Journal entry not found"),
+        .Some(entry) => {
+            let new_store = JournalStore {
+                version: store.version,
+                entries: updated,
+            }
+            match save_journal_atomic(path, new_store) {
+                .Err(err) => return .Err(err),
+                .Ok(_) => return .Ok(entry),
+            }
+        },
+    }
+}
+
+pub fn find_last_unrestored(store: JournalStore) -> Option<JournalEntry> {
+    let i = store.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = store.entries[i]
+        if !e.restored {
+            return .Some(JournalEntry {
+                id: e.id.clone(),
+                timestamp_utc: e.timestamp_utc.clone(),
+                item_kind: e.item_kind.clone(),
+                target: e.target.clone(),
+                scope: e.scope.clone(),
+                prior_state: e.prior_state.clone(),
+                new_state: e.new_state.clone(),
+                restored: e.restored,
+            })
+        }
+    }
+    .None
+}
+
+pub fn guarded_mutate(
+    journal_path: str,
+    spec: JournalMutationSpec,
+    apply_fn: () -> Result<(), str>,
+) -> Result<JournalEntry, str> needs { std.sys.Fs } {
+    if spec.item_kind == "service" && is_critical_service(spec.target) {
+        return .Err("Blocked: critical Windows service cannot be modified")
+    }
+
+    let entry = match append_journal_entry(journal_path, spec) {
+        .Err(e) => return .Err(e),
+        .Ok(ent) => ent,
+    }
+
+    match apply_fn() {
+        .Err(e) => return .Err(e),
+        .Ok(_) => return .Ok(entry),
+    }
+}

@@ -1,0 +1,202 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// startup_mgr_tests.blood — Pure-Blood unit & behavioral tests (isolated)
+// ============================================================================
+
+test "critical service deny-list is case-insensitive and blocks protected services" {
+    assert(is_critical_service("RpcSs"))
+    assert(is_critical_service("rpcss"))
+    assert(is_critical_service("RPCSS"))
+    assert(is_critical_service("WinDefend"))
+    assert(is_critical_service("BFE"))
+    assert(is_critical_service("MpsSvc"))
+    assert(is_critical_service("EventLog"))
+    assert(is_critical_service("TrustedInstaller"))
+    assert(is_critical_service("Appinfo"))
+
+    assert(!is_critical_service("Spooler"))
+    assert(!is_critical_service("MyCustomAppSvc"))
+}
+
+test "StartupApproved binary decode and encode round-trip" {
+    let en02: Vec<u8> = [0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let en06: Vec<u8> = [0x06u8, 0u8, 0u8, 0u8]
+    let dis03: Vec<u8> = [0x03u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let dis07: Vec<u8> = [0x07u8, 0u8, 0u8, 0u8]
+    let empty: Vec<u8> = []
+    let invalid: Vec<u8> = [0x99u8, 0u8, 0u8, 0u8]
+
+    assert(decode_startup_approved(en02.view_of()) == .Some(true))
+    assert(decode_startup_approved(en06.view_of()) == .Some(true))
+    assert(decode_startup_approved(dis03.view_of()) == .Some(false))
+    assert(decode_startup_approved(dis07.view_of()) == .Some(false))
+    assert(decode_startup_approved(empty.view_of()) == .None)
+    assert(decode_startup_approved(invalid.view_of()) == .None)
+
+    let enc_on = encode_startup_approved(true)
+    assert(enc_on.len() == 12u64)
+    assert(decode_startup_approved(enc_on.view_of()) == .Some(true))
+
+    let enc_off = encode_startup_approved(false)
+    assert(enc_off.len() == 12u64)
+    assert(decode_startup_approved(enc_off.view_of()) == .Some(false))
+}
+
+test "Task Scheduler XML logon and boot trigger parsing (UTF-8 and UTF-16LE)" {
+    let utf8_logon = "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Actions><Exec><Command>C:\\Tools\\helper.exe</Command><Arguments>--tray</Arguments></Exec></Actions></Task>"
+    let info1 = parse_task_xml_bytes(std.bytes.of_str(utf8_logon))
+    assert(info1.has_logon_or_boot_trigger)
+    assert(info1.trigger_kind == "logon")
+    assert(info1.command == "C:\\Tools\\helper.exe --tray")
+    assert(info1.enabled)
+
+    let utf8_boot = "<Task><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers><Actions><Exec><Command>C:\\Tools\\boot.exe</Command></Exec></Actions></Task>"
+    let info2 = parse_task_xml_bytes(std.bytes.of_str(utf8_boot))
+    assert(info2.has_logon_or_boot_trigger)
+    assert(info2.trigger_kind == "boot")
+    assert(info2.command == "C:\\Tools\\boot.exe")
+
+    let raw_xml = "<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Actions><Exec><Command>C:\\App\\run.exe</Command><Arguments>-bg</Arguments></Exec></Actions></Task>"
+    let utf16_bytes = Vec.new<u8>()
+    utf16_bytes.push(0xFFu8)
+    utf16_bytes.push(0xFEu8)
+    let raw_u8 = std.bytes.of_str(raw_xml)
+    let i: u64 = 0u64
+    while i < raw_u8.len() {
+        utf16_bytes.push(raw_u8[i])
+        utf16_bytes.push(0u8)
+        i += 1u64
+    }
+    let info3 = parse_task_xml_bytes(utf16_bytes.view_of())
+    assert(info3.has_logon_or_boot_trigger)
+    assert(info3.command == "C:\\App\\run.exe -bg")
+    assert(!info3.enabled)
+
+    let time_only = "<Task><Triggers><TimeTrigger><Enabled>true</Enabled></TimeTrigger></Triggers><Actions><Exec><Command>C:\\Tools\\cron.exe</Command></Exec></Actions></Task>"
+    let info4 = parse_task_xml_bytes(std.bytes.of_str(time_only))
+    assert(!info4.has_logon_or_boot_trigger)
+}
+
+test "journal append atomic write and 1-click restore round-trip on isolated temp file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("startup_mgr_test")?
+        let base = tmp.path().clone()
+        let jpath = "$base\\journal.json"
+
+        let e1 = match append_journal_entry(jpath, JournalMutationSpec {
+            item_kind: "startup_registry",
+            target: "SyntheticApp",
+            scope: "hkcu",
+            prior_state: "enabled",
+            new_state: "disabled",
+            timestamp_utc: "2027-01-01T00:00:00Z",
+        }) {
+            .Ok(ent) => ent
+            .Err(_) => {
+                (move tmp).close()?
+                assert(false)
+                return
+            }
+        }
+        assert(e1.id == "j-1")
+        assert(!e1.restored)
+
+        let loaded = load_journal(jpath)
+        assert(loaded.entries.len() == 1u64)
+        match find_last_unrestored(loaded) {
+            .Some(last) => assert(last.id == "j-1")
+            .None => assert(false)
+        }
+
+        let r1 = mark_journal_restored(jpath, "j-1")
+        assert(r1.is_ok())
+
+        let reloaded = load_journal(jpath)
+        assert(reloaded.entries[0u64].restored)
+        assert(find_last_unrestored(reloaded).is_none())
+        (move tmp).close()?
+    }
+}
+
+test "guarded_mutate blocks critical services and unwritable journal paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("startup_mgr_guard")?
+        let base = tmp.path().clone()
+        let jpath = "$base\\guard_journal.json"
+
+        let called = false
+        let res_crit = guarded_mutate(jpath, JournalMutationSpec {
+            item_kind: "service",
+            target: "WinDefend",
+            scope: "service",
+            prior_state: "auto",
+            new_state: "disabled",
+            timestamp_utc: "2027-01-01T00:00:00Z",
+        }, || {
+            called = true
+            .Ok(())
+        })
+        assert(res_crit.is_err())
+        assert(!called)
+        assert(load_journal(jpath).entries.len() == 0u64)
+
+        let bad_called = false
+        let bad_path = "$base\\nonexistent\\:?*invalid\\journal.json"
+        let res_bad = guarded_mutate(bad_path, JournalMutationSpec {
+            item_kind: "startup_registry",
+            target: "SyntheticApp",
+            scope: "hkcu",
+            prior_state: "enabled",
+            new_state: "disabled",
+            timestamp_utc: "2027-01-01T00:00:00Z",
+        }, || {
+            bad_called = true
+            .Ok(())
+        })
+        assert(res_bad.is_err())
+        assert(!bad_called)
+        (move tmp).close()?
+    }
+}
+
+test "synthetic enable disable restore flow on throwaway folder and isolated journal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("startup_mgr_flow")?
+        let base = tmp.path().clone()
+        let jpath = "$base\\flow_journal.json"
+        let synthetic_state_file = "$base\\synthetic_startup.state"
+
+        let _ = std.sys.Fs.write(synthetic_state_file, std.bytes.of_str("enabled")) ?? ()
+
+        let disable_res = guarded_mutate(jpath, JournalMutationSpec {
+            item_kind: "startup_folder",
+            target: "demo.lnk",
+            scope: "user_folder",
+            prior_state: "enabled",
+            new_state: "disabled",
+            timestamp_utc: "2027-01-01T00:00:00Z",
+        }, || {
+            let _ = std.sys.Fs.write(synthetic_state_file, std.bytes.of_str("disabled")) catch { _ => return .Err("write failed") }
+            .Ok(())
+        })
+        assert(disable_res.is_ok())
+        let after_dis = std.sys.Fs.read_text(synthetic_state_file) ?? ""
+        assert(after_dis == "disabled")
+
+        let store = load_journal(jpath)
+        match find_last_unrestored(store) {
+            .None => assert(false)
+            .Some(entry) => {
+                let _ = std.sys.Fs.write(synthetic_state_file, std.bytes.of_str(entry.prior_state)) ?? ()
+                let mark_res = mark_journal_restored(jpath, entry.id)
+                assert(mark_res.is_ok())
+            }
+        }
+
+        let after_restore = std.sys.Fs.read_text(synthetic_state_file) ?? ""
+        assert(after_restore == "enabled")
+        assert(find_last_unrestored(load_journal(jpath)).is_none())
+        (move tmp).close()?
+    }
+}

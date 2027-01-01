@@ -1,0 +1,167 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// main.blood — CLI & GUI entry point for Standalone Startup & Services Manager
+// ============================================================================
+
+@derive(std.Json)
+priv struct RestoreResultJson {
+    pub ok: bool
+    pub entry_id: str
+    pub message: str
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$s\n") ?? ()
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_line("blood-startup-mgr 0.1.0 - Standalone Startup & Services Manager")
+    write_line("")
+    write_line("Usage:")
+    write_line("  blood-startup-mgr [options]")
+    write_line("")
+    write_line("Options:")
+    write_line("  -h, --help                Show this help message and exit")
+    write_line("  -V, --version             Print version and exit")
+    write_line("  --journal-path <path>     Override default undo journal path")
+    write_line("  --json                    Print full startup/services inventory as JSON")
+    write_line("  --restore-entry <id>      Restore a specific journal entry by ID")
+    write_line("  --restore-last            Restore the most recent unrestored journal entry")
+}
+
+priv fn emit_restore_json(ok: bool, entry_id: str, message: str) needs { std.sys.Stdio } {
+    let payload = RestoreResultJson {
+        ok: ok,
+        entry_id: entry_id.clone(),
+        message: message.clone(),
+    }
+    let encoded = std.json.encode(payload)
+    write_line(encoded)
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, WinUiFfi, WinUiDynCall, WinSysFfi, StartupUiCb } {
+            let args = std.os.args()
+            let journal_path = default_journal_path()
+            let mode = "gui"
+            let restore_id = ""
+
+            let i: u64 = 0u64
+            while i < args.len() {
+                let a = args[i]
+                if i == 0u64 && !a.starts_with("-") {
+                    i += 1u64
+                    continue
+                }
+                if a == "--help" || a == "-h" {
+                    print_usage()
+                    return 0u8
+                } else if a == "--version" || a == "-V" {
+                    write_line("blood-startup-mgr 0.1.0")
+                    return 0u8
+                } else if a == "--journal-path" {
+                    if i + 1u64 >= args.len() {
+                        write_line("Error: --journal-path requires a path argument")
+                        return 1u8
+                    }
+                    i += 1u64
+                    journal_path = args[i].clone()
+                } else if a == "--json" {
+                    mode = "json"
+                } else if a == "--restore-entry" {
+                    if i + 1u64 >= args.len() {
+                        write_line("Error: --restore-entry requires an entry id")
+                        return 1u8
+                    }
+                    i += 1u64
+                    restore_id = args[i].clone()
+                    mode = "restore_entry"
+                } else if a == "--restore-last" {
+                    mode = "restore_last"
+                } else {
+                    write_line("Unknown option: $a")
+                    print_usage()
+                    return 1u8
+                }
+                i += 1u64
+            }
+
+            if mode == "json" {
+                let snap = collect_full_inventory(journal_path)
+                let encoded = std.json.encode(snap)
+                write_line(encoded)
+                return 0u8
+            }
+
+            if mode == "restore_entry" {
+                let store = load_journal(journal_path)
+                let found: Option<JournalEntry> = .None
+                for e in store.entries {
+                    if e.id == restore_id {
+                        found = .Some(JournalEntry {
+                            id: e.id.clone(),
+                            timestamp_utc: e.timestamp_utc.clone(),
+                            item_kind: e.item_kind.clone(),
+                            target: e.target.clone(),
+                            scope: e.scope.clone(),
+                            prior_state: e.prior_state.clone(),
+                            new_state: e.new_state.clone(),
+                            restored: e.restored,
+                        })
+                        break
+                    }
+                }
+                match found {
+                    .None => {
+                        emit_restore_json(false, restore_id, "Journal entry not found")
+                        return 1u8
+                    }
+                    .Some(entry) => {
+                        if entry.restored {
+                            emit_restore_json(false, entry.id, "Journal entry already restored")
+                            return 1u8
+                        }
+                        match restore_journal_entry_live(journal_path, entry) {
+                            .Ok(restored) => {
+                                let tgt = restored.target
+                                emit_restore_json(true, restored.id, "Restored $tgt")
+                                return 0u8
+                            }
+                            .Err(err) => {
+                                emit_restore_json(false, entry.id, err)
+                                return 1u8
+                            }
+                        }
+                    }
+                }
+            }
+
+            if mode == "restore_last" {
+                let store = load_journal(journal_path)
+                match find_last_unrestored(store) {
+                    .None => {
+                        emit_restore_json(false, "", "No unrestored journal entries found")
+                        return 1u8
+                    }
+                    .Some(entry) => {
+                        match restore_journal_entry_live(journal_path, entry) {
+                            .Ok(restored) => {
+                                let tgt = restored.target
+                                emit_restore_json(true, restored.id, "Restored $tgt")
+                                return 0u8
+                            }
+                            .Err(err) => {
+                                emit_restore_json(false, entry.id, err)
+                                return 1u8
+                            }
+                        }
+                    }
+                }
+            }
+
+            run_gui(journal_path)
+        }
+    }
+}

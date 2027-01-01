@@ -1,0 +1,231 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// safety.blood — Critical service allowlist, StartupApproved codec, Task XML
+// ============================================================================
+
+pub fn ascii_to_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+pub fn is_critical_service(service_name: str) -> bool {
+    let lower = ascii_to_lower(service_name)
+    if lower == "rpcss" { return true }
+    if lower == "dcomlaunch" { return true }
+    if lower == "lsm" { return true }
+    if lower == "windefend" { return true }
+    if lower == "bfe" { return true }
+    if lower == "mpssvc" { return true }
+    if lower == "eventlog" { return true }
+    if lower == "plugplay" { return true }
+    if lower == "brokerinfrastructure" { return true }
+    if lower == "power" { return true }
+    if lower == "profsvc" { return true }
+    if lower == "samss" { return true }
+    if lower == "schedule" { return true }
+    if lower == "systemeventsbroker" { return true }
+    if lower == "usermanager" { return true }
+    if lower == "winmgmt" { return true }
+    if lower == "dhcp" { return true }
+    if lower == "dnscache" { return true }
+    if lower == "nsi" { return true }
+    if lower == "cryptsvc" { return true }
+    if lower == "trustedinstaller" { return true }
+    if lower == "w32time" { return true }
+    if lower == "gpsvc" { return true }
+    if lower == "staterepository" { return true }
+    if lower == "coremessagingregistrar" { return true }
+    if lower == "securityhealthservice" { return true }
+    if lower == "wininit" { return true }
+    if lower == "rpceptmapper" { return true }
+    if lower == "appinfo" { return true }
+    false
+}
+
+pub fn decode_startup_approved(data: [u8]) -> Option<bool> {
+    if data.len() < 1u64 {
+        return .None
+    }
+    let b = data[0u64]
+    if b == 0x02u8 || b == 0x06u8 {
+        return .Some(true)
+    }
+    if b == 0x03u8 || b == 0x07u8 {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn encode_startup_approved(enabled: bool) -> Vec<u8> {
+    let first: u8 = if enabled { 0x02u8 } else { 0x03u8 }
+    let out: Vec<u8> = [
+        first, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    out
+}
+
+pub struct ParsedTaskInfo {
+    pub has_logon_or_boot_trigger: bool
+    pub trigger_kind: str
+    pub command: str
+    pub enabled: bool
+}
+
+priv fn decode_xml_to_ascii_str(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let is_utf16le = false
+    let start_idx: u64 = 0u64
+    if n >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        is_utf16le = true
+        start_idx = 2u64
+    } else if n >= 4u64 && raw[1u64] == 0u8 && raw[3u64] == 0u8 {
+        is_utf16le = true
+        start_idx = 0u64
+    }
+
+    if !is_utf16le {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+        return out.to_str() ?? ""
+    }
+
+    let out = std.bytes.Bytes.new()
+    let i = start_idx
+    while i + 1u64 < n {
+        let lo = raw[i]
+        let hi = raw[i + 1u64]
+        if hi == 0u8 && lo < 128u8 {
+            out.push_byte(lo)
+        } else {
+            out.push_byte('?')
+        }
+        i += 2u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_subslice(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return .Some(from)
+    }
+    if nlen > hlen || from > hlen - nlen {
+        return .None
+    }
+    let i = from
+    while i <= hlen - nlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn slice_to_str(buf: [u8], start: u64, end_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end_idx && i < buf.len() {
+        out.push_byte(buf[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn extract_tag_value(text: str, open_tag: str, close_tag: str) -> str {
+    let hb = std.bytes.of_str(text)
+    let ob = std.bytes.of_str(open_tag)
+    let cb = std.bytes.of_str(close_tag)
+    match find_subslice(hb, ob, 0u64) {
+        .None => return "",
+        .Some(pos) => {
+            let val_start = pos + ob.len()
+            match find_subslice(hb, cb, val_start) {
+                .None => return "",
+                .Some(val_end) => return slice_to_str(hb, val_start, val_end),
+            }
+        },
+    }
+}
+
+priv fn contains_substring(text: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(text)
+    let nb = std.bytes.of_str(needle)
+    match find_subslice(hb, nb, 0u64) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn parse_task_xml_bytes(raw: [u8]) -> ParsedTaskInfo {
+    let text = decode_xml_to_ascii_str(raw)
+    let has_logon = contains_substring(text, "<LogonTrigger")
+    let has_boot = contains_substring(text, "<BootTrigger")
+    let has_trigger = has_logon || has_boot
+    let trigger_kind = if has_logon && has_boot {
+        "logon+boot"
+    } else if has_logon {
+        "logon"
+    } else if has_boot {
+        "boot"
+    } else {
+        "other"
+    }
+
+    let cmd = extract_tag_value(text, "<Command>", "</Command>")
+    let args = extract_tag_value(text, "<Arguments>", "</Arguments>")
+    let full_cmd = if args.len() > 0u64 && cmd.len() > 0u64 {
+        "$cmd $args"
+    } else {
+        cmd
+    }
+
+    let enabled = !contains_substring(text, "<Enabled>false</Enabled>")
+
+    ParsedTaskInfo {
+        has_logon_or_boot_trigger: has_trigger,
+        trigger_kind: trigger_kind,
+        command: full_cmd,
+        enabled: enabled,
+    }
+}
+
+pub fn requires_elevation_for_scope(scope: str) -> bool {
+    let lower = ascii_to_lower(scope)
+    if lower == "hklm" { return true }
+    if lower == "common_folder" { return true }
+    if lower == "service" { return true }
+    if lower == "task_scheduler" { return true }
+    false
+}

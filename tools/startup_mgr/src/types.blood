@@ -1,0 +1,164 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// types.blood — Core data models and formatting helpers for Startup & Services
+// ============================================================================
+
+@derive(std.Json)
+pub struct StartupEntry {
+    pub id: str
+    pub name: str
+    pub command: str
+    pub location: str
+    pub kind: str
+    pub scope: str
+    pub enabled: bool
+    pub approved_raw_hex: str
+    pub requires_elevation: bool
+}
+
+@derive(std.Json)
+pub struct ServiceEntry {
+    pub name: str
+    pub display_name: str
+    pub binary_path: str
+    pub start_type: str
+    pub start_type_code: u32
+    pub current_state: str
+    pub current_state_code: u32
+    pub is_protected: bool
+    pub requires_elevation: bool
+}
+
+@derive(std.Json)
+pub struct JournalEntry {
+    pub id: str
+    pub timestamp_utc: str
+    pub item_kind: str
+    pub target: str
+    pub scope: str
+    pub prior_state: str
+    pub new_state: str
+    pub restored: bool
+}
+
+@derive(std.Json)
+pub struct JournalStore {
+    pub version: u32
+    pub entries: Vec<JournalEntry>
+}
+
+@derive(std.Json)
+pub struct InventorySnapshot {
+    pub tool: str
+    pub version: str
+    pub startup_entries: Vec<StartupEntry>
+    pub services: Vec<ServiceEntry>
+    pub journal_count: u64
+    pub unrestored_journal_count: u64
+    pub warnings: Vec<str>
+}
+
+pub fn service_start_type_name(code: u32) -> str {
+    if code == 0u32 {
+        return "boot"
+    } else if code == 1u32 {
+        return "system"
+    } else if code == 2u32 {
+        return "auto"
+    } else if code == 3u32 {
+        return "manual"
+    } else if code == 4u32 {
+        return "disabled"
+    }
+    "unknown"
+}
+
+pub fn service_state_name(code: u32) -> str {
+    if code == 1u32 {
+        return "stopped"
+    } else if code == 2u32 {
+        return "start_pending"
+    } else if code == 3u32 {
+        return "stop_pending"
+    } else if code == 4u32 {
+        return "running"
+    } else if code == 5u32 {
+        return "continue_pending"
+    } else if code == 6u32 {
+        return "pause_pending"
+    } else if code == 7u32 {
+        return "paused"
+    }
+    "unknown"
+}
+
+pub fn parse_service_start_type(name: str) -> Option<u32> {
+    let lower = ascii_to_lower(name)
+    if lower == "boot" {
+        return .Some(0u32)
+    } else if lower == "system" {
+        return .Some(1u32)
+    } else if lower == "auto" {
+        return .Some(2u32)
+    } else if lower == "manual" {
+        return .Some(3u32)
+    } else if lower == "disabled" {
+        return .Some(4u32)
+    }
+    .None
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        let hi = (b >> 4u8) & 0x0Fu8
+        let lo = b & 0x0Fu8
+        let hc = if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) }
+        let lc = if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) }
+        out.push_byte(hc)
+        out.push_byte(lc)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        return .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        return .Some(10u8 + (b - 'A'))
+    }
+    .None
+}
+
+pub fn hex_to_bytes(hex: str) -> Option<Vec<u8>> {
+    let raw = std.bytes.of_str(hex)
+    let n = raw.len()
+    if (n % 2u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        let hi_opt = hex_nibble(raw[i])
+        let lo_opt = hex_nibble(raw[i + 1u64])
+        match hi_opt {
+            .None => return .None,
+            .Some(hi) => {
+                match lo_opt {
+                    .None => return .None,
+                    .Some(lo) => {
+                        out.push((hi << 4u8) | lo)
+                    },
+                }
+            },
+        }
+        i += 2u64
+    }
+    .Some(out)
+}
