@@ -99,6 +99,10 @@ pub struct RuntimeUiState {
     pub find_replace_btn_rect: ChromeRect
     pub find_close_rect: ChromeRect
     pub content_total_h: i32
+    pub dictation_ctx: u64
+    pub rec_output_path: str
+    pub rec_thumb_path: str
+    pub rec_start_tick_ms: u64
 }
 
 pub fn empty_rect() -> ChromeRect {
@@ -162,6 +166,10 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         find_replace_btn_rect: empty_rect(),
         find_close_rect: empty_rect(),
         content_total_h: 600i32,
+        dictation_ctx: 0u64,
+        rec_output_path: "",
+        rec_thumb_path: "",
+        rec_start_tick_ms: 0u64,
     }
 }
 

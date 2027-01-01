@@ -111,6 +111,7 @@ priv const BN_EV_RBUTTONDOWN: u64  = 7u64
 priv const BN_EV_MOUSEWHEEL: u64   = 8u64
 priv const BN_EV_HOTKEY: u64       = 9u64
 priv const BN_EV_DROPFILES: u64    = 10u64
+priv const BN_EV_VOICE: u64        = 11u64
 
 // ---- Separate @indirect Service for Dynamic DXGI Trim (Hazard Guard #2) ----
 extern service BnDxgiTrimVtbl {
@@ -278,6 +279,13 @@ pub fn blood_notes_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i6
                 return 1i64
             }
             if msg == BN_WM_APP_WAKE {
+                return 0i64
+            }
+            if msg == BN_WM_APP_VOICE_EVENT {
+                let mb_v = BnWin32Ui.GetWindowLongPtrW(hwnd, BN_GWLP_USERDATA)
+                if mb_v != 0u64 && mb_rd_u64(mb_v + BN_MB_OFF_MAGIC) == BN_MB_MAGIC_VAL {
+                    mb_push_event(hwnd, mb_v, BN_EV_VOICE, wparam, lparam, 0u64)
+                }
                 return 0i64
             }
 
@@ -503,7 +511,7 @@ pub fn register_and_create_main_window(is_dark: bool) -> u64 needs { BnWin32Ui, 
 // ---- Event Dispatch from Mailbox Ring Buffer ----
 
 priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_flags: u64) needs {
-    BnWin32Ui, BnActionWin32, BnGdiWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
 } {
     let ctrl = (mod_flags & 1u64) != 0u64
     let shift = (mod_flags & 2u64) != 0u64
@@ -587,7 +595,7 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
 }
 
 priv fn dispatch_hotkey_event(hwnd: u64, mut ui: RuntimeUiState, hk_id: u64) needs {
-    BnWin32Ui, BnActionWin32, BnGdiWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
 } {
     if hk_id == 1u64 { action_dispatch(hwnd, mut ui, ACTION_SCREENSHOT) }
     else if hk_id == 2u64 { action_dispatch(hwnd, mut ui, ACTION_TRANSLATE_REGION) }
@@ -602,7 +610,7 @@ priv fn dispatch_hotkey_event(hwnd: u64, mut ui: RuntimeUiState, hk_id: u64) nee
 }
 
 priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool needs {
-    BnWin32Ui, BnActionWin32, BnGdiWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
 } {
     let dirty = false
     while true {
@@ -682,6 +690,30 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
         } else if kind == BN_EV_DROPFILES {
             action_handle_dropfiles(mut ui, wp)
             dirty = true
+        } else if kind == BN_EV_VOICE {
+            if ui.dictation_ctx != 0u64 {
+                while true {
+                    match dictation_pop_event(ui.dictation_ctx) {
+                        .Some(vev) => {
+                            if vev.kind == BN_VOICE_EV_INTERIM {
+                                ui.app.status_message = "Hearing: ${vev.text}"
+                            } else if vev.kind == BN_VOICE_EV_FINAL_TEXT {
+                                ui_insert_text(mut ui, "${vev.text} ")
+                                ui.app.status_message = "Dictated: ${vev.text}"
+                            } else if vev.kind == BN_VOICE_EV_COMMAND {
+                                action_dispatch(hwnd, mut ui, vev.cmd_id.to_u32())
+                            } else if vev.kind == BN_VOICE_EV_ERROR {
+                                ui.app.shell.dictation_active = false
+                                ui.app.shell.voice_state = VoiceGrammarState.Idle
+                                ui.app.mic_status = "Mic: Error"
+                                ui_show_toast(mut ui, "Dictation Error", vev.text)
+                            }
+                            dirty = true
+                        }
+                        .None => break
+                    }
+                }
+            }
         }
     }
     dirty
@@ -710,7 +742,7 @@ pub fn run_message_loop() -> i32 needs { BnWin32Ui } {
 
 // Full interactive GUI runner with attached RuntimeUiState, double-buffered GDI rendering, and live kit dispatch.
 pub fn run_interactive_gui() -> u8 needs {
-    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnActionWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnActionWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
 } {
     let ui = runtime_ui_state_new()
     action_refresh_vault_sidebar(mut ui)
@@ -745,6 +777,10 @@ pub fn run_interactive_gui() -> u8 needs {
     }
 
     // Clean teardown
+    if ui.dictation_ctx != 0u64 {
+        dictation_stop(ui.dictation_ctx)
+        ui.dictation_ctx = 0u64
+    }
     mb_wr_u64(mb + BN_MB_OFF_BACK_DC, 0u64)
     mb_wr_u64(mb + BN_MB_OFF_MAGIC, 0u64)
     gdi_destroy_all(mut gdi)

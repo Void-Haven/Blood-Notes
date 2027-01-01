@@ -49,6 +49,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc.to_u8()
     }
+    // CLI fast-path: live Windows SAPI5 dictation & command probe.
+    if cli_has_probe_sapi_live(args.view_of()) {
+        let rc = provide { std.Unsafe } {
+            provide { BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym } {
+                run_probe_sapi_live()
+            }
+        }
+        return rc
+    }
+    // CLI fast-path: sub-25ms screenshot RtlCopy/memcpy + background PNG encode benchmark.
+    if cli_has_bench_screenshot(args.view_of()) {
+        let rc = provide { std.Unsafe } {
+            provide { BnActionWin32, BnSapiWinApi, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+                run_bench_screenshot()
+            }
+        }
+        return rc
+    }
 
     provide { std.Unsafe } {
         provide {
@@ -56,6 +74,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             BnWndProcSym,
             BnGdiWin32,
             BnActionWin32,
+            BnSapiWinApi,
+            BnSapiVtbl,
+            BnSapiThreadSym,
+            BnPngThreadSym,
             blood_win_storage.WinStorageIo,
             blood_win_storage.WinBCrypt,
             blood_win_text.GfxWinApi,
