@@ -1,0 +1,184 @@
+/// Offline unit tests for `blood_win_onnx`.
+namespace blood_win_onnx
+
+test "ort version parser and >= 1.18 guard" {
+    assert(!is_supported_ort_version("1.10.0"))
+    assert(!is_supported_ort_version("1.17.3"))
+    assert(!is_supported_ort_version("0.9.0"))
+    assert(!is_supported_ort_version(""))
+    assert(!is_supported_ort_version("1"))
+    assert(!is_supported_ort_version("abc.def"))
+    assert(!is_supported_ort_version("1.18x"))
+
+    assert(is_supported_ort_version("1.18.0"))
+    assert(is_supported_ort_version("1.18.1"))
+    assert(is_supported_ort_version("1.32.0"))
+    assert(is_supported_ort_version("2.0.0"))
+
+    match parse_ort_version("1.32.0") {
+        Option.Some((maj, min)) => {
+            assert(maj == 1u64)
+            assert(min == 32u64)
+        },
+        Option.None => assert(false),
+    }
+}
+
+test "session lifecycle state transitions" {
+    assert(can_transition(SessionState.Unloaded, SessionState.Starting))
+    assert(can_transition(SessionState.Starting, SessionState.Active))
+    assert(can_transition(SessionState.Starting, SessionState.Unloaded))
+    assert(can_transition(SessionState.Active, SessionState.Draining))
+    assert(can_transition(SessionState.Draining, SessionState.Unloaded))
+
+    assert(!can_transition(SessionState.Unloaded, SessionState.Active))
+    assert(!can_transition(SessionState.Unloaded, SessionState.Draining))
+    assert(!can_transition(SessionState.Active, SessionState.Starting))
+    assert(!can_transition(SessionState.Draining, SessionState.Active))
+
+    match transition(SessionState.Unloaded, move SessionState.Starting) {
+        Result.Ok(st) => assert(session_state_eq(st, SessionState.Starting)),
+        Result.Err(_) => assert(false),
+    }
+    match transition(SessionState.Unloaded, move SessionState.Active) {
+        Result.Ok(_) => assert(false),
+        Result.Err(_) => assert(true),
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+test "npy v1.0 <f4 parser and row extraction" {
+    let hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 1, 2), }  \n"
+    let hb = std.bytes.of_str(hdr)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(10u64 + hb.len() + 16u64)
+    raw.push(0x93u8)
+    raw.push(78u8)
+    raw.push(85u8)
+    raw.push(77u8)
+    raw.push(80u8)
+    raw.push(89u8)
+    raw.push(1u8)
+    raw.push(0u8)
+    push_u16_le(mut raw, hb.len().to_u16())
+    let i: u64 = 0u64
+    while i < hb.len() {
+        raw.push(hb[i])
+        i = i + 1u64
+    }
+    // 4 IEEE-754 f32 values: 1.0 (0x3F800000), 2.0 (0x40000000), -1.0 (0xBF800000), 0.5 (0x3F000000)
+    push_u32_le(mut raw, 0x3F800000u32)
+    push_u32_le(mut raw, 0x40000000u32)
+    push_u32_le(mut raw, 0xBF800000u32)
+    push_u32_le(mut raw, 0x3F000000u32)
+
+    let parsed = parse_npy_f32(raw.view_of())
+    match parsed {
+        Result.Ok(v) => {
+            assert(v.rows == 2u64)
+            assert(v.cols == 2u64)
+            assert(v.data.len() == 4u64)
+            assert(v.data[0u64] == 1.0f32)
+            assert(v.data[1u64] == 2.0f32)
+            assert(v.data[2u64] == -1.0f32)
+            assert(v.data[3u64] == 0.5f32)
+            match voice_npy_row(v, 1u64) {
+                Result.Ok(r) => {
+                    assert(r.len() == 2u64)
+                    assert(r[0u64] == -1.0f32)
+                    assert(r[1u64] == 0.5f32)
+                },
+                Result.Err(_) => assert(false),
+            }
+        },
+        Result.Err(_) => assert(false),
+    }
+}
+
+test "synthetic store-zip eocd cd and local header parsing" {
+    let name = "af_heart.npy"
+    let nb = std.bytes.of_str(name)
+    let payload_len = 16u32
+
+    // Local File Header (30 + name_len)
+    let lfh: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_u32_le(mut lfh, 0x04034B50u32)
+    push_u16_le(mut lfh, 20u16)
+    push_u16_le(mut lfh, 0u16)
+    push_u16_le(mut lfh, 0u16) // STORE
+    push_u16_le(mut lfh, 0u16)
+    push_u16_le(mut lfh, 0u16)
+    push_u32_le(mut lfh, 0u32)
+    push_u32_le(mut lfh, payload_len)
+    push_u32_le(mut lfh, payload_len)
+    push_u16_le(mut lfh, nb.len().to_u16())
+    push_u16_le(mut lfh, 0u16)
+    match parse_local_header_data_offset(lfh.view_of()) {
+        Option.Some(off) => assert(off == 30u64 + nb.len()),
+        Option.None => assert(false),
+    }
+
+    // Central Directory entry (46 + name_len)
+    let cd: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    push_u32_le(mut cd, 0x02014B50u32)
+    push_u16_le(mut cd, 20u16)
+    push_u16_le(mut cd, 20u16)
+    push_u16_le(mut cd, 0u16)
+    push_u16_le(mut cd, 0u16) // STORE
+    push_u16_le(mut cd, 0u16)
+    push_u16_le(mut cd, 0u16)
+    push_u32_le(mut cd, 0u32)
+    push_u32_le(mut cd, payload_len)
+    push_u32_le(mut cd, payload_len)
+    push_u16_le(mut cd, nb.len().to_u16())
+    push_u16_le(mut cd, 0u16)
+    push_u16_le(mut cd, 0u16)
+    push_u16_le(mut cd, 0u16)
+    push_u16_le(mut cd, 0u16)
+    push_u32_le(mut cd, 0u32)
+    push_u32_le(mut cd, 128u32) // local header offset
+    let i: u64 = 0u64
+    while i < nb.len() {
+        cd.push(nb[i])
+        i = i + 1u64
+    }
+
+    match find_cd_entry(cd.view_of(), "af_heart.npy") {
+        Option.Some(ent) => {
+            assert(ent.local_header_offset == 128u64)
+            assert(ent.uncompressed_size == 16u64)
+            assert(ent.compression_method == 0u16)
+        },
+        Option.None => assert(false),
+    }
+
+    // EOCD (22 bytes)
+    let eocd: Vec<u8> = Vec.with_capacity<u8>(22u64)
+    push_u32_le(mut eocd, 0x06054B50u32)
+    push_u16_le(mut eocd, 0u16)
+    push_u16_le(mut eocd, 0u16)
+    push_u16_le(mut eocd, 1u16)
+    push_u16_le(mut eocd, 1u16)
+    push_u32_le(mut eocd, cd.len().to_u32())
+    push_u32_le(mut eocd, 512u32)
+    push_u16_le(mut eocd, 0u16)
+
+    match find_eocd(eocd.view_of()) {
+        Option.Some(info) => {
+            assert(info.total_entries == 1u64)
+            assert(info.cd_size == cd.len())
+            assert(info.cd_offset == 512u64)
+        },
+        Option.None => assert(false),
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "g1_g2_kokoro",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "psapi",
+            ],
+        },
+    },
+}

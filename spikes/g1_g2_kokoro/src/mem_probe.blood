@@ -1,0 +1,69 @@
+/// Win32 process memory (PrivateUsage), handle count, and QPC high-resolution timer probes.
+namespace g1_g2_kokoro
+
+extern service WinProbeApi {
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    fn K32GetProcessMemoryInfo(hproc: u64, @ptr pmc: [u64], cb: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn GetProcessHandleCount(hproc: u64, mut out_count: u32) -> i32 = "GetProcessHandleCount"
+    fn QueryPerformanceCounter(mut out_cnt: i64) -> i32 = "QueryPerformanceCounter"
+    fn QueryPerformanceFrequency(mut out_freq: i64) -> i32 = "QueryPerformanceFrequency"
+}
+
+/// Snapshot of process PrivateUsage (bytes) and Win32 handle count.
+@derive(Copy)
+pub struct MemSnapshot {
+    pub private_bytes: u64,
+    pub working_set_bytes: u64,
+    pub handle_count: u32,
+}
+
+/// Read current process PrivateUsage and WorkingSetSize via PROCESS_MEMORY_COUNTERS_EX (80 bytes on x64).
+/// Layout on x64:
+///   0:  cb (u32) + PageFaultCount (u32)
+///   16: WorkingSetSize (u64)  -> index 2
+///   72: PrivateUsage (u64)    -> index 9
+pub fn snapshot_process_mem() -> MemSnapshot needs { WinProbeApi } {
+    let hproc = WinProbeApi.GetCurrentProcess()
+    let buf: Vec<u64> = Vec.filled(10u64, 0u64)
+    buf[0] = 80u64 // cb = 80 (low 32 bits)
+    let ok_mem = WinProbeApi.K32GetProcessMemoryInfo(hproc, buf.view_of(), 80u32)
+    let ws = if ok_mem != 0i32 { buf[2] } else { 0u64 }
+    let priv_b = if ok_mem != 0i32 { buf[9] } else { 0u64 }
+
+    let handles = 0u32
+    let ok_h = WinProbeApi.GetProcessHandleCount(hproc, mut handles)
+    let final_h = if ok_h != 0i32 { handles } else { 0u32 }
+
+    MemSnapshot {
+        private_bytes: priv_b,
+        working_set_bytes: ws,
+        handle_count: final_h,
+    }
+}
+
+/// High-resolution QPC timestamp in ticks.
+pub fn qpc_now() -> i64 needs { WinProbeApi } {
+    let val = 0i64
+    let _ = WinProbeApi.QueryPerformanceCounter(mut val)
+    val
+}
+
+/// High-resolution QPC frequency in ticks per second.
+pub fn qpc_freq() -> i64 needs { WinProbeApi } {
+    let val = 1i64
+    let _ = WinProbeApi.QueryPerformanceFrequency(mut val)
+    if val <= 0i64 { 1i64 } else { val }
+}
+
+/// Elapsed milliseconds between two QPC timestamps.
+pub fn qpc_elapsed_ms(start: i64, end: i64, freq: i64) -> f64 {
+    if end <= start || freq <= 0i64 {
+        return 0.0f64
+    }
+    ((end - start).to_f64() * 1000.0f64) / freq.to_f64()
+}
+
+/// Convert bytes to MiB.
+pub fn bytes_to_mib(b: u64) -> f64 {
+    b.to_f64() / (1024.0f64 * 1024.0f64)
+}

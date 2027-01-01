@@ -1,0 +1,61 @@
+/// Validated ONNX session lifecycle state machine.
+namespace blood_win_onnx
+
+@derive(Copy)
+pub enum SessionState {
+    Unloaded,
+    Starting,
+    Active,
+    Draining,
+}
+
+pub fn session_state_eq(a: SessionState, b: SessionState) -> bool {
+    match a {
+        SessionState.Unloaded => match b {
+            SessionState.Unloaded => true,
+            _ => false,
+        },
+        SessionState.Starting => match b {
+            SessionState.Starting => true,
+            _ => false,
+        },
+        SessionState.Active => match b {
+            SessionState.Active => true,
+            _ => false,
+        },
+        SessionState.Draining => match b {
+            SessionState.Draining => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn can_transition(cur: SessionState, next: SessionState) -> bool {
+    match cur {
+        SessionState.Unloaded => match next {
+            SessionState.Starting => true,
+            _ => false,
+        },
+        SessionState.Starting => match next {
+            SessionState.Active => true,
+            SessionState.Unloaded => true,
+            _ => false,
+        },
+        SessionState.Active => match next {
+            SessionState.Draining => true,
+            _ => false,
+        },
+        SessionState.Draining => match next {
+            SessionState.Unloaded => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn transition(cur: SessionState, move next: SessionState) -> Result<SessionState, str> {
+    if can_transition(cur, next) {
+        Result.Ok(next)
+    } else {
+        Result.Err("invalid session state transition")
+    }
+}
