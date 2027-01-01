@@ -1,0 +1,504 @@
+/// Standalone ephemeral pure-Blood 0.0.26 ONNX worker EXE.
+/// Speaks binary BNOX v1 frames over stdin/stdout anonymous pipes.
+/// Supports `--self-test-e2e` for live parent-child pipe verification and RAM accounting.
+namespace blood_onnx_worker
+
+const STD_INPUT_HANDLE: i32 = -10i32
+const STD_OUTPUT_HANDLE: i32 = -11i32
+const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+const HANDLE_FLAG_INHERIT: u32 = 1u32
+const STARTF_USESTDHANDLES: u32 = 0x00000100u32
+const INFINITE: u32 = 0xFFFFFFFFu32
+const WAIT_TIMEOUT: u32 = 258u32
+const CREATE_NO_WINDOW: u32 = 0x08000000u32
+
+@repr(C) @derive(Copy)
+pub struct WinSecurityAttrs {
+    pub n_length: u32,
+    pub pad0: u32,
+    pub lp_security_descriptor: u64,
+    pub b_inherit_handle: i32,
+    pub pad1: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct WinStartupInfoW {
+    pub cb: u32,
+    pub pad0: u32,
+    pub lp_reserved: u64,
+    pub lp_desktop: u64,
+    pub lp_title: u64,
+    pub dw_x: u32,
+    pub dw_y: u32,
+    pub dw_x_size: u32,
+    pub dw_y_size: u32,
+    pub dw_x_count_chars: u32,
+    pub dw_y_count_chars: u32,
+    pub dw_fill_attribute: u32,
+    pub dw_flags: u32,
+    pub w_show_window: u16,
+    pub cb_reserved2: u16,
+    pub pad1: u32,
+    pub lp_reserved2: u64,
+    pub h_std_input: u64,
+    pub h_std_output: u64,
+    pub h_std_error: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct WinProcessInfo {
+    pub h_process: u64,
+    pub h_thread: u64,
+    pub dw_process_id: u32,
+    pub dw_thread_id: u32,
+}
+
+extern service Kernel32Io {
+    fn GetStdHandle(n_std_handle: i32) -> u64 = "GetStdHandle"
+    fn ReadFile(h_file: u64, @ptr mut buf: [u8], n_bytes: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn WriteFile(h_file: u64, @ptr buf: [u8], n_bytes: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn PeekNamedPipe(h_pipe: u64, buf: u64, buf_size: u32, read: u64, mut avail: u32, left: u64) -> i32 = "PeekNamedPipe"
+    fn Sleep(dw_ms: u32) = "Sleep"
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId"
+    fn GetModuleFileNameW(h_module: u64, @ptr mut filename: [u16], n_size: u32) -> u32 = "GetModuleFileNameW"
+    fn CreatePipe(mut h_read: u64, mut h_write: u64, @ptr mut sa: [WinSecurityAttrs], n_size: u32) -> i32 = "CreatePipe"
+    fn SetHandleInformation(h_obj: u64, dw_mask: u32, dw_flags: u32) -> i32 = "SetHandleInformation"
+    fn CreateProcessW(
+        app_name: u64,
+        @ptr mut cmd_line: [u16],
+        proc_attr: u64,
+        thread_attr: u64,
+        inherit_handles: i32,
+        creation_flags: u32,
+        env: u64,
+        curr_dir: u64,
+        @ptr mut startup_info: [WinStartupInfoW],
+        @ptr mut proc_info: [WinProcessInfo],
+    ) -> i32 = "CreateProcessW"
+    fn GetExitCodeProcess(h_process: u64, mut exit_code: u32) -> i32 = "GetExitCodeProcess"
+}
+
+priv fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len() + 1u64)
+    for cp in s.chars() {
+        if cp == 0u32 {
+            continue
+        }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn utf16_slice_to_utf8(w: [u16], count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let ch = w[i].to_u32()
+        if ch == 0u32 {
+            break
+        }
+        if ch < 0x80u32 {
+            out.push(ch.to_u8())
+        } else {
+            out.push(63u8)
+        }
+        i += 1u64
+    }
+    try { std.text.from_utf8(out)? } catch { _ => "" }
+}
+
+priv fn pipe_read_exact(h: u64, count: u64) -> Result<Vec<u8>, str> needs { Kernel32Io } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let chunk: Vec<u8> = Vec.filled<u8>(if count > 65536u64 { 65536u64 } else { count }, 0u8)
+    let got: u64 = 0u64
+    while got < count {
+        let want = count - got
+        let req = if want > 65536u64 { 65536u64 } else { want }
+        let n_read: u32 = 0u32
+        let ok = Kernel32Io.ReadFile(h, mut chunk.items.slice_mut(0u64, req), req.to_u32(), mut n_read, 0u64)
+        if ok == 0i32 || n_read == 0u32 {
+            return Result.Err("pipe eof")
+        }
+        let i: u64 = 0u64
+        while i < n_read.to_u64() {
+            out.push(chunk[i])
+            i += 1u64
+        }
+        got += n_read.to_u64()
+    }
+    Result.Ok(out)
+}
+
+priv fn pipe_write_all(h: u64, data: [u8]) -> Result<bool, str> needs { Kernel32Io } {
+    let total = data.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let rem = total - sent
+        let n_written: u32 = 0u32
+        let ok = Kernel32Io.WriteFile(h, data[sent..total], rem.to_u32(), mut n_written, 0u64)
+        if ok == 0i32 || n_written == 0u32 {
+            return Result.Err("pipe write failed")
+        }
+        sent += n_written.to_u64()
+    }
+    Result.Ok(true)
+}
+
+priv fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn resolve_default_config() -> (WorkerConfig, bool) needs { std.sys.Env } {
+    let local_app = env_or_empty("LOCALAPPDATA")
+    let user_prof = env_or_empty("USERPROFILE")
+    let ort_dll = env_or_empty("BLOOD_ORT_DLL")
+    let ppocr_dir = env_or_empty("BLOOD_PPOCR_DIR")
+    if ppocr_dir.is_empty() && !local_app.is_empty() {
+        ppocr_dir = "${local_app}\\BloodNotes\\models\\ppocrv6"
+    }
+    let kokoro_model = env_or_empty("BLOOD_KOKORO_MODEL")
+    if kokoro_model.is_empty() && !user_prof.is_empty() {
+        kokoro_model = "${user_prof}\\.cache\\kokoro-onnx\\kokoro-v1.0.onnx"
+    }
+    let kokoro_voices = env_or_empty("BLOOD_KOKORO_VOICES")
+    if kokoro_voices.is_empty() && !user_prof.is_empty() {
+        kokoro_voices = "${user_prof}\\.cache\\kokoro-onnx\\voices-v1.0.bin"
+    }
+    let moonshine_dir = env_or_empty("BLOOD_MOONSHINE_DIR")
+    let idle_sec: u64 = 90u64
+    let parent_pid: u32 = 0u32
+    let self_test = false
+
+    let args = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--self-test-e2e" {
+            self_test = true
+        } else if a == "--ort-dll" && i + 1u64 < args.len() {
+            i += 1u64
+            ort_dll = args[i].clone()
+        } else if a == "--ppocr-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            ppocr_dir = args[i].clone()
+        } else if a == "--kokoro-model" && i + 1u64 < args.len() {
+            i += 1u64
+            kokoro_model = args[i].clone()
+        } else if a == "--kokoro-voices" && i + 1u64 < args.len() {
+            i += 1u64
+            kokoro_voices = args[i].clone()
+        } else if a == "--moonshine-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            moonshine_dir = args[i].clone()
+        } else if a == "--idle-timeout-sec" && i + 1u64 < args.len() {
+            i += 1u64
+            let n = try { std.num.parse_u64(args[i])? } catch { _ => 90u64 }
+            idle_sec = n
+        } else if a == "--parent-pid" && i + 1u64 < args.len() {
+            i += 1u64
+            let n = try { std.num.parse_u64(args[i])? } catch { _ => 0u64 }
+            parent_pid = n.to_u32()
+        }
+        i += 1u64
+    }
+
+    let cfg = WorkerConfig {
+        ort_dll: ort_dll,
+        ppocr_dir: ppocr_dir,
+        kokoro_model: kokoro_model,
+        kokoro_voices: kokoro_voices,
+        moonshine_dir: moonshine_dir,
+        idle_timeout_sec: idle_sec,
+        parent_pid: parent_pid,
+    }
+    (cfg, self_test)
+}
+
+priv fn make_synthetic_ocr_payload(width: u32, height: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + width.to_u64() * height.to_u64() * 4u64)
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let dark = (y >= 20u32 && y <= 40u32 && x >= 16u32 && x <= 112u32)
+            let v: u8 = if dark { 20u8 } else { 250u8 }
+            out.push_byte(v)
+            out.push_byte(v)
+            out.push_byte(v)
+            out.push_byte(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn roundtrip(h_write: u64, h_read: u64, op: u16, req_id: u32, payload: [u8]) -> Result<(BnoxHeader, Vec<u8>, u64), str> needs { Kernel32Io, Kernel32Worker } {
+    let t0 = Kernel32Worker.GetTickCount64()
+    let frame = encode_frame(op, req_id, payload)
+    match pipe_write_all(h_write, frame.view_of()) {
+        Result.Ok(_) => {},
+        Result.Err(e) => return Result.Err(e),
+    }
+    let hdr_bytes = match pipe_read_exact(h_read, BNOX_HEADER_SIZE) {
+        Result.Ok(b) => b,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let hdr = match decode_header(hdr_bytes.view_of()) {
+        Result.Ok(h) => h,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let resp_payload = if hdr.payload_len > 0u32 {
+        match pipe_read_exact(h_read, hdr.payload_len.to_u64()) {
+            Result.Ok(b) => b,
+            Result.Err(e) => return Result.Err(e),
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let dt = Kernel32Worker.GetTickCount64() - t0
+    Result.Ok((hdr, resp_payload, dt))
+}
+
+priv fn run_self_test_e2e(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, std.sys.Stdio } {
+    let ram_before = query_private_usage_bytes()
+    let exe_buf: Vec<u16> = Vec.filled<u16>(520u64, 0u16)
+    let exe_len = Kernel32Io.GetModuleFileNameW(0u64, mut exe_buf.items.slice_mut(0u64, 520u64), 520u32)
+    if exe_len == 0u32 {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("FAIL: GetModuleFileNameW\n").view_of())? } catch { _ => {} }
+        return 1u8
+    }
+    let exe_path = utf16_slice_to_utf8(exe_buf.view_of(), exe_len.to_u64())
+    let my_pid = Kernel32Io.GetCurrentProcessId()
+
+    let sa: Vec<WinSecurityAttrs> = [WinSecurityAttrs {
+        n_length: 24u32,
+        pad0: 0u32,
+        lp_security_descriptor: 0u64,
+        b_inherit_handle: 1i32,
+        pad1: 0u32,
+    }]
+
+    let child_in_r: u64 = 0u64
+    let child_in_w: u64 = 0u64
+    let child_out_r: u64 = 0u64
+    let child_out_w: u64 = 0u64
+    if Kernel32Io.CreatePipe(mut child_in_r, mut child_in_w, sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
+        return 2u8
+    }
+    if Kernel32Io.CreatePipe(mut child_out_r, mut child_out_w, sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
+        return 2u8
+    }
+    let _ = Kernel32Io.SetHandleInformation(child_in_w, HANDLE_FLAG_INHERIT, 0u32)
+    let _ = Kernel32Io.SetHandleInformation(child_out_r, HANDLE_FLAG_INHERIT, 0u32)
+
+    let cmd = "\"${exe_path}\" --parent-pid ${my_pid} --idle-timeout-sec ${cfg.idle_timeout_sec}"
+    if !cfg.ort_dll.is_empty() {
+        cmd.push(" --ort-dll \"${cfg.ort_dll}\"")
+    }
+    if !cfg.ppocr_dir.is_empty() {
+        cmd.push(" --ppocr-dir \"${cfg.ppocr_dir}\"")
+    }
+    if !cfg.kokoro_model.is_empty() {
+        cmd.push(" --kokoro-model \"${cfg.kokoro_model}\"")
+    }
+    if !cfg.kokoro_voices.is_empty() {
+        cmd.push(" --kokoro-voices \"${cfg.kokoro_voices}\"")
+    }
+    let cmd_w = utf8_to_utf16_z(cmd)
+
+    let si: Vec<WinStartupInfoW> = [WinStartupInfoW {
+        cb: 104u32,
+        pad0: 0u32,
+        lp_reserved: 0u64,
+        lp_desktop: 0u64,
+        lp_title: 0u64,
+        dw_x: 0u32,
+        dw_y: 0u32,
+        dw_x_size: 0u32,
+        dw_y_size: 0u32,
+        dw_x_count_chars: 0u32,
+        dw_y_count_chars: 0u32,
+        dw_fill_attribute: 0u32,
+        dw_flags: STARTF_USESTDHANDLES,
+        w_show_window: 0u16,
+        cb_reserved2: 0u16,
+        pad1: 0u32,
+        lp_reserved2: 0u64,
+        h_std_input: child_in_r,
+        h_std_output: child_out_w,
+        h_std_error: Kernel32Io.GetStdHandle(-12i32),
+    }]
+    let pi: Vec<WinProcessInfo> = [WinProcessInfo {
+        h_process: 0u64,
+        h_thread: 0u64,
+        dw_process_id: 0u32,
+        dw_thread_id: 0u32,
+    }]
+
+    let spawned = Kernel32Io.CreateProcessW(
+        0u64,
+        cmd_w.items.slice_mut(0u64, cmd_w.len()),
+        0u64,
+        0u64,
+        1i32,
+        CREATE_NO_WINDOW,
+        0u64,
+        0u64,
+        si.items.slice_mut(0u64, 1u64),
+        pi.items.slice_mut(0u64, 1u64),
+    )
+    let _ = Kernel32Worker.CloseHandle(child_in_r)
+    let _ = Kernel32Worker.CloseHandle(child_out_w)
+    if spawned == 0i32 {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("FAIL: CreateProcessW\n").view_of())? } catch { _ => {} }
+        return 3u8
+    }
+
+    let report: str = "=== BNOX v1 LIVE E2E RECEIPT ===\n"
+    report.push("parent_private_bytes_before=${ram_before}\n")
+
+    match roundtrip(child_in_w, child_out_r, OP_PING, 1u32, std.bytes.of_str("").view_of()) {
+        Result.Ok((hdr, body, ms)) => {
+            let txt = try { std.text.from_utf8(body)? } catch { _ => "" }
+            report.push("PING status=${hdr.code} body=${txt} elapsed_ms=${ms}\n")
+        },
+        Result.Err(e) => report.push("PING ERROR=${e}\n"),
+    }
+
+    let ocr_pl = make_synthetic_ocr_payload(128u32, 64u32)
+    match roundtrip(child_in_w, child_out_r, OP_OCR_BGRA, 2u32, ocr_pl.view_of()) {
+        Result.Ok((hdr, body, ms)) => {
+            let txt = try { std.text.from_utf8(body)? } catch { _ => "" }
+            report.push("OCR_BGRA status=${hdr.code} elapsed_ms=${ms} body=${txt}\n")
+        },
+        Result.Err(e) => report.push("OCR_BGRA ERROR=${e}\n"),
+    }
+
+    let tts_json = "{\"text\":\"Hello from Blood Notes.\",\"voice\":\"af_heart\",\"speed\":1.0,\"lang\":\"en\",\"play_waveout\":false}"
+    match roundtrip(child_in_w, child_out_r, OP_TTS_SPEAK, 3u32, std.bytes.of_str(tts_json).view_of()) {
+        Result.Ok((hdr, body, ms)) => {
+            let pcm_bytes = if body.len() >= 4u64 { body.len() - 4u64 } else { 0u64 }
+            let samples = pcm_bytes / 2u64
+            let sr = if body.len() >= 4u64 { read_u32_le(body.view_of(), 0u64) } else { 0u32 }
+            report.push("TTS_SPEAK status=${hdr.code} sample_rate=${sr} pcm16_samples=${samples} elapsed_ms=${ms}\n")
+        },
+        Result.Err(e) => report.push("TTS_SPEAK ERROR=${e}\n"),
+    }
+
+    let stt_pl = std.bytes.Bytes.with_capacity(4u64 + 64u64)
+    stt_pl.push_u32_le(16000u32)
+    let si_i: u64 = 0u64
+    while si_i < 64u64 {
+        stt_pl.push_byte(0u8)
+        si_i += 1u64
+    }
+    let stt_vec = std.bytes.Bytes.into_vec(move stt_pl)
+    match roundtrip(child_in_w, child_out_r, OP_STT_PCM16, 4u32, stt_vec.view_of()) {
+        Result.Ok((hdr, _, ms)) => {
+            report.push("STT_PCM16 status=${hdr.code} elapsed_ms=${ms}\n")
+        },
+        Result.Err(e) => report.push("STT_PCM16 ERROR=${e}\n"),
+    }
+
+    match roundtrip(child_in_w, child_out_r, OP_SHUTDOWN, 5u32, std.bytes.of_str("").view_of()) {
+        Result.Ok((hdr, _, ms)) => {
+            report.push("SHUTDOWN status=${hdr.code} elapsed_ms=${ms}\n")
+        },
+        Result.Err(e) => report.push("SHUTDOWN ERROR=${e}\n"),
+    }
+
+    let _ = Kernel32Worker.CloseHandle(child_in_w)
+    let _ = Kernel32Worker.CloseHandle(child_out_r)
+    let _ = Kernel32Worker.WaitForSingleObject(pi[0u64].h_process, INFINITE)
+    let exit_code: u32 = 999u32
+    let _ = Kernel32Io.GetExitCodeProcess(pi[0u64].h_process, mut exit_code)
+    let _ = Kernel32Worker.CloseHandle(pi[0u64].h_thread)
+    let _ = Kernel32Worker.CloseHandle(pi[0u64].h_process)
+
+    let ram_after = query_private_usage_bytes()
+    report.push("child_exit_code=${exit_code}\n")
+    report.push("parent_private_bytes_after=${ram_after}\n")
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())? } catch { _ => {} }
+    if exit_code == 0u32 { 0u8 } else { 4u8 }
+}
+
+priv fn run_pipe_server(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl, std.Unsafe, std.sys.Fs, std.mem.Arena } {
+    let h_in = Kernel32Io.GetStdHandle(STD_INPUT_HANDLE)
+    let h_out = Kernel32Io.GetStdHandle(STD_OUTPUT_HANDLE)
+    if h_in == 0u64 || h_in == INVALID_HANDLE_VALUE || h_out == 0u64 || h_out == INVALID_HANDLE_VALUE {
+        return 1u8
+    }
+
+    let state = worker_init(cfg)
+    while !state.shutdown_requested {
+        if state.parent_process_handle != 0u64 && !is_parent_alive(state.parent_process_handle) {
+            break
+        }
+        let now_ms = Kernel32Worker.GetTickCount64()
+        if is_idle_expired(state.last_activity_ms, now_ms, state.config.idle_timeout_sec) {
+            break
+        }
+
+        let avail: u32 = 0u32
+        let peek_ok = Kernel32Io.PeekNamedPipe(h_in, 0u64, 0u32, 0u64, mut avail, 0u64)
+        if peek_ok == 0i32 {
+            break
+        }
+        if avail < BNOX_HEADER_SIZE.to_u32() {
+            Kernel32Io.Sleep(5u32)
+            continue
+        }
+
+        let hdr_bytes = match pipe_read_exact(h_in, BNOX_HEADER_SIZE) {
+            Result.Ok(b) => b,
+            Result.Err(_) => break,
+        }
+        let hdr = match decode_header(hdr_bytes.view_of()) {
+            Result.Ok(h) => h,
+            Result.Err(e) => {
+                let err_resp = encode_frame(STATUS_BAD_REQUEST, 0u32, std.bytes.of_str(e).view_of())
+                let _ = pipe_write_all(h_out, err_resp.view_of())
+                break
+            },
+        }
+        let payload = if hdr.payload_len > 0u32 {
+            match pipe_read_exact(h_in, hdr.payload_len.to_u64()) {
+                Result.Ok(b) => b,
+                Result.Err(_) => break,
+            }
+        } else {
+            Vec.new<u8>()
+        }
+
+        let frame = BnoxFrame { header: hdr, payload: payload }
+        let resp = dispatch_bnox_request(mut state, frame)
+        match pipe_write_all(h_out, resp.view_of()) {
+            Result.Ok(_) => {},
+            Result.Err(_) => break,
+        }
+    }
+
+    worker_shutdown_cleanup(mut state)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.mem.Arena, Kernel32Io, Kernel32Worker } {
+        let (cfg, self_test) = resolve_default_config()
+        if self_test {
+            run_self_test_e2e(cfg)
+        } else {
+            run_pipe_server(cfg)
+        }
+    }
+}

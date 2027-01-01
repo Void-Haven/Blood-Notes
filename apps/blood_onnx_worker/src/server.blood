@@ -1,0 +1,450 @@
+/// Lazy-loaded ONNX worker server state, Win32 watchdog/memory helpers, and BNOX v1 dispatcher.
+///
+/// Models are never loaded at startup; each engine (PP-OCRv6, Kokoro v1.0 TTS, Moonshine STT)
+/// is initialized lazily on the first matching request and released cleanly on shutdown.
+namespace blood_onnx_worker
+
+const WAIT_TIMEOUT_MS: u32 = 258u32
+const PROCESS_SYNCHRONIZE: u32 = 0x00100000u32
+const PMC_EX_SIZE_BYTES: u32 = 80u32
+const PMC_EX_PRIVATE_USAGE_OFFSET: u64 = 72u64
+
+/// Configuration for the ephemeral ONNX worker process.
+pub struct WorkerConfig {
+    pub ort_dll: str,
+    pub ppocr_dir: str,
+    pub kokoro_model: str,
+    pub kokoro_voices: str,
+    pub moonshine_dir: str,
+    pub idle_timeout_sec: u64,
+    pub parent_pid: u32,
+}
+
+/// Mutable worker state holding lazy-initialized ONNX Runtime sessions.
+pub struct WorkerState {
+    pub config: WorkerConfig,
+    pub last_activity_ms: u64,
+    pub ppocr_loaded: bool,
+    pub ppocr_engine: Option<blood_win_onnx.PpocrEngine>,
+    pub kokoro_loaded: bool,
+    pub kokoro_rt: Option<blood_win_onnx.OrtRuntime>,
+    pub kokoro_env: u64,
+    pub kokoro_mem_info: u64,
+    pub kokoro_session: u64,
+    pub kokoro_voice: Option<blood_win_onnx.VoiceNpy>,
+    pub kokoro_voice_name: str,
+    pub moonshine_loaded: bool,
+    pub moonshine_session: Option<blood_win_onnx.MoonshineSttSession>,
+    pub shutdown_requested: bool,
+    pub parent_process_handle: u64,
+}
+
+extern service Kernel32Worker {
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> u64 = "OpenProcess"
+    fn WaitForSingleObject(h_handle: u64, dw_milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn CloseHandle(h_object: u64) -> i32 = "CloseHandle"
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    fn K32GetProcessMemoryInfo(process: u64, @ptr mut counters: [u8], cb: u32) -> i32 = "K32GetProcessMemoryInfo"
+}
+
+/// Returns `true` when `now_ms - last_activity_ms >= idle_timeout_sec * 1000`.
+pub fn is_idle_expired(last_activity_ms: u64, now_ms: u64, idle_timeout_sec: u64) -> bool {
+    if idle_timeout_sec == 0u64 {
+        return false
+    }
+    if now_ms < last_activity_ms {
+        return false
+    }
+    (now_ms - last_activity_ms) >= (idle_timeout_sec * 1000u64)
+}
+
+/// Open a `SYNCHRONIZE` handle to the parent process for exit watchdog checks.
+pub fn open_parent_watchdog(parent_pid: u32) -> u64 needs { Kernel32Worker } {
+    if parent_pid == 0u32 {
+        return 0u64
+    }
+    Kernel32Worker.OpenProcess(PROCESS_SYNCHRONIZE, 0i32, parent_pid)
+}
+
+/// Returns `true` while the parent process handle is still alive (`WAIT_TIMEOUT`).
+pub fn is_parent_alive(handle: u64) -> bool needs { Kernel32Worker } {
+    if handle == 0u64 {
+        return true
+    }
+    let wait_res = Kernel32Worker.WaitForSingleObject(handle, 0u32)
+    wait_res == WAIT_TIMEOUT_MS
+}
+
+priv fn read_u64_le(buf: [u8], offset: u64) -> u64 {
+    let b0 = buf[offset].to_u64()
+    let b1 = buf[offset + 1u64].to_u64() << 8u64
+    let b2 = buf[offset + 2u64].to_u64() << 16u64
+    let b3 = buf[offset + 3u64].to_u64() << 24u64
+    let b4 = buf[offset + 4u64].to_u64() << 32u64
+    let b5 = buf[offset + 5u64].to_u64() << 40u64
+    let b6 = buf[offset + 6u64].to_u64() << 48u64
+    let b7 = buf[offset + 7u64].to_u64() << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+/// Query current process `PrivateUsage` bytes via `K32GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX`).
+pub fn query_private_usage_bytes() -> u64 needs { Kernel32Worker } {
+    let counters: Vec<u8> = Vec.with_capacity<u8>(PMC_EX_SIZE_BYTES.to_u64())
+    let i: u64 = 0u64
+    while i < PMC_EX_SIZE_BYTES.to_u64() {
+        counters.push(0u8)
+        i = i + 1u64
+    }
+    // Set `cb` field (offset 0, u32 LE) = 80.
+    counters[0u64] = 80u8
+    let proc = Kernel32Worker.GetCurrentProcess()
+    let ok = Kernel32Worker.K32GetProcessMemoryInfo(proc, mut counters.items.slice_mut(0u64, PMC_EX_SIZE_BYTES.to_u64()), PMC_EX_SIZE_BYTES)
+    if ok == 0i32 {
+        return 0u64
+    }
+    read_u64_le(counters.view_of(), PMC_EX_PRIVATE_USAGE_OFFSET)
+}
+
+/// Initialize `WorkerState` with no ONNX models loaded (strict lazy init).
+pub fn worker_init(config: WorkerConfig) -> WorkerState needs { Kernel32Worker } {
+    let now = Kernel32Worker.GetTickCount64()
+    let parent_handle = open_parent_watchdog(config.parent_pid)
+    WorkerState {
+        config: config,
+        last_activity_ms: now,
+        ppocr_loaded: false,
+        ppocr_engine: Option.None,
+        kokoro_loaded: false,
+        kokoro_rt: Option.None,
+        kokoro_env: 0u64,
+        kokoro_mem_info: 0u64,
+        kokoro_session: 0u64,
+        kokoro_voice: Option.None,
+        kokoro_voice_name: "",
+        moonshine_loaded: false,
+        moonshine_session: Option.None,
+        shutdown_requested: false,
+        parent_process_handle: parent_handle,
+    }
+}
+
+/// Release any lazily loaded ONNX/PP-OCRv6/Kokoro/Moonshine handles and close the parent watchdog handle.
+pub fn worker_shutdown_cleanup(mut state: WorkerState) needs { std.Unsafe, blood_win_onnx.OrtVtbl, Kernel32Worker } {
+    match state.ppocr_engine {
+        Option.Some(eng) => {
+            blood_win_onnx.ppocr_release_engine(eng)
+            state.ppocr_engine = Option.None
+            state.ppocr_loaded = false
+        },
+        Option.None => {},
+    }
+
+    match state.kokoro_rt {
+        Option.Some(rt) => {
+            if state.kokoro_mem_info != 0u64 {
+                blood_win_onnx.ort_release_memory_info(rt, state.kokoro_mem_info)
+                state.kokoro_mem_info = 0u64
+            }
+            if state.kokoro_session != 0u64 {
+                blood_win_onnx.ort_release_session(rt, state.kokoro_session)
+                state.kokoro_session = 0u64
+            }
+            if state.kokoro_env != 0u64 {
+                blood_win_onnx.ort_release_env(rt, state.kokoro_env)
+                state.kokoro_env = 0u64
+            }
+            state.kokoro_rt = Option.None
+            state.kokoro_voice = Option.None
+            state.kokoro_loaded = false
+        },
+        Option.None => {},
+    }
+
+    match state.moonshine_session {
+        Option.Some(sess) => {
+            blood_win_onnx.moonshine_close_session(sess)
+            state.moonshine_session = Option.None
+            state.moonshine_loaded = false
+        },
+        Option.None => {},
+    }
+
+    if state.parent_process_handle != 0u64 {
+        Kernel32Worker.CloseHandle(state.parent_process_handle)
+        state.parent_process_handle = 0u64
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.len() == 0u64 {
+        return name.clone()
+    }
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        return "${dir}${name}"
+    }
+    "${dir}/${name}"
+}
+
+priv fn ensure_ppocr_loaded(mut state: WorkerState) -> Result<(), u16> needs { std.Unsafe, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl, std.sys.Fs } {
+    if state.ppocr_loaded {
+        return Result.Ok(())
+    }
+    if state.config.ppocr_dir.len() == 0u64 {
+        return Result.Err(STATUS_MODEL_MISSING)
+    }
+    let det_path = join_path(state.config.ppocr_dir, "det_model.onnx")
+    let rec_path = join_path(state.config.ppocr_dir, "rec_model.onnx")
+    let dict_path_a = join_path(state.config.ppocr_dir, "dict.yaml")
+    let dict_path_b = join_path(state.config.ppocr_dir, "ppocrv6_dict.yaml")
+    let dict_path = if blood_win_onnx.file_exists(dict_path_a) {
+        dict_path_a
+    } else {
+        dict_path_b
+    }
+    if !blood_win_onnx.file_exists(det_path) || !blood_win_onnx.file_exists(rec_path) || !blood_win_onnx.file_exists(dict_path) {
+        return Result.Err(STATUS_MODEL_MISSING)
+    }
+    let rt = match blood_win_onnx.ort_load_explicit(state.config.ort_dll) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+    }
+    let eng = match blood_win_onnx.ppocr_create_engine(
+        move rt,
+        det_path,
+        rec_path,
+        dict_path,
+        blood_win_onnx.DET_BUCKET_SMALL,
+        "en",
+    ) {
+        Result.Ok(e) => e,
+        Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+    }
+    state.ppocr_engine = Option.Some(eng)
+    state.ppocr_loaded = true
+    Result.Ok(())
+}
+
+priv fn ensure_kokoro_loaded(mut state: WorkerState, voice_name: str) -> Result<(), u16> needs { std.Unsafe, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl, blood_win_onnx.Kernel32File } {
+    if state.kokoro_loaded {
+        if voice_name.len() > 0u64 && voice_name != state.kokoro_voice_name {
+            match blood_win_onnx.load_kokoro_voice(state.config.kokoro_voices, voice_name) {
+                Result.Ok(v) => {
+                    state.kokoro_voice = Option.Some(v)
+                    state.kokoro_voice_name = voice_name.clone()
+                },
+                Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+            }
+        }
+        return Result.Ok(())
+    }
+    if state.config.kokoro_model.len() == 0u64 || state.config.kokoro_voices.len() == 0u64 {
+        return Result.Err(STATUS_MODEL_MISSING)
+    }
+    if !blood_win_onnx.file_exists(state.config.kokoro_model) || !blood_win_onnx.file_exists(state.config.kokoro_voices) {
+        return Result.Err(STATUS_MODEL_MISSING)
+    }
+    let target_voice = if voice_name.len() > 0u64 { voice_name.clone() } else { "af_heart" }
+    let voice = match blood_win_onnx.load_kokoro_voice(state.config.kokoro_voices, target_voice) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+    }
+    let rt = match blood_win_onnx.ort_load_explicit(state.config.ort_dll) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+    }
+    let env = match blood_win_onnx.ort_create_env(rt, blood_win_onnx.ORT_LOGGING_LEVEL_WARNING, "blood-kokoro-worker") {
+        Result.Ok(e) => e,
+        Result.Err(_) => return Result.Err(STATUS_RUNTIME_ERROR),
+    }
+    let opts = match blood_win_onnx.ort_create_session_options_default(rt) {
+        Result.Ok(o) => o,
+        Result.Err(_) => {
+            blood_win_onnx.ort_release_env(rt, env)
+            return Result.Err(STATUS_RUNTIME_ERROR)
+        },
+    }
+    let session = match blood_win_onnx.ort_create_session(rt, env, state.config.kokoro_model, opts) {
+        Result.Ok(s) => s,
+        Result.Err(_) => {
+            blood_win_onnx.ort_release_session_options(rt, opts)
+            blood_win_onnx.ort_release_env(rt, env)
+            return Result.Err(STATUS_RUNTIME_ERROR)
+        },
+    }
+    blood_win_onnx.ort_release_session_options(rt, opts)
+    let mem_info = match blood_win_onnx.ort_create_cpu_memory_info(rt, blood_win_onnx.ORT_DEVICE_ALLOCATOR, blood_win_onnx.ORT_MEM_TYPE_DEFAULT) {
+        Result.Ok(m) => m,
+        Result.Err(_) => {
+            blood_win_onnx.ort_release_session(rt, session)
+            blood_win_onnx.ort_release_env(rt, env)
+            return Result.Err(STATUS_RUNTIME_ERROR)
+        },
+    }
+    state.kokoro_rt = Option.Some(rt)
+    state.kokoro_env = env
+    state.kokoro_session = session
+    state.kokoro_mem_info = mem_info
+    state.kokoro_voice = Option.Some(voice)
+    state.kokoro_voice_name = target_voice
+    state.kokoro_loaded = true
+    Result.Ok(())
+}
+
+priv fn ensure_moonshine_loaded(mut state: WorkerState) -> Result<(), u16> needs { std.Unsafe, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl } {
+    if state.moonshine_loaded {
+        return Result.Ok(())
+    }
+    if !blood_win_onnx.moonshine_is_available(state.config.moonshine_dir) {
+        return Result.Err(STATUS_MODEL_MISSING)
+    }
+    let rt = match blood_win_onnx.ort_load_explicit(state.config.ort_dll) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return Result.Err(STATUS_MODEL_MISSING),
+    }
+    match blood_win_onnx.moonshine_create_session(move rt, state.config.moonshine_dir) {
+        Result.Ok(sess) => {
+            state.moonshine_session = Option.Some(sess)
+            state.moonshine_loaded = true
+            Result.Ok(())
+        },
+        Result.Err(_) => Result.Err(STATUS_MODEL_MISSING),
+    }
+}
+
+priv fn encode_bnox_frame(req_id: u32, _op: u16, status: u16, payload: [u8]) -> Vec<u8> {
+    encode_frame(status, req_id, payload)
+}
+
+/// Dispatch a single decoded BNOX v1 request frame and return the encoded response frame bytes.
+pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8> needs { std.Unsafe, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl, blood_win_onnx.Kernel32File, std.sys.Fs, std.mem.Arena } {
+    state.last_activity_ms = Kernel32Worker.GetTickCount64()
+    let req_id = frame.header.req_id
+
+    if frame.header.code == OP_PING {
+        return encode_bnox_frame(req_id, OP_PING, STATUS_OK, std.bytes.of_str("PONG").view_of())
+    }
+
+    if frame.header.code == OP_SHUTDOWN {
+        state.shutdown_requested = true
+        let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+        return encode_bnox_frame(req_id, OP_SHUTDOWN, STATUS_OK, empty.view_of())
+    }
+
+    if frame.header.code == OP_OCR_BGRA {
+        match ensure_ppocr_loaded(state) {
+            Result.Ok(()) => {},
+            Result.Err(st) => {
+                let msg = std.bytes.of_str("PP-OCRv6 model missing")
+                return encode_bnox_frame(req_id, OP_OCR_BGRA, st, msg.view_of())
+            },
+        }
+        let req = match decode_ocr_request(frame.payload.view_of()) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                let msg = std.bytes.of_str(e)
+                return encode_bnox_frame(req_id, OP_OCR_BGRA, STATUS_BAD_REQUEST, msg.view_of())
+            },
+        }
+        match state.ppocr_engine {
+            Option.Some(eng) => {
+                match blood_win_onnx.ocr_bgra_buffer(eng, req.bgra.view_of(), req.width, req.height, req.stride) {
+                    Result.Ok(res) => {
+                        let json_bytes = encode_ocr_response_json(res.text, res.lang_hint, res.foreign, res.elapsed_ms)
+                        return encode_bnox_frame(req_id, OP_OCR_BGRA, STATUS_OK, json_bytes.view_of())
+                    },
+                    Result.Err(e) => {
+                        let msg = std.bytes.of_str(e)
+                        return encode_bnox_frame(req_id, OP_OCR_BGRA, STATUS_RUNTIME_ERROR, msg.view_of())
+                    },
+                }
+            },
+            Option.None => {
+                let msg = std.bytes.of_str("PP-OCRv6 engine not loaded")
+                return encode_bnox_frame(req_id, OP_OCR_BGRA, STATUS_MODEL_MISSING, msg.view_of())
+            },
+        }
+    }
+
+    if frame.header.code == OP_TTS_SPEAK {
+        let req = match parse_tts_request_json(frame.payload.view_of()) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                let msg = std.bytes.of_str(e)
+                return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_BAD_REQUEST, msg.view_of())
+            },
+        }
+        match ensure_kokoro_loaded(state, req.voice) {
+            Result.Ok(()) => {},
+            Result.Err(st) => {
+                let msg = std.bytes.of_str("Kokoro model missing")
+                return encode_bnox_frame(req_id, OP_TTS_SPEAK, st, msg.view_of())
+            },
+        }
+        match state.kokoro_rt {
+            Option.Some(rt) => {
+                match state.kokoro_voice {
+                    Option.Some(voice) => {
+                        match blood_win_onnx.kokoro_synthesize_text(rt, state.kokoro_session, state.kokoro_mem_info, req.text, voice, req.speed) {
+                            Result.Ok(samples) => {
+                                let pcm16 = blood_win_onnx.f32_to_pcm16le(samples.view_of())
+                                let resp = encode_tts_response(24000u32, pcm16.view_of())
+                                return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_OK, resp.view_of())
+                            },
+                            Result.Err(e) => {
+                                let msg = std.bytes.of_str(e)
+                                return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_RUNTIME_ERROR, msg.view_of())
+                            },
+                        }
+                    },
+                    Option.None => {
+                        let msg = std.bytes.of_str("Kokoro voice not loaded")
+                        return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_MODEL_MISSING, msg.view_of())
+                    },
+                }
+            },
+            Option.None => {
+                let msg = std.bytes.of_str("Kokoro runtime not loaded")
+                return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_MODEL_MISSING, msg.view_of())
+            },
+        }
+    }
+
+    if frame.header.code == OP_STT_PCM16 {
+        let req = match decode_stt_request(frame.payload.view_of()) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                let msg = std.bytes.of_str(e)
+                return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_BAD_REQUEST, msg.view_of())
+            },
+        }
+        match ensure_moonshine_loaded(state) {
+            Result.Ok(()) => {},
+            Result.Err(st) => {
+                let msg = std.bytes.of_str("Moonshine model missing")
+                return encode_bnox_frame(req_id, OP_STT_PCM16, st, msg.view_of())
+            },
+        }
+        match state.moonshine_session {
+            Option.Some(sess) => {
+                match blood_win_onnx.moonshine_transcribe_pcm16(sess, req.pcm16le.view_of()) {
+                    Result.Ok(text) => {
+                        let body = std.bytes.of_str(text)
+                        return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_OK, body.view_of())
+                    },
+                    Result.Err(e) => {
+                        let msg = std.bytes.of_str("Moonshine transcription failed")
+                        return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_RUNTIME_ERROR, msg.view_of())
+                    },
+                }
+            },
+            Option.None => {
+                let msg = std.bytes.of_str("Moonshine session not loaded")
+                return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_MODEL_MISSING, msg.view_of())
+            },
+        }
+    }
+
+    let msg = std.bytes.of_str("unknown BNOX op")
+    encode_bnox_frame(req_id, frame.header.code, STATUS_BAD_REQUEST, msg.view_of())
+}
