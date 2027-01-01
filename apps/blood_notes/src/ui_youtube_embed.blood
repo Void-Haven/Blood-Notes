@@ -1,0 +1,363 @@
+namespace blood_notes
+
+pub const YT_CARD_DEFAULT_W: f64 = 560.0
+pub const YT_CARD_DEFAULT_H: f64 = 348.0
+pub const YT_CARD_BAR_H: i32 = 33i32
+
+// ---- Pure-Blood YouTube Card Controls Hit-Test ----
+
+pub enum YouTubeCardHit {
+    None
+    PlayStop
+    Full
+    OpenBrowser
+    VideoArea
+}
+
+pub struct YouTubeCardControls {
+    pub card_rect: ChromeRect
+    pub video_rect: ChromeRect
+    pub bar_rect: ChromeRect
+    pub play_btn: ChromeRect
+    pub full_btn: ChromeRect
+    pub open_btn: ChromeRect
+}
+
+pub fn compute_youtube_card_controls(card_rect: ChromeRect) -> YouTubeCardControls {
+    let bar_h = if card_rect.h > YT_CARD_BAR_H * 2i32 { YT_CARD_BAR_H } else { card_rect.h / 3i32 }
+    let vid_h = if card_rect.h > bar_h { card_rect.h - bar_h } else { 0i32 }
+    let video_rect = ChromeRect { x: card_rect.x, y: card_rect.y, w: card_rect.w, h: vid_h }
+    let bar_rect = ChromeRect { x: card_rect.x, y: card_rect.y + vid_h, w: card_rect.w, h: bar_h }
+    let by = bar_rect.y + 4i32
+    let bh = if bar_h > 8i32 { bar_h - 8i32 } else { bar_h }
+    let bx = bar_rect.x + 8i32
+    let play_btn = ChromeRect { x: bx, y: by, w: 66i32, h: bh }
+    let full_btn = ChromeRect { x: bx + 74i32, y: by, w: 58i32, h: bh }
+    let open_btn = ChromeRect { x: bar_rect.x + bar_rect.w - 88i32, y: by, w: 64i32, h: bh }
+    YouTubeCardControls {
+        card_rect: card_rect,
+        video_rect: video_rect,
+        bar_rect: bar_rect,
+        play_btn: play_btn,
+        full_btn: full_btn,
+        open_btn: open_btn,
+    }
+}
+
+pub fn hit_test_youtube_card_controls(ctrl: YouTubeCardControls, mx: i32, my: i32) -> YouTubeCardHit {
+    if rect_hit(ctrl.play_btn, mx, my) {
+        return YouTubeCardHit.PlayStop
+    }
+    if rect_hit(ctrl.full_btn, mx, my) {
+        return YouTubeCardHit.Full
+    }
+    if rect_hit(ctrl.open_btn, mx, my) {
+        return YouTubeCardHit.OpenBrowser
+    }
+    if rect_hit(ctrl.video_rect, mx, my) {
+        return YouTubeCardHit.VideoArea
+    }
+    YouTubeCardHit.None
+}
+
+// ---- Viewport Clip Helper ----
+
+priv fn yt_clip_rect_to_vp(r: ChromeRect, vp: ChromeRect) -> (i32, i32, i32, i32, bool) {
+    let x0 = if r.x > vp.x { r.x } else { vp.x }
+    let y0 = if r.y > vp.y { r.y } else { vp.y }
+    let rx1 = r.x + r.w
+    let vx1 = vp.x + vp.w
+    let ry1 = r.y + r.h
+    let vy1 = vp.y + vp.h
+    let x1 = if rx1 < vx1 { rx1 } else { vx1 }
+    let y1 = if ry1 < vy1 { ry1 } else { vy1 }
+    let w = x1 - x0
+    let h = y1 - y0
+    if w <= 12i32 || h <= 12i32 {
+        return (0i32, 0i32, 0i32, 0i32, false)
+    }
+    (x0, y0, w, h, true)
+}
+
+// ---- Embed YouTube URL into Active Canvas ----
+
+pub fn ui_embed_youtube_url(hwnd: u64, mut ui: RuntimeUiState, raw_url: str) -> bool needs {
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    std.Unsafe
+} {
+    match vitae_doc.parse_youtube_url(raw_url) {
+        .None => return false
+        .Some(info) => {
+            let (vw, vh) = ui_canvas_vp_dims(ui)
+            let cx = ui.canvas_board.camera.cam_x + (vw - YT_CARD_DEFAULT_W) * 0.5 / (if ui.canvas_board.camera.zoom > 0.05 { ui.canvas_board.camera.zoom } else { 1.0 })
+            let cy = ui.canvas_board.camera.cam_y + (vh - YT_CARD_DEFAULT_H) * 0.5 / (if ui.canvas_board.camera.zoom > 0.05 { ui.canvas_board.camera.zoom } else { 1.0 })
+            let default_title = "YouTube (${info.video_id})"
+            let default_author = if hwnd != 0u64 { "Loading title..." } else { "YouTube" }
+            let card_id = vitae_doc.canvas_add_youtube_card(
+                mut ui.canvas_board,
+                cx,
+                cy,
+                info,
+                default_title,
+                default_author,
+            )
+            // Ensure card is selected & visible
+            ui.selected_card_id = card_id.clone()
+            ui.editing_card_id = ""
+            if ui_has_active_tab(ui) {
+                ui.app.tabs[ui.app.active_tab].dirty = true
+            }
+            ui_show_toast(mut ui, "YouTube Embedded", info.canonical_url.clone())
+
+            // Non-blocking background oEmbed & thumbnail fetch ONLY when attached to a live window
+            if hwnd != 0u64 {
+                let assets_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+                    .Some(v) => "${v}\\BloodNotes\\assets\\youtube"
+                    .None => "assets\\youtube"
+                }
+                let _ = blood_win_storage.ensure_dir_all(assets_dir.clone())
+                let job = blood_win_webview.youtube_fetch_spawn_bg(info.video_id.clone(), assets_dir)
+                if job != 0u64 {
+                    ui.yt_pending_card_ids.push(card_id)
+                    ui.yt_pending_handles.push(job)
+                }
+            }
+            return true
+        }
+    }
+}
+
+// ---- Poll Pending Background YouTube Metadata Fetches ----
+
+pub fn ui_poll_youtube_fetches(mut ui: RuntimeUiState) -> bool needs {
+    blood_win_webview.YtWinHttp,
+    blood_win_text.WicExifWinApi, blood_win_text.WicExifComVtbl,
+    blood_win_text.GfxWinApi, blood_win_text.GfxComVtbl,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    std.Unsafe
+} {
+    let n = ui.yt_pending_handles.len()
+    if n == 0u64 {
+        return false
+    }
+    let keep_ids: Vec<str> = Vec.new<str>()
+    let keep_handles: Vec<u64> = Vec.new<u64>()
+    let changed = false
+    let i: u64 = 0u64
+    while i < n {
+        let h = ui.yt_pending_handles[i]
+        let cid = if i < ui.yt_pending_card_ids.len() { ui.yt_pending_card_ids[i].clone() } else { "" }
+        if h == 0u64 {
+            i += 1u64
+            continue
+        }
+        match blood_win_webview.youtube_fetch_poll(h) {
+            .None => {
+                keep_ids.push(cid)
+                keep_handles.push(h)
+            }
+            .Some(meta) => {
+                if meta.ok && cid != "" {
+                    let _ = vitae_doc.canvas_update_youtube_metadata(
+                        mut ui.canvas_board,
+                        cid,
+                        meta.title,
+                        meta.author,
+                        meta.thumb_path.clone(),
+                    )
+                    if meta.thumb_path != "" {
+                        let dec = blood_win_text.wic_decode_file_bgra(meta.thumb_path.clone())
+                        if dec.ok && dec.width > 0u32 && dec.height > 0u32 && dec.bgra.len() > 0u64 {
+                            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, meta.thumb_path, dec.width.to_i32(), dec.height.to_i32(), dec.bgra)
+                        }
+                    }
+                    changed = true
+                }
+                blood_win_webview.youtube_fetch_free(h)
+            }
+        }
+        i += 1u64
+    }
+    ui.yt_pending_card_ids = keep_ids
+    ui.yt_pending_handles = keep_handles
+    changed
+}
+
+// ---- Single Active WebView2 Player Lifecycle ----
+
+pub fn ui_stop_youtube_player(mut ui: RuntimeUiState) needs {
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, std.Unsafe
+} {
+    if ui.active_yt_handle != 0u64 {
+        blood_win_webview.webview2_destroy(ui.active_yt_handle)
+        ui.active_yt_handle = 0u64
+    }
+    ui.active_yt_card_id = ""
+    ui.yt_fullscreen = false
+}
+
+pub fn ui_play_youtube_card(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) needs {
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_com.CallbackApi,
+    BnActionWin32, std.Unsafe
+} {
+    if card_idx >= ui.canvas_board.cards.len() {
+        return
+    }
+    if !vitae_doc.canvas_card_is_youtube(ui.canvas_board.cards[card_idx]) {
+        return
+    }
+    let cid = ui.canvas_board.cards[card_idx].id.clone()
+    let vid = ui.canvas_board.cards[card_idx].youtube_id.clone()
+    let url = ui.canvas_board.cards[card_idx].youtube_url.clone()
+    let title = ui.canvas_board.cards[card_idx].title.clone()
+    let start_sec = ui.canvas_board.cards[card_idx].youtube_start_sec
+
+    // Strictly 1 active player: stop any playing local MP4 or previous YouTube WebView2
+    ui_close_active_video(mut ui)
+    ui_stop_youtube_player(mut ui)
+
+    if hwnd == 0u64 || vid == "" {
+        action_open_external_uri(hwnd, url)
+        ui_show_toast(mut ui, "Opened in Browser", title)
+        return
+    }
+
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[card_idx].x, ui.canvas_board.cards[card_idx].y, vp.x.to_f64(), vp.y.to_f64())
+    let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[card_idx].x + ui.canvas_board.cards[card_idx].w, ui.canvas_board.cards[card_idx].y + ui.canvas_board.cards[card_idx].h, vp.x.to_f64(), vp.y.to_f64())
+    let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+    let ctrl = compute_youtube_card_controls(cr)
+    let (cx, cy, cw, ch, vis) = yt_clip_rect_to_vp(ctrl.video_rect, vp)
+    let vx = if vis { cx } else { 0i32 }
+    let vy = if vis { cy } else { 0i32 }
+    let vw = if vis { cw } else { 320i32 }
+    let vh = if vis { ch } else { 180i32 }
+
+    match blood_win_webview.webview2_create_youtube_host(hwnd, vx, vy, vw, vh, vid, start_sec) {
+        .Ok(h) => {
+            ui.active_yt_handle = h
+            ui.active_yt_card_id = cid
+            ui.yt_fullscreen = false
+            ui_show_toast(mut ui, "Playing YouTube", title)
+        }
+        .Err(msg) => {
+            action_open_external_uri(hwnd, url)
+            ui_show_toast(mut ui, "Opened in Browser", msg)
+        }
+    }
+}
+
+pub fn ui_sync_youtube_webview_bounds(mut ui: RuntimeUiState) needs {
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, std.Unsafe
+} {
+    if ui.active_yt_handle == 0u64 || ui.active_yt_card_id == "" {
+        return
+    }
+    if !ui_active_tab_is_canvas(ui) || ui.settings_open {
+        blood_win_webview.webview2_set_bounds(ui.active_yt_handle, 0i32, 0i32, 1i32, 1i32, false)
+        return
+    }
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    if ui.yt_fullscreen {
+        let top_h = layout.toolbar.y + layout.toolbar.h
+        let fh = if ui.client_h > top_h { ui.client_h - top_h } else { 1i32 }
+        blood_win_webview.webview2_set_bounds(ui.active_yt_handle, 0i32, top_h, ui.client_w, fh, true)
+        return
+    }
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.active_yt_card_id) {
+        .None => {
+            ui_stop_youtube_player(mut ui)
+        }
+        .Some(ci) => {
+            let vp = ui_canvas_viewport_rect(layout, ui)
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[ci].x, ui.canvas_board.cards[ci].y, vp.x.to_f64(), vp.y.to_f64())
+            let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[ci].x + ui.canvas_board.cards[ci].w, ui.canvas_board.cards[ci].y + ui.canvas_board.cards[ci].h, vp.x.to_f64(), vp.y.to_f64())
+            let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+            let ctrl = compute_youtube_card_controls(cr)
+            let (cx, cy, cw, ch, vis) = yt_clip_rect_to_vp(ctrl.video_rect, vp)
+            blood_win_webview.webview2_set_bounds(ui.active_yt_handle, cx, cy, cw, ch, vis)
+        }
+    }
+}
+
+pub fn ui_handle_youtube_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, my: i32) -> bool needs {
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_com.CallbackApi,
+    BnActionWin32, std.Unsafe
+} {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if !rect_hit(vp, mx, my) || ui.ink_ribbon_open || ui.active_flow_tool != FlowRibbonTool.Select {
+        return false
+    }
+    let n = ui.canvas_board.cards.len()
+    let k: u64 = 0u64
+    while k < n {
+        let ci = n - 1u64 - k
+        if vitae_doc.canvas_card_is_youtube(ui.canvas_board.cards[ci]) {
+            let cid = ui.canvas_board.cards[ci].id.clone()
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[ci].x, ui.canvas_board.cards[ci].y, vp.x.to_f64(), vp.y.to_f64())
+            let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.canvas_board.cards[ci].x + ui.canvas_board.cards[ci].w, ui.canvas_board.cards[ci].y + ui.canvas_board.cards[ci].h, vp.x.to_f64(), vp.y.to_f64())
+            let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+            if rect_hit(cr, mx, my) {
+                // Allow normal canvas drag/delete on top 26px header and resize on bottom-right 20x20 grip
+                if my < cr.y + 26i32 {
+                    return false
+                }
+                if mx >= cr.x + cr.w - 20i32 && my >= cr.y + cr.h - 20i32 {
+                    return false
+                }
+                let ctrl = compute_youtube_card_controls(cr)
+                match hit_test_youtube_card_controls(ctrl, mx, my) {
+                    .PlayStop => {
+                        ui.selected_card_id = cid.clone()
+                        if ui.active_yt_card_id == cid && ui.active_yt_handle != 0u64 {
+                            ui_stop_youtube_player(mut ui)
+                            ui.app.status_message = "YouTube stopped"
+                        } else {
+                            ui_play_youtube_card(hwnd, mut ui, ci)
+                        }
+                        return true
+                    }
+                    .Full => {
+                        ui.selected_card_id = cid.clone()
+                        if ui.active_yt_card_id != cid || ui.active_yt_handle == 0u64 {
+                            ui_play_youtube_card(hwnd, mut ui, ci)
+                        }
+                        if ui.active_yt_handle != 0u64 {
+                            ui.yt_fullscreen = !ui.yt_fullscreen
+                            ui_sync_youtube_webview_bounds(mut ui)
+                        }
+                        return true
+                    }
+                    .OpenBrowser => {
+                        ui.selected_card_id = cid
+                        action_open_external_uri(hwnd, ui.canvas_board.cards[ci].youtube_url.clone())
+                        return true
+                    }
+                    .VideoArea => {
+                        ui.selected_card_id = cid.clone()
+                        let ptx = ctrl.video_rect.x + (ctrl.video_rect.w - 120i32) / 2i32
+                        let pty = ctrl.video_rect.y + (ctrl.video_rect.h - 72i32) / 2i32
+                        let play_hit = ChromeRect { x: ptx, y: pty, w: 120i32, h: 72i32 }
+                        if rect_hit(play_hit, mx, my) && (ui.active_yt_card_id != cid || ui.active_yt_handle == 0u64) {
+                            ui_play_youtube_card(hwnd, mut ui, ci)
+                            return true
+                        }
+                        return false
+                    }
+                    .None => return false
+                }
+            }
+        }
+        k += 1u64
+    }
+    false
+}

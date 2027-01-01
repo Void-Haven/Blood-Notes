@@ -26,7 +26,7 @@ pub struct YouTubeFetchedMeta {
     pub error: str
 }
 
-extern service YtWinHttp {
+pub extern service YtWinHttp {
     fn WinHttpOpen(user_agent: u64, access_type: u32, proxy: u64, proxy_bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
     fn WinHttpSetTimeouts(h: u64, resolve_ms: i32, connect_ms: i32, send_ms: i32, recv_ms: i32) -> i32 = "WinHttpSetTimeouts"
     fn WinHttpConnect(h_session: u64, server: u64, port: u16, reserved: u32) -> u64 = "WinHttpConnect"
@@ -44,7 +44,7 @@ extern service YtWinHttp {
     fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
 }
 
-extern service YtSym {
+pub extern service YtSym {
     @c_symbol("yt_fetch_thread_proc") fn thread_proc() -> std.ffi.CFn<fn(u64) -> u32>
 }
 

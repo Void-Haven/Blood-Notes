@@ -16,6 +16,7 @@ priv fn map_keyboard_shortcut(vk: u64, ctrl: bool, shift: bool) -> i32 {
         if vk == BN_VK_I { return BN_ACTION_GLOBAL_INSIGHT }
         if vk == BN_VK_T { return BN_ACTION_TOGGLE_THEME }
         if vk == BN_VK_E { return BN_ACTION_EXPORT_MD }
+        if vk == 0x59u64 { return ACTION_EMBED_YOUTUBE.to_i32() }
         return BN_ACTION_NONE
     }
     if vk == BN_VK_A { return BN_ACTION_SELECT_ALL }
@@ -40,6 +41,9 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_com.CallbackApi,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -91,6 +95,8 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
             action_dispatch(hwnd, mut ui, ACTION_TOGGLE_THEME)
         } else if action == BN_ACTION_EXPORT_MD {
             action_dispatch(hwnd, mut ui, ACTION_EXPORT_MD)
+        } else if action == ACTION_EMBED_YOUTUBE.to_i32() {
+            action_dispatch(hwnd, mut ui, ACTION_EMBED_YOUTUBE)
         } else if action == BN_ACTION_GLOBAL_SEARCH {
             action_dispatch(hwnd, mut ui, ACTION_SCREENSHOT)
         } else if action == BN_ACTION_GLOBAL_OPEN {
@@ -138,6 +144,9 @@ priv fn dispatch_hotkey_event(hwnd: u64, mut ui: RuntimeUiState, hk_id: u64) nee
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_com.CallbackApi,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -161,6 +170,9 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
     blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_com.CallbackApi,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -202,7 +214,9 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
         } else if kind == BN_EV_LBUTTONDOWN {
             let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
             let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
-            if ui.fullscreen_card_id == "" && ui_handle_video_card_click(hwnd, mut ui, mx, my) {
+            if ui.fullscreen_card_id == "" && ui_handle_youtube_card_click(hwnd, mut ui, mx, my) {
+                dirty = true
+            } else if ui.fullscreen_card_id == "" && ui_handle_video_card_click(hwnd, mut ui, mx, my) {
                 dirty = true
             } else {
                 match ui_hit_test_and_click(mut ui, mx, my) {
@@ -238,6 +252,7 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
             }
         } else if kind == BN_EV_MINIMIZED {
             ui_pause_active_video(mut ui)
+            ui_sync_youtube_webview_bounds(mut ui)
             dirty = true
         } else if kind == BN_EV_IME_COMPOSITION {
             let (cx, cy, ok) = ui_active_text_card_caret_screen(ui)
@@ -334,10 +349,18 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
             }
         }
     }
+    if ui_poll_youtube_fetches(mut ui) {
+        dirty = true
+    }
     dirty
 }
 
-priv fn sync_mailbox_render(hwnd: u64, mb: u64, mut gdi: GdiRenderCache, mut ui: RuntimeUiState) needs { BnWin32Ui, BnGdiWin32, BnRibbonGdi, std.Unsafe } {
+priv fn sync_mailbox_render(hwnd: u64, mb: u64, mut gdi: GdiRenderCache, mut ui: RuntimeUiState) needs {
+    BnWin32Ui, BnGdiWin32, BnRibbonGdi,
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl,
+    std.Unsafe
+} {
+    ui_sync_youtube_webview_bounds(mut ui)
     gdi_render_frame(hwnd, mut gdi, mut ui)
     let colors = chrome_colors_for_theme(ui_is_dark(ui))
     mb_wr_u64(mb + BN_MB_OFF_BACK_DC, gdi.mem_dc)
@@ -366,6 +389,9 @@ pub fn run_interactive_gui() -> u8 needs {
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
     blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
+    blood_win_com.CallbackApi,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -431,6 +457,7 @@ pub fn run_interactive_gui() -> u8 needs {
         ui.rec_ctx = 0u64
     }
     ui_close_active_video(mut ui)
+    ui_stop_youtube_player(mut ui)
     if ui.dictation_ctx != 0u64 {
         dictation_stop(ui.dictation_ctx)
         ui.dictation_ctx = 0u64

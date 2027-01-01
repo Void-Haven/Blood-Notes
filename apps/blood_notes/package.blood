@@ -1,6 +1,6 @@
 Package {
     name: "blood_notes",
-    version: "26.0.4",
+    version: "27.1.0",
     entry: "blood_notes.main",
     deps: [
         Dep { name: "vitae_doc" },
@@ -13,6 +13,8 @@ Package {
         Dep { name: "blood_win_onnx", allow_ffi: true },
         Dep { name: "blood_win_media", allow_ffi: true },
         Dep { name: "blood_win_canvas", allow_ffi: true },
+        Dep { name: "blood_win_webview", allow_ffi: true },
+        Dep { name: "blood_win_com", source: .Path { path: "../../vendor/blood-win-kits/blood-win-com" }, allow_ffi: true },
         Dep { name: "blood_win_installer_kit", allow_ffi: true },
     ],
     ffi: Ffi {

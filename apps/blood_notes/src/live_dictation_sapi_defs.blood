@@ -287,6 +287,8 @@ priv fn bn_sapi_command_phrases() -> Vec<str> {
     p.push("stop dictation")
     p.push("start recording")
     p.push("stop recording")
+    p.push("embed youtube")
+    p.push("paste youtube")
     p
 }
 

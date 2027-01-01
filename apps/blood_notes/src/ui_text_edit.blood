@@ -613,6 +613,11 @@ pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
 }
 
 pub fn ui_handle_escape(mut ui: RuntimeUiState) {
+    if ui.yt_fullscreen {
+        ui.yt_fullscreen = false
+        ui.app.status_message = "Returned to canvas"
+        return
+    }
     if ui.fullscreen_card_id != "" {
         ui.fullscreen_card_id = ""
         ui.app.status_message = "Returned to canvas"

@@ -153,6 +153,12 @@ pub struct RuntimeUiState {
     pub last_edit_kind: u32
     pub snip_in_progress: bool
     pub last_snip_end_tick: u64
+    // In-place YouTube WebView2 embeds (Issue #120)
+    pub active_yt_card_id: str
+    pub active_yt_handle: u64
+    pub yt_fullscreen: bool
+    pub yt_pending_card_ids: Vec<str>
+    pub yt_pending_handles: Vec<u64>
 }
 
 pub fn empty_rect() -> ChromeRect {
@@ -267,6 +273,11 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         last_edit_kind: LAST_EDIT_TEXT,
         snip_in_progress: false,
         last_snip_end_tick: 0u64,
+        active_yt_card_id: "",
+        active_yt_handle: 0u64,
+        yt_fullscreen: false,
+        yt_pending_card_ids: Vec.new<str>(),
+        yt_pending_handles: Vec.new<u64>(),
     }
 }
 

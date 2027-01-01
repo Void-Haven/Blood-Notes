@@ -361,6 +361,48 @@ priv fn render_canvas_card_body(
             }
         }
         .VideoClipCard => {
+            if vitae_doc.canvas_card_is_youtube(card) {
+                let ctrl = compute_youtube_card_controls(r)
+                let is_playing = ui.active_yt_card_id == card.id && ui.active_yt_handle != 0u64
+                // Video viewport background (real thumbnail or dark slate placeholder)
+                let empty_px: Vec<u8> = Vec.new<u8>()
+                let cap = if card.title == "" { "YouTube Video" } else { card.title.clone() }
+                if card.youtube_thumb_path != "" {
+                    match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, card.youtube_thumb_path) {
+                        .Some(idx) => {
+                            let ent = ui.image_cache.entries[idx]
+                            draw_image_card_live_gdi(
+                                hdc, cache, ctrl.video_rect, cap,
+                                ent.bgra.view_of(), ent.width, ent.height,
+                                1.0, 0.0, 0.0, colors, is_sel,
+                            )
+                        }
+                        .None => {
+                            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, 0x001E1B18u32, if is_sel { colors.accent } else { 0x003B2F2Fu32 })
+                        }
+                    }
+                } else {
+                    fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, 0x00241A15u32, if is_sel { colors.accent } else { 0x0047362Bu32 })
+                }
+                // Top gradient title bar
+                fill_solid(hdc, r.x + 1i32, r.y + 1i32, r.w - 2i32, 28i32, 0x00100E0Cu32)
+                draw_text_rect(hdc, cache.font_ui, cap, r.x + 10i32, r.y + 6i32, r.w - 28i32, 20i32, 0x00F8FAFCu32, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+                // Centered crimson YouTube Play badge when idle
+                if !is_playing {
+                    let bx = ctrl.video_rect.x + (ctrl.video_rect.w - 68i32) / 2i32
+                    let by = ctrl.video_rect.y + (ctrl.video_rect.h - 44i32) / 2i32
+                    fill_round_box(hdc, bx, by, 68i32, 44i32, 10i32, 0x002020E6u32, 0x003838FFu32)
+                    draw_text_rect(hdc, cache.font_ui, "PLAY", bx, by, 68i32, 44i32, 0x00FFFFFFu32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                }
+                // Bottom control bar (#0F172A)
+                fill_solid(hdc, ctrl.bar_rect.x, ctrl.bar_rect.y, ctrl.bar_rect.w, ctrl.bar_rect.h, 0x002A170Fu32)
+                fill_round_box(hdc, ctrl.play_btn.x, ctrl.play_btn.y, ctrl.play_btn.w, ctrl.play_btn.h, 4i32, if is_playing { 0x002626DCu32 } else { 0x0046281Cu32 }, 0x0064748Bu32)
+                draw_text_rect(hdc, cache.font_ui, if is_playing { "Stop" } else { "Play" }, ctrl.play_btn.x, ctrl.play_btn.y, ctrl.play_btn.w, ctrl.play_btn.h, 0x00F8FAFCu32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                fill_round_box(hdc, ctrl.full_btn.x, ctrl.full_btn.y, ctrl.full_btn.w, ctrl.full_btn.h, 4i32, 0x0033291Eu32, 0x0064748Bu32)
+                draw_text_rect(hdc, cache.font_ui, "Full", ctrl.full_btn.x, ctrl.full_btn.y, ctrl.full_btn.w, ctrl.full_btn.h, 0x00E2E8F0u32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                fill_round_box(hdc, ctrl.open_btn.x, ctrl.open_btn.y, ctrl.open_btn.w, ctrl.open_btn.h, 4i32, 0x0033291Eu32, 0x0064748Bu32)
+                draw_text_rect(hdc, cache.font_ui, "Open", ctrl.open_btn.x, ctrl.open_btn.y, ctrl.open_btn.w, ctrl.open_btn.h, 0x00E2E8F0u32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+            } else {
             let cap = if card.title == "" { "Video Clip" } else { card.title.clone() }
             let is_playing = ui.active_video_card_id == card.id && ui.active_video_playing
             let empty_px: Vec<u8> = Vec.new<u8>()
@@ -384,6 +426,7 @@ priv fn render_canvas_card_body(
                         colors, is_sel,
                     )
                 }
+            }
             }
         }
         .TranslationCard => {

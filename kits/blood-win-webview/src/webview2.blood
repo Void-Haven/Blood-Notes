@@ -62,7 +62,7 @@ const WV2_STATE_BYTES: u64 = 128u64
 
 // ---- Direct Win32 FFI (strictly NO @indirect) ----
 
-extern service Wv2WinApi {
+pub extern service Wv2WinApi {
     fn CoInitializeEx(pv_reserved: u64, dw_co_init: u32) -> i32 = "CoInitializeEx"
     fn GetProcessHeap() -> u64 = "GetProcessHeap"
     fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
@@ -88,7 +88,7 @@ extern service Wv2WinApi {
 
 // ---- Isolated @indirect COM vtable / proc service (Guard #2) ----
 
-extern service Wv2ComVtbl {
+pub extern service Wv2ComVtbl {
     @indirect fn create_env_internal(fp: u64, check_running: i32, runtime_type: i32, user_data_folder: u64, env_opts: u64, handler: u64) -> i32
     @indirect fn unk_qi(fp: u64, this: u64, riid_ptr: u64, out_ppv: u64) -> i32
     @indirect fn unk_release(fp: u64, this: u64) -> u32
@@ -103,7 +103,7 @@ extern service Wv2ComVtbl {
 
 // ---- Dedicated @c_symbol callback address service (Guard #1) ----
 
-extern service Wv2Sym {
+pub extern service Wv2Sym {
     @c_symbol("wv2_env_qi") fn env_qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
     @c_symbol("wv2_env_addref") fn env_addref() -> std.ffi.CFn<fn(u64) -> u32>
     @c_symbol("wv2_env_release") fn env_release() -> std.ffi.CFn<fn(u64) -> u32>
