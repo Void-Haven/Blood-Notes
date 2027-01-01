@@ -1,0 +1,90 @@
+/// Fast RGB24 level-1 PNG encoding and verification helpers for blood_win_wgc.
+/// Drops opaque alpha channels from captured BGRA8 frames and encodes using
+/// `encode_rgb_stride` at compression level 1 for low-latency capture.
+namespace blood_win_wgc
+
+pub const FAST_PNG_COMPRESSION_LEVEL: u8 = 1u8
+
+/// Converts a top-down BGRA8 buffer (possibly with row-pitch padding) into a
+/// tightly packed RGB24 buffer (`width * height * 3`), dropping the alpha byte.
+pub fn bgra_to_rgb24(bgra: [u8], width: i32, height: i32, stride: i32) -> Vec<u8> {
+    if width <= 0i32 || height <= 0i32 {
+        return Vec.new<u8>()
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let row_bytes = wu * 4u64
+    let stride_u = if stride <= 0i32 { row_bytes } else { stride.to_u64() }
+    if stride_u < row_bytes {
+        return Vec.new<u8>()
+    }
+    let min_last = (hu - 1u64) * stride_u
+    if hu > 1u64 && min_last / (hu - 1u64) != stride_u {
+        return Vec.new<u8>()
+    }
+    let required = min_last + row_bytes
+    if required < min_last || bgra.len() < required {
+        return Vec.new<u8>()
+    }
+    let out = Vec.with_capacity<u8>(wu * 3u64 * hu)
+    let y: u64 = 0u64
+    while y < hu {
+        let row_off = y * stride_u
+        let x: u64 = 0u64
+        while x < wu {
+            let p = row_off + x * 4u64
+            out.push(bgra[p + 2u64]) // R
+            out.push(bgra[p + 1u64]) // G
+            out.push(bgra[p + 0u64]) // B
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Encodes a raw BGRA8 buffer (with optional padded `stride`) as an RGB24 PNG
+/// at `FAST_PNG_COMPRESSION_LEVEL` (level 1).
+pub fn encode_fast_png_bgra(
+    bgra: [u8],
+    width: i32,
+    height: i32,
+    stride: i32,
+) -> Result<Vec<u8>, PngError> {
+    if width <= 0i32 || height <= 0i32 {
+        return .Err(.InvalidDimensions)
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let row_bytes = wu * 4u64
+    let stride_u = if stride <= 0i32 { row_bytes } else { stride.to_u64() }
+    if stride_u < row_bytes {
+        return .Err(.InvalidStride)
+    }
+    let min_last = (hu - 1u64) * stride_u
+    if hu > 1u64 && min_last / (hu - 1u64) != stride_u {
+        return .Err(.SizeOverflow)
+    }
+    let required = min_last + row_bytes
+    if required < min_last {
+        return .Err(.SizeOverflow)
+    }
+    if bgra.len() < required {
+        return .Err(.BufferTooSmall)
+    }
+    let rgb = bgra_to_rgb24(bgra, width, height, stride)
+    let rgb_stride = (wu * 3u64).to_i32()
+    encode_rgb_stride(rgb.view_of(), width, height, rgb_stride, FAST_PNG_COMPRESSION_LEVEL)
+}
+
+/// Encodes a `CapturedBgraFrame` as an RGB24 PNG at `FAST_PNG_COMPRESSION_LEVEL`.
+pub fn encode_fast_png_rgb24(
+    frame: CapturedBgraFrame,
+) -> Result<Vec<u8>, PngError> {
+    encode_fast_png_bgra(frame.bgra_bytes.view_of(), frame.width, frame.height, frame.stride)
+}
+
+/// Verifies a fast PNG byte buffer via `verify_png`.
+pub fn verify_fast_png(png_bytes: [u8]) -> Result<PngHeader, PngError> {
+    verify_png(png_bytes)
+}

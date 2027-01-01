@@ -1,0 +1,407 @@
+/// GPU-side region crop, staging texture readback, and optimistic BGRA frame
+/// handoff helpers for blood_win_wgc.
+namespace blood_win_wgc
+
+// ---- 1. D3D11 Constants (Windows SDK 10.0.26100.0) ----
+
+priv const WGC_DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+priv const WGC_D3D11_USAGE_STAGING: u32        = 3u32
+priv const WGC_D3D11_CPU_ACCESS_READ: u32      = 0x20000u32
+priv const WGC_D3D11_MAP_READ: u32             = 1u32
+priv const WGC_HEAP_ZERO_MEMORY: u32           = 0x00000008u32
+
+priv const WGC_SZ_D3D11_TEX2D_DESC: u64        = 44u64
+priv const WGC_SZ_D3D11_MAPPED_SUBRES: u64     = 16u64
+priv const WGC_SZ_D3D11_BOX: u64               = 24u64
+
+// COM vtable slots (Windows SDK 10.0.26100.0)
+priv const WGC_VTBL_IUNKNOWN_RELEASE: u64            = 2u64
+priv const WGC_VTBL_ID3D11DEVICE_CREATE_TEX2D: u64   = 5u64
+priv const WGC_VTBL_ID3D11TEXTURE2D_GET_DESC: u64    = 10u64
+priv const WGC_VTBL_ID3D11DEVCTX_MAP: u64            = 14u64
+priv const WGC_VTBL_ID3D11DEVCTX_UNMAP: u64          = 15u64
+priv const WGC_VTBL_ID3D11DEVCTX_COPY_SUBRES: u64    = 46u64
+
+// ---- 2. Dedicated @indirect D3D11 Vtable Service (NO direct imports!) ----
+
+pub extern service WgcD3d11Vtbl {
+    @indirect fn iunknown_release(fp: u64, obj: u64) -> u32
+    @indirect fn d3d11_device_create_texture2d(
+        fp: u64,
+        obj: u64,
+        desc_ptr: u64,
+        init_data_ptr: u64,
+        mut out_tex: u64,
+    ) -> i32
+    @indirect fn d3d11_texture2d_get_desc(fp: u64, obj: u64, desc_ptr: u64)
+    @indirect fn d3d11_ctx_copy_subresource_region(
+        fp: u64,
+        obj: u64,
+        dst_res: u64,
+        dst_subres: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_z: u32,
+        src_res: u64,
+        src_subres: u32,
+        src_box_ptr: u64,
+    )
+    @indirect fn d3d11_ctx_map(
+        fp: u64,
+        obj: u64,
+        res: u64,
+        subres: u32,
+        map_type: u32,
+        map_flags: u32,
+        mapped_ptr: u64,
+    ) -> i32
+    @indirect fn d3d11_ctx_unmap(fp: u64, obj: u64, res: u64, subres: u32)
+}
+
+// ---- 3. Separate Direct Win32 Timing & Heap Service (NO @indirect!) ----
+
+pub extern service WgcReadbackWinApi {
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+}
+
+// ---- 4. Core Crop & Frame Data Structures ----
+
+@repr(C) @derive(Eq, Copy)
+pub struct CropRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+@repr(C) @derive(Eq, Copy)
+pub struct D3d11Box {
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+}
+
+pub struct CapturedBgraFrame {
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub bgra_bytes: Vec<u8>,
+    pub capture_ms: u64,
+}
+
+// ---- 5. Pure Offline Crop Math & Row Unpadding ----
+
+pub fn crop_rect_empty() -> CropRect {
+    CropRect { x: 0i32, y: 0i32, width: 0i32, height: 0i32 }
+}
+
+pub fn crop_rect_is_empty(rect: CropRect) -> bool {
+    rect.width <= 0i32 || rect.height <= 0i32
+}
+
+/// Safely clamps a possibly negative or out-of-bounds crop rectangle to
+/// `[0..src_w, 0..src_h]`. Uses `i64` arithmetic to avoid signed overflow.
+pub fn clamp_crop_rect(src_w: i32, src_h: i32, rect: CropRect) -> CropRect {
+    if src_w <= 0i32 || src_h <= 0i32 || rect.width <= 0i32 || rect.height <= 0i32 {
+        return crop_rect_empty()
+    }
+    let sw = src_w.to_i64()
+    let sh = src_h.to_i64()
+    let rx0 = rect.x.to_i64()
+    let ry0 = rect.y.to_i64()
+    let rx1 = rx0 + rect.width.to_i64()
+    let ry1 = ry0 + rect.height.to_i64()
+
+    let cx0 = if rx0 < 0i64 { 0i64 } else if rx0 > sw { sw } else { rx0 }
+    let cy0 = if ry0 < 0i64 { 0i64 } else if ry0 > sh { sh } else { ry0 }
+    let cx1 = if rx1 < 0i64 { 0i64 } else if rx1 > sw { sw } else { rx1 }
+    let cy1 = if ry1 < 0i64 { 0i64 } else if ry1 > sh { sh } else { ry1 }
+
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return crop_rect_empty()
+    }
+    CropRect {
+        x: cx0.to_i32(),
+        y: cy0.to_i32(),
+        width: (cx1 - cx0).to_i32(),
+        height: (cy1 - cy0).to_i32(),
+    }
+}
+
+/// Converts a `CropRect` into a 2D `D3D11_BOX` (`front = 0`, `back = 1`).
+/// Negative origins or dimensions are clamped to `0`.
+pub fn crop_rect_to_d3d11_box(rect: CropRect) -> D3d11Box {
+    let lx = if rect.x < 0i32 { 0u32 } else { rect.x.to_u32() }
+    let ty = if rect.y < 0i32 { 0u32 } else { rect.y.to_u32() }
+    let w = if rect.width < 0i32 { 0u32 } else { rect.width.to_u32() }
+    let h = if rect.height < 0i32 { 0u32 } else { rect.height.to_u32() }
+    D3d11Box {
+        left: lx,
+        top: ty,
+        front: 0u32,
+        right: lx + w,
+        bottom: ty + h,
+        back: 1u32,
+    }
+}
+
+/// Strips trailing row-pitch padding bytes from a mapped BGRA8 buffer and
+/// returns a tightly packed `width * height * 4` byte vector.
+pub fn unpad_bgra_rows(padded: [u8], width: i32, height: i32, row_pitch: i32) -> Vec<u8> {
+    if width <= 0i32 || height <= 0i32 {
+        return Vec.new<u8>()
+    }
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let row_bytes = wu * 4u64
+    let pitch_u = if row_pitch <= 0i32 { row_bytes } else { row_pitch.to_u64() }
+    if pitch_u < row_bytes {
+        return Vec.new<u8>()
+    }
+    let min_last = (hu - 1u64) * pitch_u
+    if hu > 1u64 && min_last / (hu - 1u64) != pitch_u {
+        return Vec.new<u8>()
+    }
+    let required = min_last + row_bytes
+    if required < min_last || padded.len() < required {
+        return Vec.new<u8>()
+    }
+    let out = Vec.with_capacity<u8>(row_bytes * hu)
+    let y: u64 = 0u64
+    while y < hu {
+        let row_off = y * pitch_u
+        let x: u64 = 0u64
+        while x < row_bytes {
+            out.push(padded[row_off + x])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+// ---- 6. Raw Pointer Helpers for Staging Readback ----
+
+priv fn wgc_alloc_zero(bytes: u64) -> u64 needs { WgcReadbackWinApi, std.Unsafe } {
+    let heap = WgcReadbackWinApi.get_process_heap()
+    if heap == 0u64 { return 0u64 }
+    WgcReadbackWinApi.heap_alloc(heap, WGC_HEAP_ZERO_MEMORY, bytes)
+}
+
+priv fn wgc_free(ptr: u64) needs { WgcReadbackWinApi, std.Unsafe } {
+    if ptr == 0u64 { return }
+    let heap = WgcReadbackWinApi.get_process_heap()
+    if heap != 0u64 {
+        let _ = WgcReadbackWinApi.heap_free(heap, 0u32, ptr)
+    }
+}
+
+priv fn wgc_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 { return 0u64 }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+priv fn wgc_com_release(obj: u64) needs { WgcD3d11Vtbl, std.Unsafe } {
+    if obj == 0u64 { return }
+    let fp = wgc_vtbl_slot(obj, WGC_VTBL_IUNKNOWN_RELEASE)
+    if fp != 0u64 {
+        let _ = WgcD3d11Vtbl.iunknown_release(fp, obj)
+    }
+}
+
+priv fn wgc_rd_u32(base: u64, byte_off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(base + byte_off))
+}
+
+priv fn wgc_rd_u64(base: u64, byte_off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(base + byte_off))
+}
+
+priv fn wgc_rd_u8(base: u64, byte_off: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(base + byte_off))
+}
+
+priv fn wgc_wr_u32(base: u64, byte_off: u64, val: u32) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(base + byte_off)
+    p.write_at(0u64, val)
+}
+
+// ---- 7. GPU-Side Crop + Staging Texture Readback ----
+
+/// Performs a GPU-side `ID3D11DeviceContext::CopySubresourceRegion` using a
+/// clamped `D3D11_BOX` into a tightly sized `D3D11_USAGE_STAGING` texture, then
+/// `Map`/`Unmap` reads back tightly packed BGRA8 rows into a `CapturedBgraFrame`.
+/// Returns `Result::Err(hresult)` on failure (`-1` for invalid arguments/alloc).
+pub fn crop_readback_bgra_frame(
+    dev: u64,
+    ctx: u64,
+    src_tex: u64,
+    rect: CropRect,
+) -> Result<CapturedBgraFrame, i32> needs { WgcD3d11Vtbl, WgcReadbackWinApi, std.Unsafe } {
+    if dev == 0u64 || ctx == 0u64 || src_tex == 0u64 {
+        return .Err(-1i32)
+    }
+
+    let t0 = WgcReadbackWinApi.get_tick_count64()
+
+    // Query source texture dimensions
+    let src_desc_buf = wgc_alloc_zero(WGC_SZ_D3D11_TEX2D_DESC)
+    if src_desc_buf == 0u64 {
+        return .Err(-1i32)
+    }
+    let fp_get_desc = wgc_vtbl_slot(src_tex, WGC_VTBL_ID3D11TEXTURE2D_GET_DESC)
+    if fp_get_desc == 0u64 {
+        wgc_free(src_desc_buf)
+        return .Err(-1i32)
+    }
+    WgcD3d11Vtbl.d3d11_texture2d_get_desc(fp_get_desc, src_tex, src_desc_buf)
+    let src_w = wgc_rd_u32(src_desc_buf, 0u64).to_i32()
+    let src_h = wgc_rd_u32(src_desc_buf, 4u64).to_i32()
+    wgc_free(src_desc_buf)
+
+    let clamped = clamp_crop_rect(src_w, src_h, rect)
+    if crop_rect_is_empty(clamped) {
+        return .Err(-1i32)
+    }
+    let d3d_box = crop_rect_to_d3d11_box(clamped)
+
+    // Allocate tightly sized D3D11_USAGE_STAGING BGRA8 texture for the cropped region
+    let stg_desc = wgc_alloc_zero(WGC_SZ_D3D11_TEX2D_DESC)
+    if stg_desc == 0u64 {
+        return .Err(-1i32)
+    }
+    wgc_wr_u32(stg_desc, 0u64, clamped.width.to_u32())
+    wgc_wr_u32(stg_desc, 4u64, clamped.height.to_u32())
+    wgc_wr_u32(stg_desc, 8u64, 1u32)
+    wgc_wr_u32(stg_desc, 12u64, 1u32)
+    wgc_wr_u32(stg_desc, 16u64, WGC_DXGI_FORMAT_B8G8R8A8_UNORM)
+    wgc_wr_u32(stg_desc, 20u64, 1u32)
+    wgc_wr_u32(stg_desc, 28u64, WGC_D3D11_USAGE_STAGING)
+    wgc_wr_u32(stg_desc, 32u64, 0u32)
+    wgc_wr_u32(stg_desc, 36u64, WGC_D3D11_CPU_ACCESS_READ)
+    wgc_wr_u32(stg_desc, 40u64, 0u32)
+
+    let staging_tex: u64 = 0u64
+    let fp_create_tex = wgc_vtbl_slot(dev, WGC_VTBL_ID3D11DEVICE_CREATE_TEX2D)
+    if fp_create_tex == 0u64 {
+        wgc_free(stg_desc)
+        return .Err(-1i32)
+    }
+    let hr_tex = WgcD3d11Vtbl.d3d11_device_create_texture2d(fp_create_tex, dev, stg_desc, 0u64, mut staging_tex)
+    wgc_free(stg_desc)
+    if hr_tex < 0i32 || staging_tex == 0u64 {
+        if staging_tex != 0u64 {
+            wgc_com_release(staging_tex)
+        }
+        return .Err(hr_tex)
+    }
+
+    // Write D3D11_BOX (24 bytes) for CopySubresourceRegion
+    let box_buf = wgc_alloc_zero(WGC_SZ_D3D11_BOX)
+    if box_buf == 0u64 {
+        wgc_com_release(staging_tex)
+        return .Err(-1i32)
+    }
+    wgc_wr_u32(box_buf, 0u64, d3d_box.left)
+    wgc_wr_u32(box_buf, 4u64, d3d_box.top)
+    wgc_wr_u32(box_buf, 8u64, d3d_box.front)
+    wgc_wr_u32(box_buf, 12u64, d3d_box.right)
+    wgc_wr_u32(box_buf, 16u64, d3d_box.bottom)
+    wgc_wr_u32(box_buf, 20u64, d3d_box.back)
+
+    let fp_copy = wgc_vtbl_slot(ctx, WGC_VTBL_ID3D11DEVCTX_COPY_SUBRES)
+    if fp_copy == 0u64 {
+        wgc_free(box_buf)
+        wgc_com_release(staging_tex)
+        return .Err(-1i32)
+    }
+    WgcD3d11Vtbl.d3d11_ctx_copy_subresource_region(
+        fp_copy,
+        ctx,
+        staging_tex,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        src_tex,
+        0u32,
+        box_buf,
+    )
+    wgc_free(box_buf)
+
+    // Map staging texture for CPU readback
+    let mapped_buf = wgc_alloc_zero(WGC_SZ_D3D11_MAPPED_SUBRES)
+    if mapped_buf == 0u64 {
+        wgc_com_release(staging_tex)
+        return .Err(-1i32)
+    }
+    let fp_map = wgc_vtbl_slot(ctx, WGC_VTBL_ID3D11DEVCTX_MAP)
+    if fp_map == 0u64 {
+        wgc_free(mapped_buf)
+        wgc_com_release(staging_tex)
+        return .Err(-1i32)
+    }
+    let hr_map = WgcD3d11Vtbl.d3d11_ctx_map(
+        fp_map,
+        ctx,
+        staging_tex,
+        0u32,
+        WGC_D3D11_MAP_READ,
+        0u32,
+        mapped_buf,
+    )
+    if hr_map < 0i32 {
+        wgc_free(mapped_buf)
+        wgc_com_release(staging_tex)
+        return .Err(hr_map)
+    }
+
+    let data_ptr = wgc_rd_u64(mapped_buf, 0u64)
+    let row_pitch = wgc_rd_u32(mapped_buf, 8u64).to_u64()
+    wgc_free(mapped_buf)
+
+    let row_bytes = clamped.width.to_u64() * 4u64
+    let hu = clamped.height.to_u64()
+    let bgra = Vec.with_capacity<u8>(row_bytes * hu)
+    if data_ptr != 0u64 && row_pitch >= row_bytes {
+        let y: u64 = 0u64
+        while y < hu {
+            let row_base = data_ptr + y * row_pitch
+            let x: u64 = 0u64
+            while x < row_bytes {
+                bgra.push(wgc_rd_u8(row_base, x))
+                x += 1u64
+            }
+            y += 1u64
+        }
+    }
+
+    let fp_unmap = wgc_vtbl_slot(ctx, WGC_VTBL_ID3D11DEVCTX_UNMAP)
+    if fp_unmap != 0u64 {
+        WgcD3d11Vtbl.d3d11_ctx_unmap(fp_unmap, ctx, staging_tex, 0u32)
+    }
+    wgc_com_release(staging_tex)
+
+    if data_ptr == 0u64 || row_pitch < row_bytes {
+        return .Err(-1i32)
+    }
+
+    let t1 = WgcReadbackWinApi.get_tick_count64()
+    let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+
+    .Ok(CapturedBgraFrame {
+        width: clamped.width,
+        height: clamped.height,
+        stride: row_bytes.to_i32(),
+        bgra_bytes: bgra,
+        capture_ms: elapsed,
+    })
+}

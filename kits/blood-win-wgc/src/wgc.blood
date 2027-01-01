@@ -1,0 +1,1057 @@
+/// Windows.Graphics.Capture (WGC) implementation for pure Blood 0.0.26.
+///
+/// Single-EXE safety invariants:
+///   - All COM/WinRT event callbacks (`Closed`, `FrameArrived`) use `@export("<name>")`
+///     plus a separate `@c_symbol` `extern service` returning `std.ffi.CFn<...>` and
+///     pass `.raw()` to `blood_win_com.com_callback_alloc`.
+///     NEVER calls `com_callback_alloc_from_exports`.
+///   - `@indirect` vtable service (`WgcVtbl`) is strictly separate from direct Win32/D3D11
+///     imports (`WgcWinApi`), symbol lookup (`WgcCbSyms`), and `@export` callbacks.
+///   - Every `@export` callback defensively validates all pointers to guard against #7593
+///     (where a trap inside an `@export` returns `0` == `S_OK`).
+namespace blood_win_wgc
+
+// ---- Constants (Windows SDK 10.0.26100.0) ----
+
+pub const WGC_CLASS_GRAPHICS_CAPTURE_ITEM: str = "Windows.Graphics.Capture.GraphicsCaptureItem"
+pub const WGC_CLASS_FRAME_POOL: str = "Windows.Graphics.Capture.Direct3D11CaptureFramePool"
+
+/// DirectXPixelFormat::B8G8R8A8UIntNormalized (matches DXGI_FORMAT_B8G8R8A8_UNORM).
+pub const WGC_PIXEL_FORMAT_BGRA8: i32 = 87i32
+pub const WGC_DEFAULT_BUFFER_COUNT: i32 = 2i32
+pub const WGC_MIN_DIM: i32 = 1i32
+pub const WGC_MAX_DIM: i32 = 16384i32
+
+priv const D3D_DRIVER_TYPE_HARDWARE: u32 = 1u32
+priv const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20u32
+priv const D3D11_SDK_VERSION: u32 = 7u32
+
+// Vtable slot indices (verified against Windows SDK 10.0.26100.0).
+// IGraphicsCaptureItemInterop : IUnknown (0..2)
+pub const VTBL_WGC_INTEROP_CREATE_FOR_WINDOW: u64 = 3u64
+pub const VTBL_WGC_INTEROP_CREATE_FOR_MONITOR: u64 = 4u64
+
+// IGraphicsCaptureItem : IInspectable (0..5)
+pub const VTBL_WGC_ITEM_GET_SIZE: u64 = 7u64
+pub const VTBL_WGC_ITEM_ADD_CLOSED: u64 = 8u64
+pub const VTBL_WGC_ITEM_REMOVE_CLOSED: u64 = 9u64
+
+// IDirect3D11CaptureFramePoolStatics / Statics2 : IInspectable (0..5)
+pub const VTBL_WGC_POOL_STATICS_CREATE: u64 = 6u64
+pub const VTBL_WGC_POOL_STATICS2_CREATE_FREE_THREADED: u64 = 6u64
+
+// IDirect3D11CaptureFramePool : IInspectable (0..5)
+pub const VTBL_WGC_POOL_RECREATE: u64 = 6u64
+pub const VTBL_WGC_POOL_TRY_GET_NEXT_FRAME: u64 = 7u64
+pub const VTBL_WGC_POOL_ADD_FRAME_ARRIVED: u64 = 8u64
+pub const VTBL_WGC_POOL_REMOVE_FRAME_ARRIVED: u64 = 9u64
+pub const VTBL_WGC_POOL_CREATE_SESSION: u64 = 10u64
+
+// IDirect3D11CaptureFrame : IInspectable (0..5)
+pub const VTBL_WGC_FRAME_GET_SURFACE: u64 = 6u64
+pub const VTBL_WGC_FRAME_GET_CONTENT_SIZE: u64 = 8u64
+
+// IGraphicsCaptureSession / 2 / 3 : IInspectable (0..5)
+pub const VTBL_WGC_SESSION_START_CAPTURE: u64 = 6u64
+pub const VTBL_WGC_SESSION2_PUT_CURSOR_ENABLED: u64 = 7u64
+pub const VTBL_WGC_SESSION3_PUT_BORDER_REQUIRED: u64 = 7u64
+
+// IDirect3DDxgiInterfaceAccess : IUnknown (0..2)
+pub const VTBL_D3D_DXGI_ACCESS_GET_INTERFACE: u64 = 3u64
+
+// Windows.Foundation.IClosable : IInspectable (0..5)
+pub const VTBL_ICLOSABLE_CLOSE: u64 = 6u64
+
+// ---- Core Structs & Enums ----
+
+@repr(C) @derive(Copy)
+pub struct WgcSizeInt32 {
+    pub width: i32
+    pub height: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WgcEventToken {
+    pub value: i64
+}
+
+@derive(Copy, Eq)
+pub enum WgcSessionStatus {
+    Idle,
+    Initialized,
+    Capturing,
+    Closed,
+    Lost,
+    Failed,
+    TornDown,
+}
+
+pub struct WgcSessionState {
+    pub status: WgcSessionStatus
+    pub d3d_device: u64
+    pub d3d_ctx: u64
+    pub dxgi_device: u64
+    pub winrt_device: u64
+    pub capture_item: u64
+    pub frame_pool: u64
+    pub session: u64
+    pub closed_cb: u64
+    pub frame_arrived_cb: u64
+    pub closed_token: i64
+    pub frame_arrived_token: i64
+    pub width: i32
+    pub height: i32
+    pub buffer_count: i32
+    pub free_threaded: bool
+    pub cursor_capture_enabled: bool
+    pub border_required: bool
+    pub last_hr: i32
+}
+
+pub fn wgc_session_empty() -> WgcSessionState {
+    WgcSessionState {
+        status: WgcSessionStatus.Idle,
+        d3d_device: 0u64,
+        d3d_ctx: 0u64,
+        dxgi_device: 0u64,
+        winrt_device: 0u64,
+        capture_item: 0u64,
+        frame_pool: 0u64,
+        session: 0u64,
+        closed_cb: 0u64,
+        frame_arrived_cb: 0u64,
+        closed_token: 0i64,
+        frame_arrived_token: 0i64,
+        width: 0i32,
+        height: 0i32,
+        buffer_count: WGC_DEFAULT_BUFFER_COUNT,
+        free_threaded: true,
+        cursor_capture_enabled: true,
+        border_required: false,
+        last_hr: blood_win_com.S_OK,
+    }
+}
+
+pub fn wgc_status_name(s: WgcSessionStatus) -> str {
+    match s {
+        WgcSessionStatus.Idle => "idle",
+        WgcSessionStatus.Initialized => "initialized",
+        WgcSessionStatus.Capturing => "capturing",
+        WgcSessionStatus.Closed => "closed",
+        WgcSessionStatus.Lost => "lost",
+        WgcSessionStatus.Failed => "failed",
+        WgcSessionStatus.TornDown => "torn_down",
+    }
+}
+
+pub fn wgc_is_capturing(s: WgcSessionState) -> bool {
+    s.status == WgcSessionStatus.Capturing && s.session != 0u64 && s.frame_pool != 0u64
+}
+
+pub fn wgc_has_resources(s: WgcSessionState) -> bool {
+    s.session != 0u64
+        || s.frame_pool != 0u64
+        || s.capture_item != 0u64
+        || s.winrt_device != 0u64
+        || s.dxgi_device != 0u64
+        || s.d3d_ctx != 0u64
+        || s.d3d_device != 0u64
+        || s.closed_cb != 0u64
+        || s.frame_arrived_cb != 0u64
+}
+
+pub fn wgc_validate_capture_size(w: i32, h: i32) -> bool {
+    w >= WGC_MIN_DIM && w <= WGC_MAX_DIM && h >= WGC_MIN_DIM && h <= WGC_MAX_DIM
+}
+
+// ---- Verified WGC / WinRT / DXGI Interface IIDs ----
+
+/// IGraphicsCaptureItemInterop: {3628e81b-3cac-4c60-b7f4-23ce0e0c3356}
+pub fn iid_igraphics_capture_item_interop() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x3628E81Bu32,
+        0x3CACu16,
+        0x4C60u16,
+        [0xB7u8, 0xF4u8, 0x23u8, 0xCEu8, 0x0Eu8, 0x0Cu8, 0x33u8, 0x56u8]
+    )
+}
+
+/// IGraphicsCaptureItem: {79c3f95b-31f7-4ec2-a464-632ef5d30760}
+pub fn iid_igraphics_capture_item() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x79C3F95Bu32,
+        0x31F7u16,
+        0x4EC2u16,
+        [0xA4u8, 0x64u8, 0x63u8, 0x2Eu8, 0xF5u8, 0xD3u8, 0x07u8, 0x60u8]
+    )
+}
+
+/// IDirect3D11CaptureFramePoolStatics: {7784056a-67aa-4d53-ae54-1088d5a8ca21}
+pub fn iid_idirect3d11_capture_frame_pool_statics() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x7784056Au32,
+        0x67AAu16,
+        0x4D53u16,
+        [0xAEu8, 0x54u8, 0x10u8, 0x88u8, 0xD5u8, 0xA8u8, 0xCAu8, 0x21u8]
+    )
+}
+
+/// IDirect3D11CaptureFramePoolStatics2: {589b103f-6bbc-5df5-a991-02e28b3b66d5}
+pub fn iid_idirect3d11_capture_frame_pool_statics2() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x589B103Fu32,
+        0x6BBCu16,
+        0x5DF5u16,
+        [0xA9u8, 0x91u8, 0x02u8, 0xE2u8, 0x8Bu8, 0x3Bu8, 0x66u8, 0xD5u8]
+    )
+}
+
+/// IDirect3D11CaptureFramePool: {24eb6d22-1975-422e-82e7-780dbd8ddf24}
+pub fn iid_idirect3d11_capture_frame_pool() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x24EB6D22u32,
+        0x1975u16,
+        0x422Eu16,
+        [0x82u8, 0xE7u8, 0x78u8, 0x0Du8, 0xBDu8, 0x8Du8, 0xDFu8, 0x24u8]
+    )
+}
+
+/// IDirect3D11CaptureFrame: {fa50c623-38da-4b32-acf3-fa9734ad800e}
+pub fn iid_idirect3d11_capture_frame() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0xFA50C623u32,
+        0x38DAu16,
+        0x4B32u16,
+        [0xACu8, 0xF3u8, 0xFAu8, 0x97u8, 0x34u8, 0xADu8, 0x80u8, 0x0Eu8]
+    )
+}
+
+/// IGraphicsCaptureSession: {814e42a9-f70f-4ad7-939b-fddcc6eb880d}
+pub fn iid_igraphics_capture_session() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x814E42A9u32,
+        0xF70Fu16,
+        0x4AD7u16,
+        [0x93u8, 0x9Bu8, 0xFDu8, 0xDCu8, 0xC6u8, 0xEBu8, 0x88u8, 0x0Du8]
+    )
+}
+
+/// IGraphicsCaptureSession2: {2c39ae40-7d2e-5044-804e-8b6799d4cf9e}
+pub fn iid_igraphics_capture_session2() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x2C39AE40u32,
+        0x7D2Eu16,
+        0x5044u16,
+        [0x80u8, 0x4Eu8, 0x8Bu8, 0x67u8, 0x99u8, 0xD4u8, 0xCFu8, 0x9Eu8]
+    )
+}
+
+/// IGraphicsCaptureSession3: {f2cdd966-22ae-5ea1-9596-3a289344c3be}
+pub fn iid_igraphics_capture_session3() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0xF2CDD966u32,
+        0x22AEu16,
+        0x5EA1u16,
+        [0x95u8, 0x96u8, 0x3Au8, 0x28u8, 0x93u8, 0x44u8, 0xC3u8, 0xBEu8]
+    )
+}
+
+/// IDirect3DDxgiInterfaceAccess: {a9b3d012-3df2-4ee3-b8d1-8695f457d3c1}
+pub fn iid_idirect3d_dxgi_interface_access() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0xA9B3D012u32,
+        0x3DF2u16,
+        0x4EE3u16,
+        [0xB8u8, 0xD1u8, 0x86u8, 0x95u8, 0xF4u8, 0x57u8, 0xD3u8, 0xC1u8]
+    )
+}
+
+/// IDXGIDevice: {54ec77fa-1377-44e6-8c32-88fd5f44c84c}
+pub fn iid_idxgi_device() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x54EC77FAu32,
+        0x1377u16,
+        0x44E6u16,
+        [0x8Cu8, 0x32u8, 0x88u8, 0xFDu8, 0x5Fu8, 0x44u8, 0xC8u8, 0x4Cu8]
+    )
+}
+
+/// ID3D11Texture2D: {6f15aaf2-d208-4e89-9ab4-489535d34f9c}
+pub fn iid_id3d11_texture2d() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x6F15AAF2u32,
+        0xD208u16,
+        0x4E89u16,
+        [0x9Au8, 0xB4u8, 0x48u8, 0x95u8, 0x35u8, 0xD3u8, 0x4Fu8, 0x9Cu8]
+    )
+}
+
+/// ITypedEventHandler<GraphicsCaptureItem*, IInspectable*>: {e9c610c0-a68c-5bd9-8021-8589346eede2}
+pub fn iid_wgc_closed_handler() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0xE9C610C0u32,
+        0xA68Cu16,
+        0x5BD9u16,
+        [0x80u8, 0x21u8, 0x85u8, 0x89u8, 0x34u8, 0x6Eu8, 0xEDu8, 0xE2u8]
+    )
+}
+
+/// ITypedEventHandler<Direct3D11CaptureFramePool*, IInspectable*>: {51a947f7-79cf-5a3e-a3a5-1289cfa6dfe8}
+pub fn iid_wgc_frame_arrived_handler() -> blood_win_com.Guid {
+    blood_win_com.guid_from_parts(
+        0x51A947F7u32,
+        0x79CFu16,
+        0x5A3Eu16,
+        [0xA3u8, 0xA5u8, 0x12u8, 0x89u8, 0xCFu8, 0xA6u8, 0xDFu8, 0xE8u8]
+    )
+}
+
+// ---- Strictly Separated Extern Services ----
+
+// Direct (non-@indirect) D3D11 / WinRT interop imports.
+extern service WgcWinApi {
+    fn d3d11_create_device(
+        adapter: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_levels: u64,
+        feature_levels_count: u32,
+        sdk_version: u32,
+        mut out_dev: u64,
+        mut out_fl: u32,
+        mut out_ctx: u64
+    ) -> i32 = "D3D11CreateDevice"
+
+    fn create_d3d11_device_from_dxgi_device(
+        dxgi_device: u64,
+        mut out_graphics_device: u64
+    ) -> i32 = "CreateDirect3D11DeviceFromDXGIDevice"
+}
+
+// Dedicated @indirect COM/WinRT vtable dispatch service ONLY.
+extern service WgcVtbl {
+    @indirect fn interop_create_for_window(fp: u64, this: u64, hwnd: u64, iid: blood_win_com.Guid, mut out_item: u64) -> i32
+    @indirect fn interop_create_for_monitor(fp: u64, this: u64, hmon: u64, iid: blood_win_com.Guid, mut out_item: u64) -> i32
+
+    @indirect fn item_get_size(fp: u64, this: u64, mut out_size: WgcSizeInt32) -> i32
+    @indirect fn item_add_closed(fp: u64, this: u64, handler: u64, mut out_token: i64) -> i32
+    @indirect fn item_remove_closed(fp: u64, this: u64, token: i64) -> i32
+
+    @indirect fn pool_statics_create(fp: u64, this: u64, winrt_dev: u64, pixel_format: i32, num_buffers: i32, size: WgcSizeInt32, mut out_pool: u64) -> i32
+    @indirect fn pool_recreate(fp: u64, this: u64, winrt_dev: u64, pixel_format: i32, num_buffers: i32, size: WgcSizeInt32) -> i32
+    @indirect fn pool_try_get_next_frame(fp: u64, this: u64, mut out_frame: u64) -> i32
+    @indirect fn pool_add_frame_arrived(fp: u64, this: u64, handler: u64, mut out_token: i64) -> i32
+    @indirect fn pool_remove_frame_arrived(fp: u64, this: u64, token: i64) -> i32
+    @indirect fn pool_create_session(fp: u64, this: u64, item: u64, mut out_session: u64) -> i32
+
+    @indirect fn frame_get_surface(fp: u64, this: u64, mut out_surface: u64) -> i32
+    @indirect fn frame_get_content_size(fp: u64, this: u64, mut out_size: WgcSizeInt32) -> i32
+
+    @indirect fn session_start_capture(fp: u64, this: u64) -> i32
+    @indirect fn session_put_bool(fp: u64, this: u64, val: u8) -> i32
+
+    @indirect fn dxgi_access_get_interface(fp: u64, this: u64, iid: blood_win_com.Guid, mut out_ptr: u64) -> i32
+    @indirect fn iclosable_close(fp: u64, this: u64) -> i32
+}
+
+// Separate link-time self-symbol lookup service for single-EXE @export callbacks.
+extern service WgcCbSyms {
+    @c_symbol("wgc_cb_addref")
+    fn addref_sym() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("wgc_cb_release")
+    fn release_sym() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("wgc_closed_qi")
+    fn closed_qi_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("wgc_closed_invoke")
+    fn closed_invoke_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("wgc_frame_arrived_qi")
+    fn frame_qi_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("wgc_frame_arrived_invoke")
+    fn frame_invoke_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+// ---- Single-EXE Safe @export Event Handler Callbacks (#7593 Guarded) ----
+
+priv fn wgc_write_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    if addr != 0u64 {
+        std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(addr), val)
+    }
+}
+
+@export("wgc_cb_addref")
+pub fn wgc_cb_addref(this: u64) -> u32 {
+    if this == 0u64 {
+        return 0u32
+    }
+    provide { std.Unsafe } {
+        provide { blood_win_com.CallbackApi } {
+            blood_win_com.com_callback_add_ref(this)
+        }
+    }
+}
+
+@export("wgc_cb_release")
+pub fn wgc_cb_release(this: u64) -> u32 {
+    if this == 0u64 {
+        return 0u32
+    }
+    provide { std.Unsafe } {
+        provide { blood_win_com.CallbackApi } {
+            blood_win_com.com_callback_release(this)
+        }
+    }
+}
+
+@export("wgc_closed_qi")
+pub fn wgc_closed_qi(this: u64, riid_ptr: u64, ppv_ptr: u64) -> i32 {
+    if ppv_ptr == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    provide { std.Unsafe } {
+        wgc_write_u64(ppv_ptr, 0u64)
+        if this == 0u64 || riid_ptr == 0u64 {
+            return blood_win_com.E_POINTER
+        }
+        let req = blood_win_com.guid_read_ptr(riid_ptr)
+        if blood_win_com.guid_eq(req, blood_win_com.iid_iunknown())
+            || blood_win_com.guid_eq(req, blood_win_com.iid_iagile_object())
+            || blood_win_com.guid_eq(req, iid_wgc_closed_handler())
+        {
+            provide { blood_win_com.CallbackApi } {
+                let _ = blood_win_com.com_callback_add_ref(this)
+            }
+            wgc_write_u64(ppv_ptr, this)
+            return blood_win_com.S_OK
+        }
+        blood_win_com.E_NOINTERFACE
+    }
+}
+
+@export("wgc_closed_invoke")
+pub fn wgc_closed_invoke(this: u64, _sender: u64, _args: u64) -> i32 {
+    if this == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    provide { std.Unsafe } {
+        provide { blood_win_com.CallbackApi } {
+            let _ = blood_win_com.com_callback_signal(this, blood_win_com.S_OK)
+            blood_win_com.S_OK
+        }
+    }
+}
+
+@export("wgc_frame_arrived_qi")
+pub fn wgc_frame_arrived_qi(this: u64, riid_ptr: u64, ppv_ptr: u64) -> i32 {
+    if ppv_ptr == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    provide { std.Unsafe } {
+        wgc_write_u64(ppv_ptr, 0u64)
+        if this == 0u64 || riid_ptr == 0u64 {
+            return blood_win_com.E_POINTER
+        }
+        let req = blood_win_com.guid_read_ptr(riid_ptr)
+        if blood_win_com.guid_eq(req, blood_win_com.iid_iunknown())
+            || blood_win_com.guid_eq(req, blood_win_com.iid_iagile_object())
+            || blood_win_com.guid_eq(req, iid_wgc_frame_arrived_handler())
+        {
+            provide { blood_win_com.CallbackApi } {
+                let _ = blood_win_com.com_callback_add_ref(this)
+            }
+            wgc_write_u64(ppv_ptr, this)
+            return blood_win_com.S_OK
+        }
+        blood_win_com.E_NOINTERFACE
+    }
+}
+
+@export("wgc_frame_arrived_invoke")
+pub fn wgc_frame_arrived_invoke(this: u64, _sender: u64, _args: u64) -> i32 {
+    if this == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    provide { std.Unsafe } {
+        provide { blood_win_com.CallbackApi } {
+            let _ = blood_win_com.com_callback_signal(this, blood_win_com.S_OK)
+            blood_win_com.S_OK
+        }
+    }
+}
+
+pub fn wgc_alloc_closed_callback(user_data: u64) -> u64 needs { std.Unsafe, blood_win_com.CallbackApi, WgcCbSyms } {
+    let qi_fp = WgcCbSyms.closed_qi_sym().raw()
+    let addref_fp = WgcCbSyms.addref_sym().raw()
+    let release_fp = WgcCbSyms.release_sym().raw()
+    let invoke_fp = WgcCbSyms.closed_invoke_sym().raw()
+    if qi_fp == 0u64 || addref_fp == 0u64 || release_fp == 0u64 || invoke_fp == 0u64 {
+        return 0u64
+    }
+    blood_win_com.com_callback_alloc(qi_fp, addref_fp, release_fp, invoke_fp, user_data)
+}
+
+pub fn wgc_alloc_frame_arrived_callback(user_data: u64) -> u64 needs { std.Unsafe, blood_win_com.CallbackApi, WgcCbSyms } {
+    let qi_fp = WgcCbSyms.frame_qi_sym().raw()
+    let addref_fp = WgcCbSyms.addref_sym().raw()
+    let release_fp = WgcCbSyms.release_sym().raw()
+    let invoke_fp = WgcCbSyms.frame_invoke_sym().raw()
+    if qi_fp == 0u64 || addref_fp == 0u64 || release_fp == 0u64 || invoke_fp == 0u64 {
+        return 0u64
+    }
+    blood_win_com.com_callback_alloc(qi_fp, addref_fp, release_fp, invoke_fp, user_data)
+}
+
+// ---- WGC Activation & Lifecycle Helpers ----
+
+pub fn wgc_create_item_for_window(
+    hwnd: u64,
+    mut out_item: u64
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, WgcVtbl } {
+    out_item = 0u64
+    if hwnd == 0u64 {
+        return blood_win_com.E_INVALIDARG
+    }
+    let interop: u64 = 0u64
+    let hr = blood_win_com.ro_get_activation_factory(
+        WGC_CLASS_GRAPHICS_CAPTURE_ITEM,
+        iid_igraphics_capture_item_interop(),
+        mut interop
+    )
+    if blood_win_com.failed(hr) || interop == 0u64 {
+        return if blood_win_com.failed(hr) { hr } else { blood_win_com.E_FAIL }
+    }
+    let fp = blood_win_com.vtbl_slot(interop, VTBL_WGC_INTEROP_CREATE_FOR_WINDOW)
+    let hr_item = if fp != 0u64 {
+        WgcVtbl.interop_create_for_window(fp, interop, hwnd, iid_igraphics_capture_item(), mut out_item)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    let _ = blood_win_com.iunknown_release(interop)
+    hr_item
+}
+
+pub fn wgc_create_item_for_monitor(
+    hmonitor: u64,
+    mut out_item: u64
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, WgcVtbl } {
+    out_item = 0u64
+    if hmonitor == 0u64 {
+        return blood_win_com.E_INVALIDARG
+    }
+    let interop: u64 = 0u64
+    let hr = blood_win_com.ro_get_activation_factory(
+        WGC_CLASS_GRAPHICS_CAPTURE_ITEM,
+        iid_igraphics_capture_item_interop(),
+        mut interop
+    )
+    if blood_win_com.failed(hr) || interop == 0u64 {
+        return if blood_win_com.failed(hr) { hr } else { blood_win_com.E_FAIL }
+    }
+    let fp = blood_win_com.vtbl_slot(interop, VTBL_WGC_INTEROP_CREATE_FOR_MONITOR)
+    let hr_item = if fp != 0u64 {
+        WgcVtbl.interop_create_for_monitor(fp, interop, hmonitor, iid_igraphics_capture_item(), mut out_item)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    let _ = blood_win_com.iunknown_release(interop)
+    hr_item
+}
+
+pub fn wgc_get_item_size(
+    item: u64,
+    mut out_w: i32,
+    mut out_h: i32
+) -> i32 needs { std.Unsafe, WgcVtbl } {
+    out_w = 0i32
+    out_h = 0i32
+    if item == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let fp = blood_win_com.vtbl_slot(item, VTBL_WGC_ITEM_GET_SIZE)
+    if fp == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let sz = WgcSizeInt32 { width: 0i32, height: 0i32 }
+    let hr = WgcVtbl.item_get_size(fp, item, mut sz)
+    if blood_win_com.succeeded(hr) {
+        out_w = sz.width
+        out_h = sz.height
+    }
+    hr
+}
+
+pub fn wgc_create_frame_pool_free_threaded(
+    winrt_dev: u64,
+    pixel_format: i32,
+    num_buffers: i32,
+    width: i32,
+    height: i32,
+    mut out_pool: u64
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, WgcVtbl } {
+    out_pool = 0u64
+    if winrt_dev == 0u64 || !wgc_validate_capture_size(width, height) || num_buffers <= 0i32 {
+        return blood_win_com.E_INVALIDARG
+    }
+    let statics2: u64 = 0u64
+    let hr = blood_win_com.ro_get_activation_factory(
+        WGC_CLASS_FRAME_POOL,
+        iid_idirect3d11_capture_frame_pool_statics2(),
+        mut statics2
+    )
+    if blood_win_com.failed(hr) || statics2 == 0u64 {
+        return if blood_win_com.failed(hr) { hr } else { blood_win_com.E_FAIL }
+    }
+    let sz = WgcSizeInt32 { width: width, height: height }
+    let fp = blood_win_com.vtbl_slot(statics2, VTBL_WGC_POOL_STATICS2_CREATE_FREE_THREADED)
+    let hr_pool = if fp != 0u64 {
+        WgcVtbl.pool_statics_create(fp, statics2, winrt_dev, pixel_format, num_buffers, sz, mut out_pool)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    let _ = blood_win_com.iunknown_release(statics2)
+    hr_pool
+}
+
+pub fn wgc_create_frame_pool(
+    winrt_dev: u64,
+    pixel_format: i32,
+    num_buffers: i32,
+    width: i32,
+    height: i32,
+    mut out_pool: u64
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, WgcVtbl } {
+    out_pool = 0u64
+    if winrt_dev == 0u64 || !wgc_validate_capture_size(width, height) || num_buffers <= 0i32 {
+        return blood_win_com.E_INVALIDARG
+    }
+    let statics: u64 = 0u64
+    let hr = blood_win_com.ro_get_activation_factory(
+        WGC_CLASS_FRAME_POOL,
+        iid_idirect3d11_capture_frame_pool_statics(),
+        mut statics
+    )
+    if blood_win_com.failed(hr) || statics == 0u64 {
+        return if blood_win_com.failed(hr) { hr } else { blood_win_com.E_FAIL }
+    }
+    let sz = WgcSizeInt32 { width: width, height: height }
+    let fp = blood_win_com.vtbl_slot(statics, VTBL_WGC_POOL_STATICS_CREATE)
+    let hr_pool = if fp != 0u64 {
+        WgcVtbl.pool_statics_create(fp, statics, winrt_dev, pixel_format, num_buffers, sz, mut out_pool)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    let _ = blood_win_com.iunknown_release(statics)
+    hr_pool
+}
+
+pub fn wgc_session_set_cursor_capture(
+    session: u64,
+    enabled: bool
+) -> i32 needs { std.Unsafe, blood_win_com.ComVtbl, WgcVtbl } {
+    if session == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let sess2: u64 = 0u64
+    let hr_qi = blood_win_com.iunknown_query_interface(session, iid_igraphics_capture_session2(), mut sess2)
+    if blood_win_com.failed(hr_qi) || sess2 == 0u64 {
+        return if blood_win_com.failed(hr_qi) { hr_qi } else { blood_win_com.E_NOINTERFACE }
+    }
+    let fp = blood_win_com.vtbl_slot(sess2, VTBL_WGC_SESSION2_PUT_CURSOR_ENABLED)
+    let v: u8 = if enabled { 1u8 } else { 0u8 }
+    let hr = if fp != 0u64 { WgcVtbl.session_put_bool(fp, sess2, v) } else { blood_win_com.E_POINTER }
+    let _ = blood_win_com.iunknown_release(sess2)
+    hr
+}
+
+pub fn wgc_session_set_border_required(
+    session: u64,
+    required: bool
+) -> i32 needs { std.Unsafe, blood_win_com.ComVtbl, WgcVtbl } {
+    if session == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let sess3: u64 = 0u64
+    let hr_qi = blood_win_com.iunknown_query_interface(session, iid_igraphics_capture_session3(), mut sess3)
+    if blood_win_com.failed(hr_qi) || sess3 == 0u64 {
+        return if blood_win_com.failed(hr_qi) { hr_qi } else { blood_win_com.E_NOINTERFACE }
+    }
+    let fp = blood_win_com.vtbl_slot(sess3, VTBL_WGC_SESSION3_PUT_BORDER_REQUIRED)
+    let v: u8 = if required { 1u8 } else { 0u8 }
+    let hr = if fp != 0u64 { WgcVtbl.session_put_bool(fp, sess3, v) } else { blood_win_com.E_POINTER }
+    let _ = blood_win_com.iunknown_release(sess3)
+    hr
+}
+
+pub fn wgc_session_start(session: u64) -> i32 needs { std.Unsafe, WgcVtbl } {
+    if session == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let fp = blood_win_com.vtbl_slot(session, VTBL_WGC_SESSION_START_CAPTURE)
+    if fp == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    WgcVtbl.session_start_capture(fp, session)
+}
+
+pub fn wgc_try_get_next_frame(pool: u64, mut out_frame: u64) -> i32 needs { std.Unsafe, WgcVtbl } {
+    out_frame = 0u64
+    if pool == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let fp = blood_win_com.vtbl_slot(pool, VTBL_WGC_POOL_TRY_GET_NEXT_FRAME)
+    if fp == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    WgcVtbl.pool_try_get_next_frame(fp, pool, mut out_frame)
+}
+
+pub fn wgc_frame_get_content_size(
+    frame: u64,
+    mut out_w: i32,
+    mut out_h: i32
+) -> i32 needs { std.Unsafe, WgcVtbl } {
+    out_w = 0i32
+    out_h = 0i32
+    if frame == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let fp = blood_win_com.vtbl_slot(frame, VTBL_WGC_FRAME_GET_CONTENT_SIZE)
+    if fp == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let sz = WgcSizeInt32 { width: 0i32, height: 0i32 }
+    let hr = WgcVtbl.frame_get_content_size(fp, frame, mut sz)
+    if blood_win_com.succeeded(hr) {
+        out_w = sz.width
+        out_h = sz.height
+    }
+    hr
+}
+
+pub fn wgc_frame_get_texture2d(
+    frame: u64,
+    mut out_tex: u64
+) -> i32 needs { std.Unsafe, blood_win_com.ComVtbl, WgcVtbl } {
+    out_tex = 0u64
+    if frame == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let surface: u64 = 0u64
+    let fp_s = blood_win_com.vtbl_slot(frame, VTBL_WGC_FRAME_GET_SURFACE)
+    if fp_s == 0u64 {
+        return blood_win_com.E_POINTER
+    }
+    let hr_s = WgcVtbl.frame_get_surface(fp_s, frame, mut surface)
+    if blood_win_com.failed(hr_s) || surface == 0u64 {
+        return if blood_win_com.failed(hr_s) { hr_s } else { blood_win_com.E_FAIL }
+    }
+    let access: u64 = 0u64
+    let hr_qi = blood_win_com.iunknown_query_interface(surface, iid_idirect3d_dxgi_interface_access(), mut access)
+    let _ = blood_win_com.iunknown_release(surface)
+    if blood_win_com.failed(hr_qi) || access == 0u64 {
+        return if blood_win_com.failed(hr_qi) { hr_qi } else { blood_win_com.E_NOINTERFACE }
+    }
+    let fp_g = blood_win_com.vtbl_slot(access, VTBL_D3D_DXGI_ACCESS_GET_INTERFACE)
+    let hr_tex = if fp_g != 0u64 {
+        WgcVtbl.dxgi_access_get_interface(fp_g, access, iid_id3d11_texture2d(), mut out_tex)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    let _ = blood_win_com.iunknown_release(access)
+    hr_tex
+}
+
+pub fn wgc_close_if_closable(obj: u64) -> i32 needs { std.Unsafe, blood_win_com.ComVtbl, WgcVtbl } {
+    if obj == 0u64 {
+        return blood_win_com.S_OK
+    }
+    let closable: u64 = 0u64
+    let hr_qi = blood_win_com.iunknown_query_interface(obj, blood_win_com.iid_iclosable(), mut closable)
+    if blood_win_com.failed(hr_qi) || closable == 0u64 {
+        return hr_qi
+    }
+    let fp = blood_win_com.vtbl_slot(closable, VTBL_ICLOSABLE_CLOSE)
+    let hr = if fp != 0u64 { WgcVtbl.iclosable_close(fp, closable) } else { blood_win_com.E_POINTER }
+    let _ = blood_win_com.iunknown_release(closable)
+    hr
+}
+
+pub fn wgc_create_d3d11_and_winrt_device(
+    mut state: WgcSessionState
+) -> i32 needs { std.Unsafe, blood_win_com.ComVtbl, WgcWinApi } {
+    let dev: u64 = 0u64
+    let ctx: u64 = 0u64
+    let fl: u32 = 0u32
+    let hr = WgcWinApi.d3d11_create_device(
+        0u64,
+        D3D_DRIVER_TYPE_HARDWARE,
+        0u64,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        0u64,
+        0u32,
+        D3D11_SDK_VERSION,
+        mut dev,
+        mut fl,
+        mut ctx
+    )
+    if blood_win_com.failed(hr) || dev == 0u64 {
+        state.last_hr = hr
+        state.status = WgcSessionStatus.Failed
+        return hr
+    }
+    state.d3d_device = dev
+    state.d3d_ctx = ctx
+
+    let dxgi_dev: u64 = 0u64
+    let hr_dxgi = blood_win_com.iunknown_query_interface(dev, iid_idxgi_device(), mut dxgi_dev)
+    if blood_win_com.failed(hr_dxgi) || dxgi_dev == 0u64 {
+        state.last_hr = hr_dxgi
+        state.status = WgcSessionStatus.Failed
+        return hr_dxgi
+    }
+    state.dxgi_device = dxgi_dev
+
+    let winrt_dev: u64 = 0u64
+    let hr_wr = WgcWinApi.create_d3d11_device_from_dxgi_device(dxgi_dev, mut winrt_dev)
+    if blood_win_com.failed(hr_wr) || winrt_dev == 0u64 {
+        state.last_hr = hr_wr
+        state.status = WgcSessionStatus.Failed
+        return hr_wr
+    }
+    state.winrt_device = winrt_dev
+    state.status = WgcSessionStatus.Initialized
+    state.last_hr = blood_win_com.S_OK
+    blood_win_com.S_OK
+}
+
+priv fn wgc_start_with_item(
+    mut state: WgcSessionState,
+    item: u64,
+    num_buffers: i32,
+    free_threaded: bool,
+    cursor_capture: bool,
+    border_required: bool
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, blood_win_com.CallbackApi, WgcWinApi, WgcVtbl, WgcCbSyms } {
+    state.capture_item = item
+    state.buffer_count = if num_buffers > 0i32 { num_buffers } else { WGC_DEFAULT_BUFFER_COUNT }
+    state.free_threaded = free_threaded
+    state.cursor_capture_enabled = cursor_capture
+    state.border_required = border_required
+
+    let hr_dev = wgc_create_d3d11_and_winrt_device(mut state)
+    if blood_win_com.failed(hr_dev) {
+        wgc_teardown(mut state)
+        return hr_dev
+    }
+
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let hr_sz = wgc_get_item_size(state.capture_item, mut w, mut h)
+    if blood_win_com.failed(hr_sz) || !wgc_validate_capture_size(w, h) {
+        state.last_hr = if blood_win_com.failed(hr_sz) { hr_sz } else { blood_win_com.E_INVALIDARG }
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    state.width = w
+    state.height = h
+
+    // Register Closed event handler via @export + @c_symbol + com_callback_alloc.
+    let closed_cb = wgc_alloc_closed_callback(0u64)
+    if closed_cb == 0u64 {
+        state.last_hr = blood_win_com.E_OUTOFMEMORY
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    state.closed_cb = closed_cb
+    let c_tok: i64 = 0i64
+    let fp_add_closed = blood_win_com.vtbl_slot(state.capture_item, VTBL_WGC_ITEM_ADD_CLOSED)
+    if fp_add_closed != 0u64 {
+        let hr_c = WgcVtbl.item_add_closed(fp_add_closed, state.capture_item, closed_cb, mut c_tok)
+        if blood_win_com.succeeded(hr_c) {
+            state.closed_token = c_tok
+        }
+    }
+
+    // Create frame pool (free-threaded preferred, fallback to Create).
+    let pool: u64 = 0u64
+    let hr_pool = if free_threaded {
+        wgc_create_frame_pool_free_threaded(state.winrt_device, WGC_PIXEL_FORMAT_BGRA8, state.buffer_count, w, h, mut pool)
+    } else {
+        wgc_create_frame_pool(state.winrt_device, WGC_PIXEL_FORMAT_BGRA8, state.buffer_count, w, h, mut pool)
+    }
+    if blood_win_com.failed(hr_pool) || pool == 0u64 {
+        state.last_hr = if blood_win_com.failed(hr_pool) { hr_pool } else { blood_win_com.E_FAIL }
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    state.frame_pool = pool
+
+    // Register FrameArrived event handler.
+    let frame_cb = wgc_alloc_frame_arrived_callback(0u64)
+    if frame_cb == 0u64 {
+        state.last_hr = blood_win_com.E_OUTOFMEMORY
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    state.frame_arrived_cb = frame_cb
+    let f_tok: i64 = 0i64
+    let fp_add_frame = blood_win_com.vtbl_slot(state.frame_pool, VTBL_WGC_POOL_ADD_FRAME_ARRIVED)
+    if fp_add_frame != 0u64 {
+        let hr_f = WgcVtbl.pool_add_frame_arrived(fp_add_frame, state.frame_pool, frame_cb, mut f_tok)
+        if blood_win_com.succeeded(hr_f) {
+            state.frame_arrived_token = f_tok
+        }
+    }
+
+    // Create GraphicsCaptureSession.
+    let session: u64 = 0u64
+    let fp_cs = blood_win_com.vtbl_slot(state.frame_pool, VTBL_WGC_POOL_CREATE_SESSION)
+    let hr_cs = if fp_cs != 0u64 {
+        WgcVtbl.pool_create_session(fp_cs, state.frame_pool, state.capture_item, mut session)
+    } else {
+        blood_win_com.E_POINTER
+    }
+    if blood_win_com.failed(hr_cs) || session == 0u64 {
+        state.last_hr = if blood_win_com.failed(hr_cs) { hr_cs } else { blood_win_com.E_FAIL }
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    state.session = session
+
+    // Optional Windows 10/11 session settings (best-effort if older OS lacks v2/v3).
+    let _ = wgc_session_set_cursor_capture(state.session, cursor_capture)
+    let _ = wgc_session_set_border_required(state.session, border_required)
+
+    let hr_start = wgc_session_start(state.session)
+    if blood_win_com.failed(hr_start) {
+        state.last_hr = hr_start
+        wgc_teardown(mut state)
+        state.status = WgcSessionStatus.Failed
+        return hr_start
+    }
+
+    state.status = WgcSessionStatus.Capturing
+    state.last_hr = blood_win_com.S_OK
+    blood_win_com.S_OK
+}
+
+@derive(Copy)
+pub struct WgcCaptureOptions {
+    pub num_buffers: i32
+    pub free_threaded: bool
+    pub cursor_capture: bool
+    pub border_required: bool
+}
+
+pub fn wgc_capture_options_default() -> WgcCaptureOptions {
+    WgcCaptureOptions {
+        num_buffers: 2i32,
+        free_threaded: true,
+        cursor_capture: false,
+        border_required: false,
+    }
+}
+
+pub fn wgc_start_capture_window(
+    mut state: WgcSessionState,
+    hwnd: u64,
+    opts: WgcCaptureOptions
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, blood_win_com.CallbackApi, WgcWinApi, WgcVtbl, WgcCbSyms } {
+    wgc_teardown(mut state)
+    let item: u64 = 0u64
+    let hr_item = wgc_create_item_for_window(hwnd, mut item)
+    if blood_win_com.failed(hr_item) || item == 0u64 {
+        state.last_hr = if blood_win_com.failed(hr_item) { hr_item } else { blood_win_com.E_FAIL }
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    wgc_start_with_item(mut state, item, opts.num_buffers, opts.free_threaded, opts.cursor_capture, opts.border_required)
+}
+
+pub fn wgc_start_capture_monitor(
+    mut state: WgcSessionState,
+    hmonitor: u64,
+    opts: WgcCaptureOptions
+) -> i32 needs { std.Unsafe, blood_win_com.WinRtApi, blood_win_com.ComVtbl, blood_win_com.CallbackApi, WgcWinApi, WgcVtbl, WgcCbSyms } {
+    wgc_teardown(mut state)
+    let item: u64 = 0u64
+    let hr_item = wgc_create_item_for_monitor(hmonitor, mut item)
+    if blood_win_com.failed(hr_item) || item == 0u64 {
+        state.last_hr = if blood_win_com.failed(hr_item) { hr_item } else { blood_win_com.E_FAIL }
+        state.status = WgcSessionStatus.Failed
+        return state.last_hr
+    }
+    wgc_start_with_item(mut state, item, opts.num_buffers, opts.free_threaded, opts.cursor_capture, opts.border_required)
+}
+
+/// Deterministic zero-leak teardown releasing session, frame pool, item,
+/// event tokens, D3D11/DXGI/WinRT devices, and event handler callbacks.
+pub fn wgc_teardown(
+    mut state: WgcSessionState
+) needs { std.Unsafe, blood_win_com.ComVtbl, blood_win_com.CallbackApi, WgcVtbl } {
+    if state.session != 0u64 {
+        let _ = wgc_close_if_closable(state.session)
+        let _ = blood_win_com.iunknown_release(state.session)
+        state.session = 0u64
+    }
+
+    if state.frame_pool != 0u64 {
+        if state.frame_arrived_token != 0i64 {
+            let fp_rm = blood_win_com.vtbl_slot(state.frame_pool, VTBL_WGC_POOL_REMOVE_FRAME_ARRIVED)
+            if fp_rm != 0u64 {
+                let _ = WgcVtbl.pool_remove_frame_arrived(fp_rm, state.frame_pool, state.frame_arrived_token)
+            }
+            state.frame_arrived_token = 0i64
+        }
+        let _ = wgc_close_if_closable(state.frame_pool)
+        let _ = blood_win_com.iunknown_release(state.frame_pool)
+        state.frame_pool = 0u64
+    }
+
+    if state.capture_item != 0u64 {
+        if state.closed_token != 0i64 {
+            let fp_rm_c = blood_win_com.vtbl_slot(state.capture_item, VTBL_WGC_ITEM_REMOVE_CLOSED)
+            if fp_rm_c != 0u64 {
+                let _ = WgcVtbl.item_remove_closed(fp_rm_c, state.capture_item, state.closed_token)
+            }
+            state.closed_token = 0i64
+        }
+        let _ = blood_win_com.iunknown_release(state.capture_item)
+        state.capture_item = 0u64
+    }
+
+    if state.frame_arrived_cb != 0u64 {
+        let _ = blood_win_com.com_callback_release(state.frame_arrived_cb)
+        state.frame_arrived_cb = 0u64
+    }
+    if state.closed_cb != 0u64 {
+        let _ = blood_win_com.com_callback_release(state.closed_cb)
+        state.closed_cb = 0u64
+    }
+
+    if state.winrt_device != 0u64 {
+        let _ = blood_win_com.iunknown_release(state.winrt_device)
+        state.winrt_device = 0u64
+    }
+    if state.dxgi_device != 0u64 {
+        let _ = blood_win_com.iunknown_release(state.dxgi_device)
+        state.dxgi_device = 0u64
+    }
+    if state.d3d_ctx != 0u64 {
+        let _ = blood_win_com.iunknown_release(state.d3d_ctx)
+        state.d3d_ctx = 0u64
+    }
+    if state.d3d_device != 0u64 {
+        let _ = blood_win_com.iunknown_release(state.d3d_device)
+        state.d3d_device = 0u64
+    }
+
+    state.width = 0i32
+    state.height = 0i32
+    state.status = WgcSessionStatus.TornDown
+}
