@@ -1,0 +1,165 @@
+/// Fixed 128-slot `IDWriteTextLayout` line cache ring.
+///
+/// Only visible viewport lines are materialized into the ring. When full, the oldest
+/// slot (ring cursor) is evicted and its previous `layout_ptr` is returned so the
+/// caller can release the COM object via `IUnknown::Release`.
+namespace g4_d2d_text
+
+pub const RING_SLOTS: u64 = 128u64
+
+@derive(Copy)
+pub struct RingSlot {
+    pub occupied: bool
+    pub line_idx: u64
+    pub line_gen: u32
+    pub layout_ptr: u64
+    pub is_card: bool
+}
+
+pub struct LayoutRing {
+    pub slots: Vec<RingSlot>
+    pub cursor: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn ring_new() -> LayoutRing {
+    let slots = Vec.with_capacity<RingSlot>(RING_SLOTS)
+    for _ in 0..RING_SLOTS {
+        slots.push(RingSlot {
+            occupied: false,
+            line_idx: 0u64,
+            line_gen: 0u32,
+            layout_ptr: 0u64,
+            is_card: false,
+        })
+    }
+    LayoutRing {
+        slots: slots,
+        cursor: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+/// Look up a cached `IDWriteTextLayout` for `(line_idx, line_gen)`.
+/// Returns the non-zero `layout_ptr` on hit, or `0` on miss.
+pub fn ring_lookup(mut ring: LayoutRing, line_idx: u64, line_gen: u32) -> u64 {
+    for i in 0..RING_SLOTS {
+        let s = ring.slots[i]
+        if s.occupied && s.line_idx == line_idx && s.line_gen == line_gen && s.layout_ptr != 0u64 {
+            ring.hits += 1u64
+            return s.layout_ptr
+        }
+    }
+    ring.misses += 1u64
+    0u64
+}
+
+/// Insert a newly created `layout_ptr` for `(line_idx, line_gen)` into the ring.
+/// If a stale slot already holds `line_idx` or the cursor slot is occupied, returns
+/// the evicted `layout_ptr` so the caller can call `IUnknown::Release`.
+pub fn ring_insert(mut ring: LayoutRing, line_idx: u64, line_gen: u32, layout_ptr: u64, is_card: bool) -> u64 {
+    // Reuse existing slot for same line_idx (stale generation).
+    for i in 0..RING_SLOTS {
+        let s = ring.slots[i]
+        if s.occupied && s.line_idx == line_idx {
+            let old_ptr = s.layout_ptr
+            ring.slots[i] = RingSlot {
+                occupied: true,
+                line_idx: line_idx,
+                line_gen: line_gen,
+                layout_ptr: layout_ptr,
+                is_card: is_card,
+            }
+            if old_ptr != 0u64 {
+                ring.evictions += 1u64
+            }
+            return old_ptr
+        }
+    }
+    // Otherwise evict at the ring cursor (strictly bounded at RING_SLOTS = 128).
+    let idx = ring.cursor % RING_SLOTS
+    let evicted = ring.slots[idx]
+    let old_ptr = if evicted.occupied { evicted.layout_ptr } else { 0u64 }
+    if evicted.occupied && old_ptr != 0u64 {
+        ring.evictions += 1u64
+    }
+    ring.slots[idx] = RingSlot {
+        occupied: true,
+        line_idx: line_idx,
+        line_gen: line_gen,
+        layout_ptr: layout_ptr,
+        is_card: is_card,
+    }
+    ring.cursor = (idx + 1u64) % RING_SLOTS
+    old_ptr
+}
+
+/// Invalidate any slot matching `line_idx`, returning the evicted `layout_ptr` to release.
+pub fn ring_invalidate_line(mut ring: LayoutRing, line_idx: u64) -> u64 {
+    for i in 0..RING_SLOTS {
+        let s = ring.slots[i]
+        if s.occupied && s.line_idx == line_idx {
+            let old_ptr = s.layout_ptr
+            ring.slots[i] = RingSlot {
+                occupied: false,
+                line_idx: 0u64,
+                line_gen: 0u32,
+                layout_ptr: 0u64,
+                is_card: false,
+            }
+            return old_ptr
+        }
+    }
+    0u64
+}
+
+/// Count currently occupied slots (always <= RING_SLOTS == 128).
+pub fn ring_occupied_count(ring: LayoutRing) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..RING_SLOTS {
+        if ring.slots[i].occupied {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Sort a slice of latency samples (in microseconds) using insertion sort.
+pub fn sort_u64_vec(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+/// Compute nearest-rank percentile `p` (0..=100) on a sorted non-empty Vec<u64>.
+pub fn percentile_sorted(xs: [u64], p: u64) -> u64 {
+    let n = xs.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if p == 0u64 {
+        return xs[0]
+    }
+    let idx = ((n * p) + 99u64) / 100u64
+    if idx == 0u64 {
+        xs[0]
+    } else if idx >= n {
+        xs[n - 1u64]
+    } else {
+        xs[idx - 1u64]
+    }
+}

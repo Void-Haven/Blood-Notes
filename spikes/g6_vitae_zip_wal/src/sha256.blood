@@ -1,0 +1,104 @@
+namespace g6_vitae_zip_wal
+
+@derive(Copy)
+pub struct Sha256State {
+    alg: u64
+    hhash: u64
+}
+
+pub fn new_sha256() -> Result<Sha256State, str> needs { WinBCrypt } {
+    let alg: u64 = 0u64
+    let alg_name = utf8_to_utf16_z("SHA256")
+    let st = WinBCrypt.BCryptOpenAlgorithmProvider(mut alg, alg_name.view_of(), 0u64, 0u32)
+    keep_u16(alg_name)
+    if st != 0i32 || alg == 0u64 {
+        return .Err("BCryptOpenAlgorithmProvider(SHA256) failed: ${st}")
+    }
+    let hhash: u64 = 0u64
+    let st2 = WinBCrypt.BCryptCreateHash(alg, mut hhash, 0u64, 0u32, 0u64, 0u32, 0u32)
+    if st2 != 0i32 || hhash == 0u64 {
+        let _ = WinBCrypt.BCryptCloseAlgorithmProvider(alg, 0u32)
+        return .Err("BCryptCreateHash(SHA256) failed: ${st2}")
+    }
+    .Ok(Sha256State { alg: alg, hhash: hhash })
+}
+
+pub fn sha256_update(st: Sha256State, data: [u8]) -> Result<(), str> needs { WinBCrypt } {
+    if data.len() == 0u64 {
+        return .Ok(())
+    }
+    let off: u64 = 0u64
+    let total = data.len()
+    while off < total {
+        let rem = total - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let sl = data[off..(off + chunk.to_u64())]
+        let rc = WinBCrypt.BCryptHashData(st.hhash, sl, chunk, 0u32)
+        if rc != 0i32 {
+            return .Err("BCryptHashData failed: ${rc}")
+        }
+        off += chunk.to_u64()
+    }
+    .Ok(())
+}
+
+pub fn sha256_finish(st: Sha256State) -> Result<Vec<u8>, str> needs { WinBCrypt } {
+    let out = Vec.filled<u8>(32u64, 0u8)
+    let rc = WinBCrypt.BCryptFinishHash(st.hhash, mut out.items.slice_mut(0u64, 32u64), 32u32, 0u32)
+    let _ = WinBCrypt.BCryptDestroyHash(st.hhash)
+    let _ = WinBCrypt.BCryptCloseAlgorithmProvider(st.alg, 0u32)
+    if rc != 0i32 {
+        return .Err("BCryptFinishHash failed: ${rc}")
+    }
+    .Ok(out)
+}
+
+pub fn sha256_abort(st: Sha256State) needs { WinBCrypt } {
+    if st.hhash != 0u64 {
+        let _ = WinBCrypt.BCryptDestroyHash(st.hhash)
+    }
+    if st.alg != 0u64 {
+        let _ = WinBCrypt.BCryptCloseAlgorithmProvider(st.alg, 0u32)
+    }
+}
+
+pub fn sha256_bytes(data: [u8]) -> Result<Vec<u8>, str> needs { WinBCrypt } {
+    let st = match new_sha256() {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    match sha256_update(st, data) {
+        .Ok(()) => ()
+        .Err(e) => {
+            sha256_abort(st)
+            return .Err(e)
+        }
+    }
+    sha256_finish(st)
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 0x30u8 + v } else { 0x61u8 + (v - 10u8) }
+}
+
+pub fn to_hex_lower(bytes: [u8]) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_nibble((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    try {
+        Result.Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Result.Err("hex encoding produced invalid UTF-8")
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> Result<str, str> needs { WinBCrypt } {
+    let digest = match sha256_bytes(data) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    to_hex_lower(digest.view_of())
+}

@@ -1,0 +1,102 @@
+namespace g5_gtx980_vram
+
+// ============================================================================
+// Unit & ABI Layout Tests for Gate G5 (g5_gtx980_vram)
+// ============================================================================
+
+test "H264 replay ring enforces 24 MiB cap with FIFO eviction and keyframe tracking" {
+    let cap = 1000u64
+    let r = ring_new(cap)
+    assert r.total_bytes == 0u64
+    assert r.keyframes == 0u64
+
+    assert ring_push(mut r, 400u64, 0i64, true)
+    assert ring_push(mut r, 400u64, 333333i64, false)
+    assert r.total_bytes == 800u64
+    assert r.keyframes == 1u64
+    assert r.evicted_chunks == 0u64
+
+    // Pushing 400 bytes evicts oldest keyframe (400 bytes)
+    assert ring_push(mut r, 400u64, 666666i64, false)
+    assert r.total_bytes == 800u64
+    assert r.evicted_chunks == 1u64
+    assert r.evicted_bytes == 400u64
+    assert r.keyframes == 0u64
+
+    // Oversized frame is rejected cleanly without modifying existing ring state
+    assert !ring_push(mut r, 1001u64, 999999i64, true)
+    assert r.dropped_oversize == 1u64
+    assert r.total_bytes == 800u64
+
+    // Zero-length frame is rejected
+    assert !ring_push(mut r, 0u64, 1000000i64, false)
+
+    // Clear resets byte and keyframe counters
+    ring_clear(mut r)
+    assert r.total_bytes == 0u64
+    assert r.keyframes == 0u64
+    assert G5_H264_RING_CAP_BYTES == 25165824u64
+}
+
+test "NV12 2-surface pool ping-pongs and reallocates on dim change" {
+    let p = nv12_pool_new()
+    assert !nv12_pool_configure(mut p, 1281i32, 720i32) // odd width rejected
+    assert nv12_pool_configure(mut p, 1280i32, 720i32)
+    assert p.realloc_count == 1u64
+    assert !nv12_pool_configure(mut p, 1280i32, 720i32) // unchanged dims
+
+    assert nv12_pool_advance(mut p) == 0u64
+    assert nv12_pool_advance(mut p) == 1u64
+    assert nv12_pool_advance(mut p) == 0u64
+    assert p.has_frame
+
+    // Dimension change resets indices and bumps realloc_count
+    assert nv12_pool_configure(mut p, 640i32, 360i32)
+    assert p.realloc_count == 2u64
+    assert !p.has_frame
+    assert p.write_idx == 0u64
+}
+
+test "ACCESS_LOST exponential backoff follows 50 -> 100 -> 200 -> 400 -> 800 -> 1000ms cap" {
+    let b = backoff_new(50u32, 1000u32)
+    assert backoff_next_ms(mut b) == 50u32
+    assert backoff_next_ms(mut b) == 100u32
+    assert backoff_next_ms(mut b) == 200u32
+    assert backoff_next_ms(mut b) == 400u32
+    assert backoff_next_ms(mut b) == 800u32
+    assert backoff_next_ms(mut b) == 1000u32
+    assert backoff_next_ms(mut b) == 1000u32
+    assert b.attempts == 7u32
+
+    backoff_reset(mut b)
+    assert b.attempts == 0u32
+    assert backoff_next_ms(mut b) == 50u32
+}
+
+test "VRAM pressure planner enforces budget safety reserve and 2 GiB cap" {
+    // Low headroom -> 0 pressure textures
+    assert plan_pressure_textures(4096u64 * 1048576u64, 3900u64 * 1048576u64) == 0u64
+    // Plenty of VRAM -> capped at 2.0 GiB / 64 MiB = 32 textures
+    assert plan_pressure_textures(8192u64 * 1048576u64, 1024u64 * 1048576u64) == 32u64
+    // Typical GTX 980 (4096 MiB budget, 1600 MiB used, 256 MiB reserve = 2240 MiB -> capped at 2048 MiB -> 32)
+    let gtx = plan_pressure_textures(4096u64 * 1048576u64, 1600u64 * 1048576u64)
+    assert gtx == 32u64
+    // Exact tight budget (4096 - 2500 - 256 = 1340 MiB -> 20 textures = 1280 MiB)
+    assert plan_pressure_textures(4096u64 * 1048576u64, 2500u64 * 1048576u64) == 20u64
+    assert signed_delta_mib(1500u64 * 1048576u64, 1600u64 * 1048576u64) == -100i64
+    assert signed_delta_mib(1700u64 * 1048576u64, 1600u64 * 1048576u64) == 100i64
+}
+
+test "Win64 ABI struct sizes match Windows SDK 10.0.26100.0" {
+    assert std.mem.size_of<G5MemoryInfo>() == 32u64
+    assert std.mem.size_of<D2D1PixelFormat>() == 8u64
+    assert std.mem.size_of<D2D1RenderTargetProps>() == 28u64
+    assert std.mem.size_of<D2D1ColorF>() == 16u64
+}
+
+test "reused blood_win_dxgi_mf 720p30 helpers match expected contract" {
+    let (w, h, fps, br) = blood_win_dxgi_mf.normalize_video_params(1280i32, 720i32, 30i32, 4000000i32)
+    assert w == 1280i32 && h == 720i32 && fps == 30i32 && br == 4000000i32
+    assert blood_win_dxgi_mf.dxgi_nv12_size(1280i32, 720i32) == 1382400i64
+    assert blood_win_dxgi_mf.format_video_mode(true, true, true, 1280i32, 720i32, 30i32) == "NVENC H.264 MFT + DXGI GPU-Direct (1280x720@30)"
+}

@@ -1,0 +1,31 @@
+Package {
+    name: "g5_gtx980_vram",
+    version: "0.1.0",
+    entry: "g5_gtx980_vram.main",
+    ffi: Ffi {
+        symbols: ["*", "@indirect"],
+        windows: Link {
+            ld_flags: [
+                "-Wl,/DELAYLOAD:d2d1.dll",
+                "-Wl,/DELAYLOAD:d3d11.dll",
+                "-Wl,/DELAYLOAD:dxgi.dll",
+                "-Wl,/DELAYLOAD:mfplat.dll",
+                "-Wl,/DELAYLOAD:mfreadwrite.dll",
+            ],
+            libs: [
+                "d2d1",
+                "d3d11",
+                "dxgi",
+                "mfplat",
+                "mfuuid",
+                "mfreadwrite",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "kernel32",
+                "gdi32",
+                "user32",
+            ],
+        },
+    },
+}

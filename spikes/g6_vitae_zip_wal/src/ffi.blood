@@ -1,0 +1,242 @@
+namespace g6_vitae_zip_wal
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const GENERIC_READ: u32 = 0x80000000u32
+pub const GENERIC_WRITE: u32 = 0x40000000u32
+pub const FILE_SHARE_READ: u32 = 0x00000001u32
+pub const FILE_SHARE_WRITE: u32 = 0x00000002u32
+
+pub const CREATE_ALWAYS: u32 = 2u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const OPEN_ALWAYS: u32 = 4u32
+
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080u32
+pub const FILE_BEGIN: u32 = 0u32
+pub const FILE_CURRENT: u32 = 1u32
+pub const FILE_END: u32 = 2u32
+
+pub const REPLACEFILE_WRITE_THROUGH: u32 = 0x00000001u32
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001u32
+pub const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008u32
+
+pub const PMC_EX_SIZE: u32 = 80u32
+
+pub extern service WinCMem {
+    fn slice_addr(@ptr p: [u8], val: i32, n: u64) -> u64 = "memset";
+    fn slice_u16_addr(@ptr p: [u16], val: i32, n: u64) -> u64 = "memset";
+}
+
+pub extern service WinIo {
+    fn CreateFileW(@ptr path: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, tmpl: u64) -> u64 = "CreateFileW";
+    fn ReadFile(h: u64, @ptr mut buf: [u8], to_read: u32, mut read_out: u32, ovl: u64) -> i32 = "ReadFile";
+    fn WriteFile(h: u64, @ptr buf: [u8], to_write: u32, mut written: u32, ovl: u64) -> i32 = "WriteFile";
+    fn SetFilePointerEx(h: u64, dist: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx";
+    fn SetEndOfFile(h: u64) -> i32 = "SetEndOfFile";
+    fn GetFileSizeEx(h: u64, mut sz: i64) -> i32 = "GetFileSizeEx";
+    fn FlushFileBuffers(h: u64) -> i32 = "FlushFileBuffers";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn DeleteFileW(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn CreateDirectoryW(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn ReplaceFileW(@ptr replaced: [u16], @ptr replacement: [u16], backup: u64, flags: u32, excl: u64, resv: u64) -> i32 = "ReplaceFileW";
+    fn MoveFileExW(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn QueryPerformanceCounter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn QueryPerformanceFrequency(mut freq: i64) -> i32 = "QueryPerformanceFrequency";
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess";
+    fn K32GetProcessMemoryInfo(proc: u64, @ptr mut ppsmem: [u8], cb: u32) -> i32 = "K32GetProcessMemoryInfo";
+}
+
+pub extern service WinBCrypt {
+    fn BCryptOpenAlgorithmProvider(mut alg: u64, @ptr alg_id: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider";
+    fn BCryptCloseAlgorithmProvider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider";
+    fn BCryptCreateHash(alg: u64, mut hhash: u64, obj: u64, obj_len: u32, secret: u64, secret_len: u32, flags: u32) -> i32 = "BCryptCreateHash";
+    fn BCryptHashData(hhash: u64, @ptr input: [u8], input_len: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn BCryptFinishHash(hhash: u64, @ptr mut out: [u8], out_len: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn BCryptDestroyHash(hhash: u64) -> i32 = "BCryptDestroyHash";
+}
+
+pub fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn keep_u8(_v: Vec<u8>) {}
+pub fn keep_u16(_v: Vec<u16>) {}
+
+pub fn rd16_le(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    b0 | (b1 << 8)
+}
+
+pub fn rd32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn rd64_le(data: [u8], off: u64) -> u64 {
+    let lo = rd32_le(data, off).to_u64()
+    let hi = rd32_le(data, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn qpc_freq() -> i64 needs { WinIo } {
+    let f: i64 = 0i64
+    let _ = WinIo.QueryPerformanceFrequency(mut f)
+    if f <= 0i64 { 1i64 } else { f }
+}
+
+pub fn qpc_now() -> i64 needs { WinIo } {
+    let c: i64 = 0i64
+    let _ = WinIo.QueryPerformanceCounter(mut c)
+    c
+}
+
+pub fn elapsed_us(start: i64, end: i64, freq: i64) -> u64 {
+    if end <= start || freq <= 0i64 {
+        return 0u64
+    }
+    let delta = (end - start).to_u64()
+    let f = freq.to_u64()
+    (delta * 1000000u64) / f
+}
+
+pub fn get_private_usage_bytes() -> u64 needs { WinIo } {
+    let buf = Vec.filled<u8>(PMC_EX_SIZE.to_u64(), 0u8)
+    let m = buf.items.slice_mut(0u64, PMC_EX_SIZE.to_u64())
+    m[0] = PMC_EX_SIZE.to_u8()
+    let proc = WinIo.GetCurrentProcess()
+    let ok = WinIo.K32GetProcessMemoryInfo(proc, mut buf.items.slice_mut(0u64, PMC_EX_SIZE.to_u64()), PMC_EX_SIZE)
+    if ok == 0i32 {
+        return 0u64
+    }
+    // PROCESS_MEMORY_COUNTERS_EX.PrivateUsage is at offset 72 (SIZE_T = u64 on Win64)
+    rd64_le(buf.view_of(), 72u64)
+}
+
+pub fn open_read(path: str) -> u64 needs { WinIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinIo.CreateFileW(w.view_of(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0u64, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0u64)
+    keep_u16(w)
+    h
+}
+
+pub fn open_write_create(path: str) -> u64 needs { WinIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinIo.CreateFileW(w.view_of(), GENERIC_WRITE, FILE_SHARE_READ, 0u64, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0u64)
+    keep_u16(w)
+    h
+}
+
+pub fn open_rw_always(path: str) -> u64 needs { WinIo } {
+    let w = utf8_to_utf16_z(path)
+    let h = WinIo.CreateFileW(w.view_of(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, 0u64, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0u64)
+    keep_u16(w)
+    h
+}
+
+pub fn write_all(h: u64, data: [u8]) -> bool needs { WinIo } {
+    let total = data.len()
+    let off: u64 = 0u64
+    while off < total {
+        let rem = total - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let wrote: u32 = 0u32
+        let sl = data[off..(off + chunk.to_u64())]
+        if WinIo.WriteFile(h, sl, chunk, mut wrote, 0u64) == 0i32 || wrote == 0u32 {
+            return false
+        }
+        off += wrote.to_u64()
+    }
+    true
+}
+
+pub fn read_exact(h: u64, mut buf: Vec<u8>, want: u64) -> bool needs { WinIo } {
+    let off: u64 = 0u64
+    while off < want {
+        let rem = want - off
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let got: u32 = 0u32
+        if WinIo.ReadFile(h, mut buf.items.slice_mut(off, off + chunk.to_u64()), chunk, mut got, 0u64) == 0i32 || got == 0u32 {
+            return false
+        }
+        off += got.to_u64()
+    }
+    true
+}
+
+pub fn file_size(h: u64) -> u64 needs { WinIo } {
+    let sz: i64 = 0i64
+    if WinIo.GetFileSizeEx(h, mut sz) == 0i32 || sz < 0i64 {
+        return 0u64
+    }
+    sz.to_u64()
+}
+
+pub fn seek_abs(h: u64, pos: u64) -> bool needs { WinIo } {
+    let new_pos: i64 = 0i64
+    WinIo.SetFilePointerEx(h, pos.to_i64(), mut new_pos, FILE_BEGIN) != 0i32
+}
+
+pub fn seek_end(h: u64) -> u64 needs { WinIo } {
+    let new_pos: i64 = 0i64
+    if WinIo.SetFilePointerEx(h, 0i64, mut new_pos, FILE_END) == 0i32 || new_pos < 0i64 {
+        return 0u64
+    }
+    new_pos.to_u64()
+}
+
+pub fn flush_file(h: u64) -> bool needs { WinIo } {
+    WinIo.FlushFileBuffers(h) != 0i32
+}
+
+pub fn close_file(h: u64) needs { WinIo } {
+    if h != INVALID_HANDLE_VALUE && h != 0u64 {
+        let _ = WinIo.CloseHandle(h)
+    }
+}
+
+pub fn delete_file(path: str) needs { WinIo } {
+    let w = utf8_to_utf16_z(path)
+    let _ = WinIo.DeleteFileW(w.view_of())
+    keep_u16(w)
+}
+
+pub fn make_dir(path: str) needs { WinIo } {
+    let w = utf8_to_utf16_z(path)
+    let _ = WinIo.CreateDirectoryW(w.view_of(), 0u64)
+    keep_u16(w)
+}
+
+pub fn replace_file_atomic(target: str, replacement: str) -> bool needs { WinIo } {
+    let wt = utf8_to_utf16_z(target)
+    let wr = utf8_to_utf16_z(replacement)
+    let ok = WinIo.ReplaceFileW(wt.view_of(), wr.view_of(), 0u64, REPLACEFILE_WRITE_THROUGH, 0u64, 0u64)
+    keep_u16(wt)
+    keep_u16(wr)
+    ok != 0i32
+}
+
+pub fn move_file_replace(src: str, dst: str) -> bool needs { WinIo } {
+    let ws = utf8_to_utf16_z(src)
+    let wd = utf8_to_utf16_z(dst)
+    let ok = WinIo.MoveFileExW(ws.view_of(), wd.view_of(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    keep_u16(ws)
+    keep_u16(wd)
+    ok != 0i32
+}
