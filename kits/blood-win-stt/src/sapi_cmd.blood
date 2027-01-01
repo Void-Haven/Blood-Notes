@@ -1,0 +1,300 @@
+/// Offline SAPI5 Command & Control Grammar COM vtable bindings and
+/// 9-command utterance classifier that consumes commands before dictation.
+namespace blood_win_stt
+
+// SAPI5 COM vtable slot indices (IUnknown occupies slots 0..=2).
+pub const VTBL_ISP_RECOGNIZER_SET_INPUT: u64 = 12u64
+pub const VTBL_ISP_RECOGNIZER_CREATE_RECO_CONTEXT: u64 = 17u64
+pub const VTBL_ISP_RECOGNIZER_SET_RECO_STATE: u64 = 20u64
+
+pub const VTBL_ISP_RECO_CONTEXT_CREATE_GRAMMAR: u64 = 16u64
+pub const VTBL_ISP_RECO_CONTEXT_SET_CONTEXT_STATE: u64 = 20u64
+
+pub const VTBL_ISP_RECO_GRAMMAR_GET_RULE: u64 = 9u64
+pub const VTBL_ISP_RECO_GRAMMAR_ADD_WORD_TRANSITION: u64 = 12u64
+pub const VTBL_ISP_RECO_GRAMMAR_COMMIT: u64 = 14u64
+pub const VTBL_ISP_RECO_GRAMMAR_SET_RULE_STATE: u64 = 16u64
+pub const VTBL_ISP_RECO_GRAMMAR_SET_GRAMMAR_STATE: u64 = 20u64
+
+// Dedicated @indirect service for offline SAPI5 Command & Control COM vtable calls.
+// Strictly separate from any @c_fn callbacks; never call com_callback_alloc_from_exports.
+extern service SapiCmdVtbl {
+    @indirect fn iunknown_release(fp: u64, self_ptr: u64) -> u32
+    @indirect fn sp_recognizer_set_input(fp: u64, this: u64, input_obj: u64, allow_format_changes: i32) -> i32
+    @indirect fn sp_recognizer_create_reco_context(fp: u64, this: u64, mut out_ctx: u64) -> i32
+    @indirect fn sp_recognizer_set_reco_state(fp: u64, this: u64, state: i32) -> i32
+
+    @indirect fn sp_reco_context_create_grammar(fp: u64, this: u64, grammar_id: u64, mut out_grammar: u64) -> i32
+    @indirect fn sp_reco_context_set_context_state(fp: u64, this: u64, state: i32) -> i32
+
+    @indirect fn sp_reco_grammar_get_rule(
+        fp: u64,
+        this: u64,
+        rule_name_utf16: u64,
+        rule_id: u32,
+        attributes: u32,
+        create_if_not_exist: i32,
+        mut out_initial_state: u64,
+    ) -> i32
+    @indirect fn sp_reco_grammar_add_word_transition(
+        fp: u64,
+        this: u64,
+        from_state: u64,
+        to_state: u64,
+        word_utf16: u64,
+        separators_utf16: u64,
+        weight: u32,
+        prop_info: u64,
+    ) -> i32
+    @indirect fn sp_reco_grammar_commit(fp: u64, this: u64, reserved: u32) -> i32
+    @indirect fn sp_reco_grammar_set_rule_state(fp: u64, this: u64, rule_name_utf16: u64, reserved: u64, state: i32) -> i32
+    @indirect fn sp_reco_grammar_set_grammar_state(fp: u64, this: u64, state: i32) -> i32
+}
+
+/// Win64 16-byte GUID / IID / CLSID representation (local, standalone).
+@repr(C) @derive(Copy)
+pub struct SttGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+priv fn stt_guid_from_parts(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> SttGuid {
+    SttGuid {
+        data1: data1,
+        data2: data2,
+        data3: data3,
+        data4: data4,
+    }
+}
+
+/// CLSID_SpInprocRecognizer: {41B89B6B-9399-11D2-9623-00C04F8EE628}
+pub fn guid_clsid_sp_inproc_recognizer() -> SttGuid {
+    stt_guid_from_parts(
+        0x41B89B6Bu32,
+        0x9399u16,
+        0x11D2u16,
+        [0x96u8, 0x23u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+    )
+}
+
+/// IID_ISpRecognizer: {C2B5F241-DAA0-4507-9E16-5A1EAA2B7A5C}
+pub fn guid_iid_isp_recognizer() -> SttGuid {
+    stt_guid_from_parts(
+        0xC2B5F241u32,
+        0xDAA0u16,
+        0x4507u16,
+        [0x9Eu8, 0x16u8, 0x5Au8, 0x1Eu8, 0xAAu8, 0x2Bu8, 0x7Au8, 0x5Cu8],
+    )
+}
+
+/// IID_ISpRecoContext: {F740A62F-7C15-489E-8234-940A33D9272D}
+pub fn guid_iid_isp_reco_context() -> SttGuid {
+    stt_guid_from_parts(
+        0xF740A62Fu32,
+        0x7C15u16,
+        0x489Eu16,
+        [0x82u8, 0x34u8, 0x94u8, 0x0Au8, 0x33u8, 0xD9u8, 0x27u8, 0x2Du8],
+    )
+}
+
+/// IID_ISpRecoGrammar: {2177DB29-7F45-47D0-8554-067E91C80502}
+pub fn guid_iid_isp_reco_grammar() -> SttGuid {
+    stt_guid_from_parts(
+        0x2177DB29u32,
+        0x7F45u16,
+        0x47D0u16,
+        [0x85u8, 0x54u8, 0x06u8, 0x7Eu8, 0x91u8, 0xC8u8, 0x05u8, 0x02u8],
+    )
+}
+
+/// Wrapper around an offline SAPI5 in-proc recognizer, context, and C&C grammar.
+@derive(Copy)
+pub struct Sapi5CommandGrammar {
+    pub recognizer: u64
+    pub reco_context: u64
+    pub reco_grammar: u64
+    pub grammar_id: u64
+    pub is_active: bool
+}
+
+pub fn Sapi5CommandGrammar.new(grammar_id: u64) -> Sapi5CommandGrammar {
+    Sapi5CommandGrammar {
+        recognizer: 0u64,
+        reco_context: 0u64,
+        reco_grammar: 0u64,
+        grammar_id: grammar_id,
+        is_active: false,
+    }
+}
+
+pub fn Sapi5CommandGrammar.is_bound(g: Sapi5CommandGrammar) -> bool {
+    g.recognizer != 0u64 && g.reco_context != 0u64 && g.reco_grammar != 0u64
+}
+
+priv fn release_com_ptr(mut obj: u64) needs { std.Unsafe, SapiCmdVtbl } {
+    if obj == 0u64 {
+        return
+    }
+    let ptr = obj
+    obj = 0u64
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(ptr))
+    if vtbl == 0u64 {
+        return
+    }
+    let fp = std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), 2u64))
+    if fp != 0u64 {
+        let _ = SapiCmdVtbl.iunknown_release(fp, ptr)
+    }
+}
+
+pub fn sapi5_grammar_release(mut g: Sapi5CommandGrammar) needs { std.Unsafe, SapiCmdVtbl } {
+    release_com_ptr(mut g.reco_grammar)
+    release_com_ptr(mut g.reco_context)
+    release_com_ptr(mut g.recognizer)
+    g.is_active = false
+}
+
+/// The 9 canonical Blood Notes offline voice commands.
+@derive(Copy, Eq)
+pub enum VoiceCommand {
+    ClipThat,
+    Screenshot,
+    TranslateThis,
+    StartDictation,
+    StopDictation,
+    StartRecording,
+    StopRecording,
+    NewNote,
+    StopReading,
+}
+
+/// Result of routing a recognized utterance: commands are always consumed
+/// and never forwarded as dictation text.
+pub enum UtteranceRoute {
+    Empty,
+    Command(VoiceCommand),
+    Dictation(str),
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Normalize STT text: lowercase ASCII, trim leading/trailing whitespace and
+/// punctuation, and collapse internal whitespace runs to a single space.
+pub fn normalize_stt_text(raw: str) -> str {
+    let len = raw.len()
+    if len == 0u64 {
+        return ""
+    }
+
+    let start: u64 = 0u64
+    while start < len {
+        let b = raw.byte(start)
+        if is_ascii_ws(b) || is_ascii_punct(b) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+
+    if start >= len {
+        return ""
+    }
+
+    let end: u64 = len
+    while end > start {
+        let b = raw.byte(end - 1u64)
+        if is_ascii_ws(b) || is_ascii_punct(b) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let pending_space: bool = false
+    let i: u64 = start
+    while i < end {
+        let b = raw.byte(i)
+        if is_ascii_ws(b) {
+            pending_space = true
+        } else {
+            if pending_space {
+                out.push_byte(32u8)
+                pending_space = false
+            }
+            out.push_byte(to_ascii_lower(b))
+        }
+        i += 1u64
+    }
+
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+/// Match a raw utterance against the 9 canonical voice commands.
+pub fn match_voice_command(raw: str) -> Option<VoiceCommand> {
+    let norm = normalize_stt_text(raw)
+    if norm == "clip that" {
+        return .Some(VoiceCommand.ClipThat)
+    }
+    if norm == "screenshot" {
+        return .Some(VoiceCommand.Screenshot)
+    }
+    if norm == "translate this" {
+        return .Some(VoiceCommand.TranslateThis)
+    }
+    if norm == "start dictation" {
+        return .Some(VoiceCommand.StartDictation)
+    }
+    if norm == "stop dictation" {
+        return .Some(VoiceCommand.StopDictation)
+    }
+    if norm == "start recording" {
+        return .Some(VoiceCommand.StartRecording)
+    }
+    if norm == "stop recording" {
+        return .Some(VoiceCommand.StopRecording)
+    }
+    if norm == "new note" {
+        return .Some(VoiceCommand.NewNote)
+    }
+    if norm == "stop reading" {
+        return .Some(VoiceCommand.StopReading)
+    }
+    .None
+}
+
+/// Classify a raw utterance. If it matches a `VoiceCommand`, it is ALWAYS
+/// returned as `UtteranceRoute.Command(cmd)` and never emitted as dictation.
+pub fn classify_utterance(raw: str) -> UtteranceRoute {
+    let norm = normalize_stt_text(raw)
+    if norm.len() == 0u64 {
+        return UtteranceRoute.Empty
+    }
+    match match_voice_command(norm) {
+        .Some(cmd) => UtteranceRoute.Command(cmd),
+        .None => UtteranceRoute.Dictation(norm),
+    }
+}

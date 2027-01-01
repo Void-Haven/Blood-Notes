@@ -1,0 +1,108 @@
+namespace blood_win_stt
+
+// Opt-in Deepgram Streaming Client over blood_win_websocket.
+//
+// Strictly disabled when dpapi_key_blob is empty. API keys are kept encrypted
+// at rest via blood_win_dpapi_acl (DPAPI) and wiped immediately after building
+// the WebSocket configuration header.
+
+pub enum DeepgramError {
+    DisabledNoKey
+    InvalidHeader(str)
+    DpapiUnprotectFailed
+}
+
+pub struct DeepgramConfig {
+    pub endpoint_url: str
+    pub dpapi_key_blob: Vec<u8>
+    pub sample_rate_hz: u32
+}
+
+pub fn DeepgramConfig.disabled(endpoint_url: str, sample_rate_hz: u32) -> DeepgramConfig {
+    DeepgramConfig {
+        endpoint_url: endpoint_url.clone(),
+        dpapi_key_blob: Vec.new<u8>(),
+        sample_rate_hz: sample_rate_hz,
+    }
+}
+
+pub fn DeepgramConfig.is_enabled(cfg: DeepgramConfig) -> bool {
+    cfg.dpapi_key_blob.len() > 0u64
+}
+
+pub extern service DeepgramCMem {
+    fn memset_slice(@ptr mut p: [u8], val: i32, n: u64) -> u64 = "memset";
+}
+
+pub fn wipe_bytes_local(mut buf: [u8]) {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        buf[i] = 0u8
+        i = i + 1u64
+    }
+}
+
+pub fn wipe_key_buffer(mut key_bytes: Vec<u8>) needs { DeepgramCMem } {
+    let n = key_bytes.len()
+    if n > 0u64 {
+        let _ = DeepgramCMem.memset_slice(mut key_bytes.items.slice_mut(0u64, n), 0i32, n)
+    }
+    key_bytes.clear()
+}
+
+pub struct DeepgramWsConfig {
+    pub url: str
+    pub headers: std.SecureMap<str, str>
+    pub timeout_ms: i32
+}
+
+pub fn build_ws_config_with_key_bytes(
+    cfg: DeepgramConfig,
+    mut key_bytes: Vec<u8>
+) -> Result<DeepgramWsConfig, DeepgramError> {
+    if !cfg.is_enabled() {
+        if key_bytes.len() > 0u64 {
+            wipe_bytes_local(mut key_bytes.items.slice_mut(0u64, key_bytes.len()))
+        }
+        return .Err(.DisabledNoKey)
+    }
+    let key_str = bytes_to_str_lossy(key_bytes.view_of())
+    let headers = new_stt_secure_map()
+    let auth_val = "Token ${key_str}"
+    headers.insert("Authorization", auth_val)
+    if key_bytes.len() > 0u64 {
+        wipe_bytes_local(mut key_bytes.items.slice_mut(0u64, key_bytes.len()))
+    }
+    .Ok(DeepgramWsConfig {
+        url: cfg.endpoint_url.clone(),
+        headers: move headers,
+        timeout_ms: 10000i32,
+    })
+}
+
+pub fn parse_deepgram_response(raw_json: str) -> Option<SttTranscript> {
+    let fields = match parse_json_fields_secure(raw_json) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    let text = try {
+        fields.get("transcript")?.clone()
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let is_final = try {
+        parse_bool_simple(fields.get("is_final")?)
+    } catch {
+        std.NotFound { .. } => false
+    }
+    let confidence = try {
+        parse_f64_simple(fields.get("confidence")?)
+    } catch {
+        std.NotFound { .. } => 0.0f64
+    }
+    .Some(SttTranscript {
+        text: move text,
+        is_final: is_final,
+        confidence: confidence,
+    })
+}

@@ -1,0 +1,421 @@
+namespace blood_win_stt
+
+// Offline synthetic-audio integration tests for blood_win_stt.
+
+fn make_const_i16_frame(n: u64, val: i16) -> Vec<i16> {
+    let out = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(val)
+        i = i + 1u64
+    }
+    move out
+}
+
+fn make_square_wave_i16_frame(n: u64, amp: i16, half_period: u64) -> Vec<i16> {
+    let out = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let phase = (i / half_period) % 2u64
+        if phase == 0u64 {
+            out.push(amp)
+        } else {
+            out.push(0i16 - amp)
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+fn make_bnox_response_bytes(code: u16, req_id: u32, json: str) -> Vec<u8> {
+    let json_bytes = std.bytes.of_str(json)
+    encode_bnox_frame(code, req_id, json_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 1. 64 KB Ring Buffer & Resampling
+// ---------------------------------------------------------------------------
+
+test "ring buffer fixed 64kb capacity and wrap around" {
+    assert(PCM16_RING_CAPACITY_BYTES == 65536u64)
+    let ring = Pcm16RingBuffer.new()
+    assert(ring.capacity_bytes() == 65536u64)
+    assert(ring.available_bytes() == 0u64)
+    assert(ring.free_bytes() == 65536u64)
+
+    // Fill 65500 bytes, then read 10000 bytes so write_pos wraps around.
+    let fill_a = Vec.with_capacity(65500u64)
+    let i: u64 = 0u64
+    while i < 65500u64 {
+        fill_a.push((i % 251u64).to_u8())
+        i = i + 1u64
+    }
+    let w1 = ring.write_bytes(fill_a.view_of())
+    assert(w1 == 65500u64)
+    assert(ring.available_bytes() == 65500u64)
+
+    let r1 = ring.read_bytes(10000u64)
+    assert(r1.len() == 10000u64)
+    assert(r1[0u64] == 0u8)
+    assert(r1[9999u64] == (9999u64 % 251u64).to_u8())
+
+    // Write 1200 bytes across the 64 KB wrap boundary.
+    let wrap = Vec.with_capacity(1200u64)
+    let j: u64 = 0u64
+    while j < 1200u64 {
+        wrap.push(((j * 3u64 + 7u64) % 256u64).to_u8())
+        j = j + 1u64
+    }
+    let w2 = ring.write_bytes(wrap.view_of())
+    assert(w2 == 1200u64)
+    assert(ring.capacity_bytes() == 65536u64)
+    assert(ring.available_bytes() == 56700u64)
+
+    // Drain remaining first chunk and verify wrapped tail matches exactly.
+    let r2 = ring.read_bytes(55500u64)
+    assert(r2.len() == 55500u64)
+    let r3 = ring.read_bytes(1200u64)
+    assert(r3.len() == 1200u64)
+    let k: u64 = 0u64
+    while k < 1200u64 {
+        assert(r3[k] == wrap[k])
+        k = k + 1u64
+    }
+    assert(ring.available_bytes() == 0u64)
+}
+
+test "ring buffer never grows past 64kb" {
+    let ring = Pcm16RingBuffer.new()
+    let big = Vec.with_capacity(70000u64)
+    let i: u64 = 0u64
+    while i < 70000u64 {
+        big.push(42u8)
+        i = i + 1u64
+    }
+    let written = ring.write_bytes(big.view_of())
+    assert(written == PCM16_RING_CAPACITY_BYTES)
+    assert(ring.capacity_bytes() == PCM16_RING_CAPACITY_BYTES)
+    assert(ring.free_bytes() == 0u64)
+}
+
+test "resample 48khz stereo f32 and i16 to 16khz mono pcm16" {
+    let ring = Pcm16RingBuffer.new()
+    // 48000 Hz stereo -> 3:1 downsample to 16000 Hz mono.
+    // 48 frames (96 interleaved samples) -> 16 output samples.
+    let f32_in = Vec.with_capacity(96u64)
+    let i: u64 = 0u64
+    while i < 48u64 {
+        f32_in.push(0.5f32)
+        f32_in.push(0.5f32)
+        i = i + 1u64
+    }
+    let n_f32 = resample_f32_to_16k_mono_pcm16(f32_in.view_of(), 48000u32, 2u32, mut ring)
+    assert(n_f32 == 16u64)
+    let out_f32 = ring.read_i16_samples(16u64)
+    assert(out_f32.len() == 16u64)
+    assert(out_f32[0u64] > 16000i16)
+    assert(out_f32[0u64] < 16500i16)
+
+    // 48 frames stereo i16 -> 16 output samples.
+    let i16_in = Vec.with_capacity(96u64)
+    let j: u64 = 0u64
+    while j < 48u64 {
+        i16_in.push(12000i16)
+        i16_in.push(8000i16)
+        j = j + 1u64
+    }
+    let n_i16 = resample_i16_to_16k_mono_pcm16(i16_in.view_of(), 48000u32, 2u32, mut ring)
+    assert(n_i16 == 16u64)
+    let out_i16 = ring.read_i16_samples(16u64)
+    assert(out_i16.len() == 16u64)
+    assert(out_i16[0u64] == 10000i16)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Local VAD (pre-roll + speech continue + hangover)
+// ---------------------------------------------------------------------------
+
+test "vad pre-roll 300ms speech continue and 600ms hangover" {
+    assert(VAD_PRE_ROLL_FRAMES == 15u64)
+    assert(VAD_HANGOVER_FRAMES == 30u64)
+
+    let vad = LocalVad.new()
+    let silence = make_const_i16_frame(VAD_FRAME_SAMPLES, 0i16)
+    let speech = make_square_wave_i16_frame(VAD_FRAME_SAMPLES, 12000i16, 10u64)
+
+    // 20 frames of silence -> stays Silence and fills 15-frame pre-roll cap.
+    let s: u64 = 0u64
+    while s < 20u64 {
+        let ev = vad.process_frame(silence.view_of())
+        match ev {
+            VadEvent.Silence => {},
+            _ => assert(false),
+        }
+        s = s + 1u64
+    }
+    assert(vad.pre_roll_len_samples() == VAD_PRE_ROLL_FRAMES * VAD_FRAME_SAMPLES)
+
+    // First speech frame -> SpeechOnset containing 15 pre-roll frames + 1 onset frame.
+    let onset_ev = vad.process_frame(speech.view_of())
+    let got_onset = false
+    match onset_ev {
+        VadEvent.SpeechOnset(audio) => {
+            got_onset = true
+            assert(audio.len() == (VAD_PRE_ROLL_FRAMES + 1u64) * VAD_FRAME_SAMPLES)
+        },
+        _ => assert(false),
+    }
+    assert(got_onset)
+
+    // Next 14 frames of speech -> SpeechContinue.
+    let sp: u64 = 0u64
+    while sp < 14u64 {
+        let ev = vad.process_frame(speech.view_of())
+        match ev {
+            VadEvent.SpeechContinue(_) => {},
+            _ => assert(false),
+        }
+        sp = sp + 1u64
+    }
+
+    // 29 frames of silence -> still inside 30-frame hangover (SpeechContinue).
+    let h: u64 = 0u64
+    while h < 29u64 {
+        let ev = vad.process_frame(silence.view_of())
+        match ev {
+            VadEvent.SpeechContinue(_) => {},
+            _ => assert(false),
+        }
+        h = h + 1u64
+    }
+
+    // 30th silent frame -> SpeechOffset.
+    let offset_ev = vad.process_frame(silence.view_of())
+    match offset_ev {
+        VadEvent.SpeechOffset => {},
+        _ => assert(false),
+    }
+
+    // Remaining 5 silent frames -> Silence.
+    let tail: u64 = 0u64
+    while tail < 5u64 {
+        let ev = vad.process_frame(silence.view_of())
+        match ev {
+            VadEvent.Silence => {},
+            _ => assert(false),
+        }
+        tail = tail + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Echo Gate
+// ---------------------------------------------------------------------------
+
+test "echo gate transitions barge-in cooldown and kill switch" {
+    assert(ECHO_GATE_COOLDOWN_MS == 350u64)
+    let g = EchoGate.new()
+    assert(current_state(mut g, 0u64) == EchoGateState.TtsIdle)
+
+    // Start TTS playback.
+    on_tts_start(mut g)
+    assert(current_state(mut g, 100u64) == EchoGateState.TtsPlaying)
+
+    // During TtsPlaying: regular command and dictation are suppressed, stop reading allowed.
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.ClipThat), 100u64) {
+        EchoGateDecision.SuppressedByTts => {},
+        _ => assert(false),
+    }
+    match gate_utterance(mut g, UtteranceRoute.Dictation("hello"), 100u64) {
+        EchoGateDecision.SuppressedByTts => {},
+        _ => assert(false),
+    }
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.StopReading), 100u64) {
+        EchoGateDecision.AllowCommand(cmd) => assert(cmd == VoiceCommand.StopReading),
+        _ => assert(false),
+    }
+
+    // End TTS at t=1000ms -> TtsCooldown350Ms.
+    on_tts_end(mut g, 1000u64)
+    assert(current_state(mut g, 1100u64) == EchoGateState.TtsCooldown350Ms)
+    assert(current_state(mut g, 1349u64) == EchoGateState.TtsCooldown350Ms)
+
+    // At +349ms: still suppressed except stop reading.
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.ClipThat), 1349u64) {
+        EchoGateDecision.SuppressedByTts => {},
+        _ => assert(false),
+    }
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.StopReading), 1349u64) {
+        EchoGateDecision.AllowCommand(cmd) => assert(cmd == VoiceCommand.StopReading),
+        _ => assert(false),
+    }
+
+    // At +350ms: back to TtsIdle, regular commands and dictation allowed.
+    assert(current_state(mut g, 1350u64) == EchoGateState.TtsIdle)
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.ClipThat), 1350u64) {
+        EchoGateDecision.AllowCommand(cmd) => assert(cmd == VoiceCommand.ClipThat),
+        _ => assert(false),
+    }
+    match gate_utterance(mut g, UtteranceRoute.Dictation("hello world"), 1350u64) {
+        EchoGateDecision.AllowDictation(txt) => assert(txt == "hello world"),
+        _ => assert(false),
+    }
+
+    // Global kill switch suppresses everything including stop reading.
+    set_mic_kill_switch(mut g, true)
+    assert(is_mic_killed(g))
+    match gate_utterance(mut g, UtteranceRoute.Command(VoiceCommand.StopReading), 2000u64) {
+        EchoGateDecision.SuppressedByKillSwitch => {},
+        _ => assert(false),
+    }
+    match gate_utterance(mut g, UtteranceRoute.Dictation("should drop"), 2000u64) {
+        EchoGateDecision.SuppressedByKillSwitch => {},
+        _ => assert(false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SAPI5 Command Consumption
+// ---------------------------------------------------------------------------
+
+fn assert_classified_as_command(raw: str, expected: VoiceCommand) {
+    match classify_utterance(raw) {
+        UtteranceRoute.Command(cmd) => assert(cmd == expected),
+        _ => assert(false),
+    }
+}
+
+test "sapi5 classifies all 9 commands and prose dictation" {
+    assert_classified_as_command("Clip That!", VoiceCommand.ClipThat)
+    assert_classified_as_command("  SCREENSHOT. ", VoiceCommand.Screenshot)
+    assert_classified_as_command("Translate   This?", VoiceCommand.TranslateThis)
+    assert_classified_as_command("start dictation,", VoiceCommand.StartDictation)
+    assert_classified_as_command("STOP DICTATION!", VoiceCommand.StopDictation)
+    assert_classified_as_command("Start Recording...", VoiceCommand.StartRecording)
+    assert_classified_as_command("stop  recording", VoiceCommand.StopRecording)
+    assert_classified_as_command("New Note!", VoiceCommand.NewNote)
+    assert_classified_as_command("Stop Reading.", VoiceCommand.StopReading)
+
+    match classify_utterance("Hello world from Blood Notes") {
+        UtteranceRoute.Dictation(txt) => assert(txt == "hello world from blood notes"),
+        _ => assert(false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. BNOX v1 Codec & 60s Idle Auto-Close
+// ---------------------------------------------------------------------------
+
+test "bnox v1 request header and stt response round trip" {
+    let pcm = Vec.new<u8>()
+    pcm.push(0x01u8)
+    pcm.push(0x02u8)
+    pcm.push(0x03u8)
+    pcm.push(0x04u8)
+
+    let req = encode_stt_request(7u32, 16000u32, pcm.view_of())
+    match decode_bnox_header(req.view_of()) {
+        .Ok(hdr) => {
+            assert(hdr.magic == 0x424E4F58u32)
+            assert(hdr.version == 1u16)
+            assert(hdr.code == 4u16)
+            assert(hdr.req_id == 7u32)
+            assert(hdr.payload_len == 8u32)
+        },
+        .Err(_) => assert(false),
+    }
+
+    // Verify sample_rate_hz (16000u32 LE) immediately follows 16-byte header.
+    let sr = req[16u64].to_u32()
+        | (req[17u64].to_u32() << 8u32)
+        | (req[18u64].to_u32() << 16u32)
+        | (req[19u64].to_u32() << 24u32)
+    assert(sr == 16000u32)
+
+    let resp_json = "{\"text\":\"hello blood notes\",\"is_final\":true,\"confidence\":0.95}"
+    let resp_frame = make_bnox_response_bytes(BNOX_STATUS_OK, 7u32, resp_json)
+    match decode_stt_response(resp_frame.view_of()) {
+        .Ok(tr) => {
+            assert(tr.text == "hello blood notes")
+            assert(tr.is_final)
+            assert(tr.confidence > 0.94 && tr.confidence < 0.96)
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "bnox client idle auto close at 60s" {
+    assert(BNOX_IDLE_CLOSE_MS == 60000u64)
+    let client = BnoxSttClient.new()
+    client.connected = true
+    client.mark_activity(1000u64)
+
+    assert(!client.should_idle_close(60999u64))
+    assert(client.should_idle_close(61000u64))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deepgram & DictationRouter
+// ---------------------------------------------------------------------------
+
+test "deepgram disabled without key wipes key buffer" {
+    let cfg = DeepgramConfig.disabled("wss://api.deepgram.com/v1/listen", 16000u32)
+    assert(!cfg.is_enabled())
+
+    let key = Vec.new<u8>()
+    key.push(65u8)
+    key.push(66u8)
+    key.push(67u8)
+    key.push(68u8)
+
+    match build_ws_config_with_key_bytes(cfg, mut key) {
+        .Err(DeepgramError.DisabledNoKey) => {},
+        _ => assert(false),
+    }
+
+    let i: u64 = 0u64
+    while i < key.len() {
+        assert(key[i] == 0u8)
+        i = i + 1u64
+    }
+}
+
+test "wipe_bytes_local zeroes slice in place" {
+    let buf = Vec.new<u8>()
+    buf.push(11u8)
+    buf.push(22u8)
+    buf.push(33u8)
+    buf.push(44u8)
+    wipe_bytes_local(mut buf.items.slice_mut(0u64, buf.len()))
+    assert(buf[0u64] == 0u8)
+    assert(buf[1u64] == 0u8)
+    assert(buf[2u64] == 0u8)
+    assert(buf[3u64] == 0u8)
+}
+
+test "deepgram parses json response via SecureMap" {
+    let raw = "{\"transcript\":\"testing deepgram\",\"is_final\":true,\"confidence\":0.88}"
+    match parse_deepgram_response(raw) {
+        .Some(tr) => {
+            assert(tr.text == "testing deepgram")
+            assert(tr.is_final)
+            assert(tr.confidence > 0.87 && tr.confidence < 0.89)
+        },
+        .None => assert(false),
+    }
+}
+
+test "dictation router refuses deepgram when disabled and falls back to sapi5" {
+    let router = DictationRouter.new(false)
+    let chosen = router.select_backend(DictationBackendKind.OptInDeepgram)
+    assert(chosen == DictationBackendKind.OfflineSapi5)
+    assert(router.active_backend == DictationBackendKind.OfflineSapi5)
+
+    router.start_dictation()
+    match router.route_transcript("fallback text") {
+        .Some(t) => assert(t == "fallback text"),
+        .None => assert(false),
+    }
+    assert(router.sapi_fallback.last_transcript == "fallback text")
+    router.stop_dictation()
+}

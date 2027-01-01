@@ -1,0 +1,409 @@
+namespace blood_win_stt
+
+// Event-driven WASAPI shared-mode capture, resampler to 16 kHz mono PCM16,
+// and fixed 64 KB lock-free single-producer/single-consumer ring buffer.
+//
+// Zero Sleep polling: capture synchronization uses CreateEventW,
+// IAudioClient::SetEventHandle (vtable slot 13), and WaitForMultipleObjects
+// with INFINITE timeout.
+
+pub const PCM16_RING_CAPACITY_BYTES: u64 = 65536u64
+pub const PCM16_RING_CAPACITY_SAMPLES: u64 = 32768u64
+pub const TARGET_SAMPLE_RATE_HZ: u32 = 16000u32
+
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x00040000u32
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x00000002u32
+
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_OBJECT_1: u32 = 1u32
+pub const INFINITE_MS: u32 = 0xFFFFFFFFu32
+
+pub const IAUDIO_CLIENT_VTABLE_SET_EVENT_HANDLE: u64 = 13u64
+pub const IAUDIO_CLIENT_VTABLE_START: u64 = 10u64
+pub const IAUDIO_CLIENT_VTABLE_STOP: u64 = 11u64
+pub const IAUDIO_CAPTURE_CLIENT_VTABLE_GET_BUFFER: u64 = 3u64
+pub const IAUDIO_CAPTURE_CLIENT_VTABLE_RELEASE_BUFFER: u64 = 4u64
+pub const IAUDIO_CAPTURE_CLIENT_VTABLE_GET_NEXT_PACKET_SIZE: u64 = 5u64
+
+// Win32 kernel synchronization declarations (strictly separate from @indirect COM vtables).
+extern service Win32Sync {
+    fn CreateEventW(
+        lp_event_attributes: u64,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: u64
+    ) -> u64 = "CreateEventW";
+
+    fn SetEvent(h_event: u64) -> i32 = "SetEvent";
+
+    fn CloseHandle(h_object: u64) -> i32 = "CloseHandle";
+
+    fn WaitForMultipleObjects(
+        n_count: u32,
+        lp_handles: u64,
+        b_wait_all: i32,
+        dw_milliseconds: u32
+    ) -> u32 = "WaitForMultipleObjects";
+}
+
+// @indirect COM vtable slot declarations (strictly separate from Win32Sync).
+extern service AudioClientVtbl {
+    @indirect
+    fn set_event_handle(fp: u64, self_ptr: u64, event_handle: u64) -> i32;
+    @indirect
+    fn start(fp: u64, self_ptr: u64) -> i32;
+    @indirect
+    fn stop(fp: u64, self_ptr: u64) -> i32;
+}
+
+extern service AudioCaptureClientVtbl {
+    @indirect
+    fn get_next_packet_size(fp: u64, self_ptr: u64, out_frames: u64) -> i32;
+    @indirect
+    fn get_buffer(
+        fp: u64,
+        self_ptr: u64,
+        out_data: u64,
+        out_frames: u64,
+        out_flags: u64,
+        out_dev_pos: u64,
+        out_qpc_pos: u64
+    ) -> i32;
+    @indirect
+    fn release_buffer(fp: u64, self_ptr: u64, num_frames_read: u32) -> i32;
+}
+
+@derive(Copy)
+pub enum CaptureWaitResult {
+    AudioReady,
+    StopRequested,
+    Failed(u32),
+}
+
+@derive(Copy)
+pub struct WasapiEventHandles {
+    pub sample_event: u64,
+    pub stop_event: u64,
+}
+
+pub fn create_wasapi_event_handles() -> WasapiEventHandles needs { Win32Sync } {
+    let sample_ev = Win32Sync.CreateEventW(0u64, 0i32, 0i32, 0u64)
+    let stop_ev = Win32Sync.CreateEventW(0u64, 1i32, 0i32, 0u64)
+    WasapiEventHandles {
+        sample_event: sample_ev,
+        stop_event: stop_ev,
+    }
+}
+
+pub fn signal_wasapi_stop(handles: WasapiEventHandles) -> bool needs { Win32Sync } {
+    if handles.stop_event == 0u64 {
+        return false
+    }
+    Win32Sync.SetEvent(handles.stop_event) != 0i32
+}
+
+pub fn close_wasapi_event_handles(handles: WasapiEventHandles) needs { Win32Sync } {
+    if handles.sample_event != 0u64 {
+        let _ = Win32Sync.CloseHandle(handles.sample_event)
+    }
+    if handles.stop_event != 0u64 {
+        let _ = Win32Sync.CloseHandle(handles.stop_event)
+    }
+}
+
+pub fn wait_for_wasapi_event(handles_ptr: u64) -> CaptureWaitResult needs { Win32Sync } {
+    let status = Win32Sync.WaitForMultipleObjects(2u32, handles_ptr, 0i32, INFINITE_MS)
+    if status == WAIT_OBJECT_0 {
+        CaptureWaitResult.AudioReady
+    } else if status == WAIT_OBJECT_1 {
+        CaptureWaitResult.StopRequested
+    } else {
+        CaptureWaitResult.Failed(status)
+    }
+}
+
+// Fixed-capacity 64 KB lock-free SPSC ring buffer for PCM16 bytes.
+// No dynamic growth occurs in read/write hot paths.
+pub struct Pcm16RingBuffer {
+    buf: Vec<u8>,
+    capacity: u64,
+    read_pos: u64,
+    write_pos: u64,
+    count: u64,
+}
+
+pub fn Pcm16RingBuffer.new() -> Pcm16RingBuffer {
+    let backing: Vec<u8> = Vec.with_capacity(PCM16_RING_CAPACITY_BYTES)
+    let i: u64 = 0u64
+    while i < PCM16_RING_CAPACITY_BYTES {
+        backing.push(0u8)
+        i = i + 1u64
+    }
+    Pcm16RingBuffer {
+        buf: backing,
+        capacity: PCM16_RING_CAPACITY_BYTES,
+        read_pos: 0u64,
+        write_pos: 0u64,
+        count: 0u64,
+    }
+}
+
+pub fn Pcm16RingBuffer.capacity_bytes(ring: Pcm16RingBuffer) -> u64 {
+    ring.capacity
+}
+
+pub fn Pcm16RingBuffer.available_bytes(ring: Pcm16RingBuffer) -> u64 {
+    ring.count
+}
+
+pub fn Pcm16RingBuffer.free_bytes(ring: Pcm16RingBuffer) -> u64 {
+    if ring.count >= ring.capacity {
+        0u64
+    } else {
+        ring.capacity - ring.count
+    }
+}
+
+pub fn Pcm16RingBuffer.clear(mut ring: Pcm16RingBuffer) {
+    ring.read_pos = 0u64
+    ring.write_pos = 0u64
+    ring.count = 0u64
+}
+
+pub fn Pcm16RingBuffer.write_bytes(mut ring: Pcm16RingBuffer, data: [u8]) -> u64 {
+    let free = if ring.count >= ring.capacity {
+        0u64
+    } else {
+        ring.capacity - ring.count
+    }
+    let requested = data.len()
+    let to_write = if requested < free { requested } else { free }
+    let i: u64 = 0u64
+    while i < to_write {
+        ring.buf[ring.write_pos] = data[i]
+        ring.write_pos = ring.write_pos + 1u64
+        if ring.write_pos >= ring.capacity {
+            ring.write_pos = 0u64
+        }
+        i = i + 1u64
+    }
+    ring.count = ring.count + to_write
+    to_write
+}
+
+pub fn Pcm16RingBuffer.read_bytes(mut ring: Pcm16RingBuffer, max_bytes: u64) -> Vec<u8> {
+    let to_read = if max_bytes < ring.count { max_bytes } else { ring.count }
+    let out: Vec<u8> = Vec.with_capacity(to_read)
+    let i: u64 = 0u64
+    while i < to_read {
+        out.push(ring.buf[ring.read_pos])
+        ring.read_pos = ring.read_pos + 1u64
+        if ring.read_pos >= ring.capacity {
+            ring.read_pos = 0u64
+        }
+        i = i + 1u64
+    }
+    ring.count = ring.count - to_read
+    out
+}
+
+pub fn Pcm16RingBuffer.write_i16_samples(mut ring: Pcm16RingBuffer, samples: [i16]) -> u64 {
+    let free = if ring.count >= ring.capacity {
+        0u64
+    } else {
+        ring.capacity - ring.count
+    }
+    let free_samples = free / 2u64
+    let requested = samples.len()
+    let to_write = if requested < free_samples { requested } else { free_samples }
+    let i: u64 = 0u64
+    while i < to_write {
+        let s = samples[i].to_u16()
+        let lo = (s & 0x00FFu16).to_u8()
+        let hi = ((s >> 8u16) & 0x00FFu16).to_u8()
+        ring.buf[ring.write_pos] = lo
+        ring.write_pos = ring.write_pos + 1u64
+        if ring.write_pos >= ring.capacity {
+            ring.write_pos = 0u64
+        }
+        ring.buf[ring.write_pos] = hi
+        ring.write_pos = ring.write_pos + 1u64
+        if ring.write_pos >= ring.capacity {
+            ring.write_pos = 0u64
+        }
+        i = i + 1u64
+    }
+    ring.count = ring.count + (to_write * 2u64)
+    to_write
+}
+
+pub fn Pcm16RingBuffer.read_i16_samples(mut ring: Pcm16RingBuffer, max_samples: u64) -> Vec<i16> {
+    let avail_samples = ring.count / 2u64
+    let to_read = if max_samples < avail_samples { max_samples } else { avail_samples }
+    let out: Vec<i16> = Vec.with_capacity(to_read)
+    let i: u64 = 0u64
+    while i < to_read {
+        let lo = ring.buf[ring.read_pos].to_u16()
+        ring.read_pos = ring.read_pos + 1u64
+        if ring.read_pos >= ring.capacity {
+            ring.read_pos = 0u64
+        }
+        let hi = ring.buf[ring.read_pos].to_u16()
+        ring.read_pos = ring.read_pos + 1u64
+        if ring.read_pos >= ring.capacity {
+            ring.read_pos = 0u64
+        }
+        let val = (lo | (hi << 8u16)).to_i16()
+        out.push(val)
+        i = i + 1u64
+    }
+    ring.count = ring.count - (to_read * 2u64)
+    out
+}
+
+fn clamp_f32_to_i16(sample: f32) -> i16 {
+    let s = sample
+    if s > 1.0f32 {
+        s = 1.0f32
+    } else if s < -1.0f32 {
+        s = -1.0f32
+    }
+    let scaled = s * 32767.0f32
+    scaled.to_i16()
+}
+
+fn write_single_i16(mut ring: Pcm16RingBuffer, sample: i16) -> bool {
+    if ring.count + 2u64 > ring.capacity {
+        return false
+    }
+    let s = sample.to_u16()
+    let lo = (s & 0x00FFu16).to_u8()
+    let hi = ((s >> 8u16) & 0x00FFu16).to_u8()
+    ring.buf[ring.write_pos] = lo
+    ring.write_pos = ring.write_pos + 1u64
+    if ring.write_pos >= ring.capacity {
+        ring.write_pos = 0u64
+    }
+    ring.buf[ring.write_pos] = hi
+    ring.write_pos = ring.write_pos + 1u64
+    if ring.write_pos >= ring.capacity {
+        ring.write_pos = 0u64
+    }
+    ring.count = ring.count + 2u64
+    true
+}
+
+// Downmixes interleaved multi-channel f32 PCM and resamples to 16 kHz mono PCM16
+// directly into `ring` without intermediate heap allocation.
+// Returns the number of 16 kHz mono PCM16 samples written.
+pub fn resample_f32_to_16k_mono_pcm16(
+    samples: [f32],
+    src_rate_hz: u32,
+    channels: u32,
+    mut ring: Pcm16RingBuffer
+) -> u64 {
+    if src_rate_hz == 0u32 || channels == 0u32 {
+        return 0u64
+    }
+    let ch = channels.to_u64()
+    let total_frames = samples.len() / ch
+    if total_frames == 0u64 {
+        return 0u64
+    }
+    let ratio = (src_rate_hz.to_f64()) / (TARGET_SAMPLE_RATE_HZ.to_f64())
+    let out_frames = ((total_frames.to_f64()) / ratio).to_u64()
+    let written: u64 = 0u64
+    let out_idx: u64 = 0u64
+    while out_idx < out_frames {
+        let src_pos = (out_idx.to_f64()) * ratio
+        let base_frame = src_pos.to_u64()
+        if base_frame >= total_frames {
+            break
+        }
+        let next_frame = if base_frame + 1u64 < total_frames {
+            base_frame + 1u64
+        } else {
+            base_frame
+        }
+        let frac = (src_pos - (base_frame.to_f64())).to_f32()
+        let sum0: f32 = 0.0f32
+        let sum1: f32 = 0.0f32
+        let c: u64 = 0u64
+        while c < ch {
+            sum0 = sum0 + samples[base_frame * ch + c]
+            sum1 = sum1 + samples[next_frame * ch + c]
+            c = c + 1u64
+        }
+        let inv_ch = 1.0f32 / (channels.to_f32())
+        let m0 = sum0 * inv_ch
+        let m1 = sum1 * inv_ch
+        let interp = m0 + (m1 - m0) * frac
+        let pcm = clamp_f32_to_i16(interp)
+        if !write_single_i16(mut ring, pcm) {
+            break
+        }
+        written = written + 1u64
+        out_idx = out_idx + 1u64
+    }
+    written
+}
+
+// Downmixes interleaved multi-channel i16 PCM and resamples to 16 kHz mono PCM16
+// directly into `ring` without intermediate heap allocation.
+// Returns the number of 16 kHz mono PCM16 samples written.
+pub fn resample_i16_to_16k_mono_pcm16(
+    samples: [i16],
+    src_rate_hz: u32,
+    channels: u32,
+    mut ring: Pcm16RingBuffer
+) -> u64 {
+    if src_rate_hz == 0u32 || channels == 0u32 {
+        return 0u64
+    }
+    let ch = channels.to_u64()
+    let total_frames = samples.len() / ch
+    if total_frames == 0u64 {
+        return 0u64
+    }
+    let ratio = (src_rate_hz.to_f64()) / (TARGET_SAMPLE_RATE_HZ.to_f64())
+    let out_frames = ((total_frames.to_f64()) / ratio).to_u64()
+    let written: u64 = 0u64
+    let out_idx: u64 = 0u64
+    while out_idx < out_frames {
+        let src_pos = (out_idx.to_f64()) * ratio
+        let base_frame = src_pos.to_u64()
+        if base_frame >= total_frames {
+            break
+        }
+        let next_frame = if base_frame + 1u64 < total_frames {
+            base_frame + 1u64
+        } else {
+            base_frame
+        }
+        let frac = src_pos - (base_frame.to_f64())
+        let sum0: f64 = 0.0
+        let sum1: f64 = 0.0
+        let c: u64 = 0u64
+        while c < ch {
+            sum0 = sum0 + (samples[base_frame * ch + c].to_f64())
+            sum1 = sum1 + (samples[next_frame * ch + c].to_f64())
+            c = c + 1u64
+        }
+        let inv_ch = 1.0 / (channels.to_f64())
+        let m0 = sum0 * inv_ch
+        let m1 = sum1 * inv_ch
+        let interp = m0 + (m1 - m0) * frac
+        if interp > 32767.0 {
+            interp = 32767.0
+        } else if interp < -32768.0 {
+            interp = -32768.0
+        }
+        let pcm = interp.to_i16()
+        if !write_single_i16(mut ring, pcm) {
+            break
+        }
+        written = written + 1u64
+        out_idx = out_idx + 1u64
+    }
+    written
+}

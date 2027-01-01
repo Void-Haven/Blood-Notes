@@ -1,0 +1,19 @@
+Package {
+    name: "blood_win_stt",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: ["*", "@indirect", "memset"],
+        windows: Link {
+            libs: [
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "kernel32",
+                "advapi32",
+                "crypt32",
+                "winhttp",
+                "user32",
+            ],
+        },
+    },
+}

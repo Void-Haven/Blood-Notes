@@ -1,0 +1,93 @@
+namespace blood_win_stt
+
+// Offline SAPI5 Dictation Fallback & Pluggable DictationRouter.
+
+@derive(Copy, Eq)
+pub enum DictationBackendKind {
+    LocalOnnxBnox
+    OfflineSapi5
+    OptInDeepgram
+}
+
+pub struct Sapi5DictationFallback {
+    pub active: bool
+    pub last_transcript: str
+}
+
+pub fn Sapi5DictationFallback.new() -> Sapi5DictationFallback {
+    Sapi5DictationFallback {
+        active: false,
+        last_transcript: "",
+    }
+}
+
+pub fn Sapi5DictationFallback.start(mut s: Sapi5DictationFallback) {
+    s.active = true
+}
+
+pub fn Sapi5DictationFallback.stop(mut s: Sapi5DictationFallback) {
+    s.active = false
+}
+
+pub fn Sapi5DictationFallback.record_transcript(mut s: Sapi5DictationFallback, text: str) {
+    s.last_transcript = text.clone()
+}
+
+pub struct DictationRouter {
+    pub active_backend: DictationBackendKind
+    pub dictation_active: bool
+    pub deepgram_enabled: bool
+    pub bnox_client: BnoxSttClient
+    pub sapi_fallback: Sapi5DictationFallback
+}
+
+pub fn DictationRouter.new(deepgram_enabled: bool) -> DictationRouter {
+    DictationRouter {
+        active_backend: .OfflineSapi5,
+        dictation_active: false,
+        deepgram_enabled: deepgram_enabled,
+        bnox_client: BnoxSttClient.new(),
+        sapi_fallback: Sapi5DictationFallback.new(),
+    }
+}
+
+pub fn DictationRouter.select_backend(mut r: DictationRouter, desired: DictationBackendKind) -> DictationBackendKind {
+    match desired {
+        .OptInDeepgram => {
+            if r.deepgram_enabled {
+                r.active_backend = .OptInDeepgram
+            } else {
+                r.active_backend = .OfflineSapi5
+            }
+        }
+        .LocalOnnxBnox => {
+            r.active_backend = .LocalOnnxBnox
+        }
+        .OfflineSapi5 => {
+            r.active_backend = .OfflineSapi5
+        }
+    }
+    r.active_backend
+}
+
+pub fn DictationRouter.start_dictation(mut r: DictationRouter) {
+    r.dictation_active = true
+    if r.active_backend == .OfflineSapi5 {
+        r.sapi_fallback.start()
+    }
+}
+
+pub fn DictationRouter.stop_dictation(mut r: DictationRouter) {
+    r.dictation_active = false
+    r.sapi_fallback.stop()
+}
+
+pub fn DictationRouter.route_transcript(mut r: DictationRouter, text: str) -> Option<str> {
+    if !r.dictation_active {
+        return .None
+    }
+    if r.active_backend == .OfflineSapi5 {
+        r.sapi_fallback.record_transcript(text)
+    }
+    .Some(text.clone())
+}
