@@ -79,7 +79,7 @@ priv fn make_test_pe(is_pe32_plus: bool, subsystem: u16) -> Vec<u8> {
     buf
 }
 
-priv fn make_test_tmp_dir(tag: str) -> str needs { std.sys.Host, BuilderWin32 } {
+priv fn make_test_tmp_dir(tag: str) -> str needs { std.sys.Env, BuilderWin32 } {
     let base_tmp = test_trim_trailing_sep(std.sys.Env.var_non_empty("TEMP") ?? ".")
     let pid = BuilderWin32.GetCurrentProcessId()
     let tick = BuilderWin32.GetTickCount64()
@@ -88,7 +88,7 @@ priv fn make_test_tmp_dir(tag: str) -> str needs { std.sys.Host, BuilderWin32 } 
 
 // ---- 1. check-no-c Guard Tests ----
 test "check-no-c passes clean tree and ignores .git and .ops" {
-    provide { std.sys.Host, BuilderWin32 } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32 } {
         let tmp_dir = make_test_tmp_dir("guard_clean")
         let mk_ok = try {
             std.sys.Fs.make_dir_all("${tmp_dir}\\.git")?
@@ -114,7 +114,7 @@ test "check-no-c passes clean tree and ignores .git and .ops" {
 
 // ---- 2. check-no-c Rejections ----
 test "check-no-c rejects c cpp cc cxx h hpp vbs and rc files" {
-    provide { std.sys.Host, BuilderWin32 } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32 } {
         let bad_names = ["a.c", "b.cpp", "c.cc", "d.cxx", "e.h", "f.hpp", "g.vbs", "h.rc"]
         for i in 0u64..bad_names.len() {
             let fname = bad_names[i]
@@ -140,7 +140,7 @@ test "check-no-c rejects c cpp cc cxx h hpp vbs and rc files" {
 
 // ---- 3. check-no-c strict_scripts gating ----
 test "check-no-c gates ps1 bat and cmd behind strict_scripts flag" {
-    provide { std.sys.Host, BuilderWin32 } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32 } {
         let script_names = ["helper.ps1", "run.bat", "build.cmd"]
         for i in 0u64..script_names.len() {
             let fname = script_names[i]
@@ -241,7 +241,7 @@ test "zip build write and extract round-trip preserves exact bytes and crc32" {
     assert crc_err
 
     // Disk write + readback round-trip
-    provide { std.sys.Host, BuilderWin32 } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32 } {
         let tmp_dir = make_test_tmp_dir("zip_disk")
         let mk_ok = try {
             std.sys.Fs.make_dir_all(tmp_dir)?
@@ -340,7 +340,7 @@ test "pe parse_pe_bytes rejects truncated corrupt and out-of-bounds headers" {
 
 // ---- 7. Live set_gui_subsystem + patch_pe_checksum ----
 test "pe set_gui_subsystem and patch_pe_checksum update and verify temp PE file" {
-    provide { std.sys.Host, BuilderWin32, pe.ImageHlp } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32, pe.ImageHlp } {
         let tmp_dir = make_test_tmp_dir("pe_patch")
         let mk_ok = try {
             std.sys.Fs.make_dir_all(tmp_dir)?
@@ -381,7 +381,7 @@ test "pe set_gui_subsystem and patch_pe_checksum update and verify temp PE file"
 
 // ---- 8. loc scan_loc Accuracy Tests ----
 test "loc scan_loc reports exact blood and c counts with generic grouping" {
-    provide { std.sys.Host, BuilderWin32 } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, BuilderWin32 } {
         let tmp_dir = make_test_tmp_dir("loc_fixture")
         let pkg_dir = "${tmp_dir}\\demo_pkg"
         let src_dir = "${tmp_dir}\\src"

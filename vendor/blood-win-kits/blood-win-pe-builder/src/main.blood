@@ -353,92 +353,90 @@ pub fn print_help() needs { std.sys.Stdio } {
     print_out("  --help, -h          Show this help message\n")
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, BuilderWin32, pe.Kernel32, pe.ImageHlp, std.Unsafe } {
-        let args = std.os.args()
-        let action = match parse_cli(args.view_of()) {
-            Result.Ok(a) => a
-            Result.Err(msg) => {
-                print_err("error: ${msg}\n")
-                return 1u8
+pub fn run_pe_builder_cli() -> u8 needs { std.sys.Host, BuilderWin32, pe.Kernel32, pe.ImageHlp, std.Unsafe } {
+    let args = std.os.args()
+    let action = match parse_cli(args.view_of()) {
+        Result.Ok(a) => a
+        Result.Err(msg) => {
+            print_err("error: ${msg}\n")
+            return 1u8
+        }
+    }
+
+    match action {
+        CliAction.Help => {
+            print_help()
+            0u8
+        }
+        CliAction.VerifyPe { exe_path, expect_gui } => {
+            match resolve_abs_path(exe_path) {
+                Result.Ok(abs_exe) => pe.cmd_verify_pe(abs_exe, expect_gui)
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    1u8
+                }
             }
         }
-
-        match action {
-            CliAction.Help => {
-                print_help()
-                0u8
-            }
-            CliAction.VerifyPe { exe_path, expect_gui } => {
-                match resolve_abs_path(exe_path) {
-                    Result.Ok(abs_exe) => pe.cmd_verify_pe(abs_exe, expect_gui)
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        1u8
-                    }
+        CliAction.SetGuiSubsystem { exe_path } => {
+            match resolve_abs_path(exe_path) {
+                Result.Ok(abs_exe) => pe.cmd_set_gui_subsystem(abs_exe)
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    1u8
                 }
             }
-            CliAction.SetGuiSubsystem { exe_path } => {
-                match resolve_abs_path(exe_path) {
-                    Result.Ok(abs_exe) => pe.cmd_set_gui_subsystem(abs_exe)
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        1u8
-                    }
+        }
+        CliAction.PatchChecksum { exe_path } => {
+            match resolve_abs_path(exe_path) {
+                Result.Ok(abs_exe) => pe.cmd_patch_checksum(abs_exe)
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    1u8
                 }
             }
-            CliAction.PatchChecksum { exe_path } => {
-                match resolve_abs_path(exe_path) {
-                    Result.Ok(abs_exe) => pe.cmd_patch_checksum(abs_exe)
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        1u8
-                    }
+        }
+        CliAction.EmbedRcdata { exe_path, res_id, payload_path } => {
+            let abs_exe = match resolve_abs_path(exe_path) {
+                Result.Ok(p) => p
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    return 1u8
                 }
             }
-            CliAction.EmbedRcdata { exe_path, res_id, payload_path } => {
-                let abs_exe = match resolve_abs_path(exe_path) {
-                    Result.Ok(p) => p
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        return 1u8
-                    }
-                }
-                let abs_payload = match resolve_abs_path(payload_path) {
-                    Result.Ok(p) => p
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        return 1u8
-                    }
-                }
-                pe.cmd_embed_rcdata(abs_exe, res_id, abs_payload)
-            }
-            CliAction.Zip { out_path, entries } => {
-                let abs_out = match resolve_abs_path(out_path) {
-                    Result.Ok(p) => p
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        return 1u8
-                    }
-                }
-                zip.cmd_zip(abs_out, entries.view_of())
-            }
-            CliAction.Loc { root } => {
-                match resolve_abs_path(root) {
-                    Result.Ok(abs_root) => loc.cmd_loc_report(abs_root)
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        1u8
-                    }
+            let abs_payload = match resolve_abs_path(payload_path) {
+                Result.Ok(p) => p
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    return 1u8
                 }
             }
-            CliAction.CheckNoC { root, strict_scripts } => {
-                match resolve_abs_path(root) {
-                    Result.Ok(abs_root) => guard.cmd_check_no_c(abs_root, strict_scripts)
-                    Result.Err(e) => {
-                        print_err("error: ${e}\n")
-                        1u8
-                    }
+            pe.cmd_embed_rcdata(abs_exe, res_id, abs_payload)
+        }
+        CliAction.Zip { out_path, entries } => {
+            let abs_out = match resolve_abs_path(out_path) {
+                Result.Ok(p) => p
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    return 1u8
+                }
+            }
+            zip.cmd_zip(abs_out, entries.view_of())
+        }
+        CliAction.Loc { root } => {
+            match resolve_abs_path(root) {
+                Result.Ok(abs_root) => loc.cmd_loc_report(abs_root)
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    1u8
+                }
+            }
+        }
+        CliAction.CheckNoC { root, strict_scripts } => {
+            match resolve_abs_path(root) {
+                Result.Ok(abs_root) => guard.cmd_check_no_c(abs_root, strict_scripts)
+                Result.Err(e) => {
+                    print_err("error: ${e}\n")
+                    1u8
                 }
             }
         }

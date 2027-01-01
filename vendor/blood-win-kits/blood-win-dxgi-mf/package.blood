@@ -1,8 +1,9 @@
 Package {
     name: "blood_win_dxgi_mf",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: ["*", "@indirect"],
+        symbols: ["CoInitializeEx", "CoTaskMemFree", "CoUninitialize", "CreateCompatibleDC", "CreateDIBSection", "CreateDXGIFactory1", "D3D11CreateDevice", "DeleteDC", "DeleteObject", "GdiFlush", "GetDC", "GetProcessHeap", "GetSystemMetrics", "GetTickCount", "HeapAlloc", "HeapFree", "memset", "MFCreateAttributes", "MFCreateDXGIDeviceManager", "MFCreateDXGISurfaceBuffer", "MFCreateMediaType", "MFCreateMemoryBuffer", "MFCreateSample", "MFCreateSinkWriterFromURL", "MFShutdown", "MFStartup", "MFTEnumEx", "ReleaseDC", "SelectObject", "SetStretchBltMode", "Sleep", "StretchBlt", "WideCharToMultiByte", "@indirect"],
         windows: Link {
             ld_flags: [
                 "-Wl,/DELAYLOAD:d3d11.dll",

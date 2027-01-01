@@ -3,7 +3,7 @@ namespace blood_win_dpapi_acl
 // ---- Live DPAPI, SDDL, Atomic Persistence, Wipe & Clipboard Exclusion Tests ----
 
 test "dpapi roundtrip without entropy" {
-    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+    provide { DpapiWin, DpapiCMem, std.Unsafe, crypto.awslc.Sys, crypto.awslc.Live } {
         let plain = std.bytes.of_str("blood-win-dpapi-acl no-entropy secret 2026")
         let enc_opt = dpapi_protect(plain.view_of())
         assert enc_opt is .Some(_)
@@ -21,7 +21,7 @@ test "dpapi roundtrip without entropy" {
 }
 
 test "dpapi roundtrip with entropy and wrong-entropy rejection" {
-    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+    provide { DpapiWin, DpapiCMem, std.Unsafe, crypto.awslc.Sys, crypto.awslc.Live } {
         let plain = std.bytes.of_str("blood-win-dpapi-acl entropy-bound secret")
         let ent_a = std.bytes.of_str("Entropy.Alpha.v1")
         let ent_b = std.bytes.of_str("Entropy.Beta.v1")
@@ -48,7 +48,7 @@ test "dpapi roundtrip with entropy and wrong-entropy rejection" {
 }
 
 test "dpapi tamper detection rejects modified ciphertext" {
-    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+    provide { DpapiWin, DpapiCMem, std.Unsafe, crypto.awslc.Sys, crypto.awslc.Live } {
         let plain = std.bytes.of_str("tamper-proof payload")
         let enc_opt = dpapi_protect(plain.view_of())
         assert enc_opt is .Some(_)
@@ -115,8 +115,8 @@ test "sddl owner-only security descriptor conversion and free" {
 }
 
 test "atomic encrypted file write read tamper and cleanup in temp dir" {
-    provide { std.sys.Host } {
-        provide { DpapiWin, DpapiCMem, std.Unsafe } {
+    provide { std.sys.SystemEnv } {
+        provide { DpapiWin, DpapiCMem, std.Unsafe, crypto.awslc.Sys, crypto.awslc.Live } {
             let temp_base = std.sys.Env.var("TEMP") ?? "."
             let pid = DpapiWin.GetCurrentProcessId()
             let tick = DpapiWin.GetTickCount64()
@@ -174,5 +174,14 @@ test "clipboard exclusion format registration and detection logic" {
         assert !should_exclude_clipboard(false, true, 1u32, false)
         assert should_exclude_clipboard(true, true, 1u32, false)
         assert should_exclude_clipboard(false, true, 1u32, true)
+    }
+}
+
+test "crypto awslc live provider hmac_sha256 executes cleanly on windows x64" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key = std.bytes.of_str("key")
+        let msg = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
+        let tag = crypto.Crypto.hmac_sha256(key, msg)?
+        assert tag[0] == 0xF7u8 && tag[1] == 0xBCu8 && tag[31] == 0xD8u8
     }
 }

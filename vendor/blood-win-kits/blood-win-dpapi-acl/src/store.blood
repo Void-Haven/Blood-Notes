@@ -294,7 +294,7 @@ pub fn read_file_bytes(path: str) -> Option<Vec<u8>> needs { DpapiWin } {
     .Some(move buf)
 }
 
-pub fn write_encrypted_file_atomic(path: str, plain: [u8], entropy: [u8]) -> bool needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn write_encrypted_file_atomic(path: str, plain: [u8], entropy: [u8]) -> bool needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     let enc_opt = dpapi_protect_with_entropy(plain, entropy)
     let enc = match enc_opt {
         .Some(v) => v,
@@ -307,7 +307,7 @@ pub fn write_encrypted_file_atomic(path: str, plain: [u8], entropy: [u8]) -> boo
     ok
 }
 
-pub fn read_encrypted_file(path: str, entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+pub fn read_encrypted_file(path: str, entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe, crypto.Crypto } {
     let raw_opt = read_file_bytes(path)
     let raw = match raw_opt {
         .Some(v) => v,

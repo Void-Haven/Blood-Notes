@@ -69,7 +69,7 @@ pub fn clamp_timeout_ms(timeout_ms: i64) -> i32 {
     }
 }
 
-pub fn https_request(method: str, host: str, path: str, headers: str, body: [u8], timeout_ms: i64) -> Option<HttpResponse> needs { Win32 } {
+pub fn https_request(method: str, host: str, path: str, headers: str, body: [u8], timeout_ms: i64) -> Option<HttpResponse> needs { Win32, tls.Tls } {
     if has_crlf_or_nul(method) || has_crlf_or_nul(host) || has_crlf_or_nul(path) || !is_valid_headers(headers) {
         return .None
     }

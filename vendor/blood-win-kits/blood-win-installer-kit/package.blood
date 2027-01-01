@@ -1,8 +1,10 @@
 Package {
     name: "blood_win_installer_kit",
     version: "0.1.0",
+    caps: [],
+    test_caps: [.Fs, .Env],
     ffi: Ffi {
-        symbols: ["*", "@indirect"],
+        symbols: ["bwik_enum_close_wnd", "CloseHandle", "CoCreateInstance", "CoInitializeEx", "CopyFileW", "CoUninitialize", "CreateProcessW", "CreateToolhelp32Snapshot", "DeleteFileW", "EnumWindows", "FindClose", "FindFirstFileW", "FindNextFileW", "FindResourceW", "GetCurrentProcessId", "GetModuleFileNameW", "GetModuleHandleW", "GetTempPathW", "GetWindowThreadProcessId", "LoadResource", "LockResource", "OpenProcess", "Process32FirstW", "Process32NextW", "QueryFullProcessImageNameW", "RegCloseKey", "RegCreateKeyExW", "RegDeleteTreeW", "RegDeleteValueW", "RegSetValueExW", "RemoveDirectoryW", "SendMessageTimeoutW", "ShellExecuteW", "SHGetFolderPathW", "SizeofResource", "Sleep", "TerminateProcess", "WaitForSingleObject", "@indirect"],
         windows: Link {
             libs: [
                 "kernel32",

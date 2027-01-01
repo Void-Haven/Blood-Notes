@@ -1,11 +1,9 @@
 Package {
     name: "blood_win_com",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: [
-            "*",
-            "@indirect",
-        ],
+        symbols: ["AcquireSRWLockExclusive", "bwc_cb_addref", "bwc_cb_invoke", "bwc_cb_qi", "bwc_cb_release", "CloseHandle", "CoCreateInstance", "CoInitializeEx", "CoTaskMemAlloc", "CoTaskMemFree", "CoUninitialize", "CreateEventW", "GetModuleHandleExW", "GetProcAddress", "GetProcessHeap", "HeapAlloc", "HeapFree", "InitializeSRWLock", "PropVariantClear", "ReleaseSRWLockExclusive", "ResetEvent", "RoGetActivationFactory", "RoInitialize", "RoUninitialize", "SetEvent", "SysAllocString", "SysAllocStringLen", "SysFreeString", "SysStringLen", "VariantClear", "WaitForSingleObject", "WindowsCreateString", "WindowsDeleteString", "WindowsGetStringRawBuffer", "@indirect"],
         windows: Link {
             libs: [
                 "ole32",
