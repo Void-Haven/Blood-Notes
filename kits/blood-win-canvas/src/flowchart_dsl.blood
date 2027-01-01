@@ -1,0 +1,560 @@
+/// Flowchart DSL parser, round-trip serializer, and `vitae_doc` block bridge.
+namespace blood_win_canvas
+
+pub struct FlowchartGraphNode {
+    pub id: str
+    pub kind: NodeKind
+    pub title: str
+    pub notes: str
+    pub links: Vec<str>
+}
+
+pub struct FlowchartGraphEdge {
+    pub from_id: str
+    pub to_id: str
+    pub label: str
+}
+
+pub struct FlowchartGraph {
+    pub id: str
+    pub nodes: Vec<FlowchartGraphNode>
+    pub edges: Vec<FlowchartGraphEdge>
+}
+
+priv fn flowchart_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x4Cu8, 0x4Fu8, 0x4Fu8, 0x44u8, 0x43u8, 0x41u8, 0x4Eu8,
+        0x56u8, 0x41u8, 0x53u8, 0x44u8, 0x53u8, 0x4Cu8, 0x30u8, 0x31u8,
+    ])
+}
+
+priv fn new_id_map() -> std.SecureMap<str, u64> {
+    std.SecureMap.with_key<str, u64>(flowchart_sip_key())
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn bytes_to_str(slice: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => "<malformed-utf8>"
+    }
+}
+
+priv fn trim_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let start: u64 = 0u64
+    let end = bytes.len()
+    while start < end && is_ws(bytes[start]) {
+        start = start + 1u64
+    }
+    while end > start && is_ws(bytes[end - 1u64]) {
+        end = end - 1u64
+    }
+    bytes_to_str(bytes[start..end])
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    bytes_to_str(out.view_of())
+}
+
+priv fn split_arrows(dsl: str) -> Vec<str> {
+    let raw = std.bytes.of_str(dsl)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let parts = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 < n && bytes[i] == 45u8 && bytes[i + 1u64] == 62u8 {
+            parts.push(trim_str(bytes_to_str(bytes[start..i])))
+            i = i + 2u64
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if start <= n {
+        parts.push(trim_str(bytes_to_str(bytes[start..n])))
+    }
+    parts
+}
+
+priv struct TrailingBranch {
+    pub body: str
+    pub branch_label: str
+}
+
+priv fn strip_trailing_branch(seg: str) -> TrailingBranch {
+    let trimmed = trim_str(seg)
+    let lower = to_lower_ascii(trimmed)
+    if lower == "yes" {
+        return TrailingBranch { body: "", branch_label: "YES" }
+    }
+    if lower == "no" {
+        return TrailingBranch { body: "", branch_label: "NO" }
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    if n >= 4u64 && is_ws(bytes[n - 4u64]) {
+        let tail3 = to_lower_ascii(bytes_to_str(bytes[(n - 3u64)..n]))
+        if tail3 == "yes" {
+            return TrailingBranch {
+                body: trim_str(bytes_to_str(bytes[0u64..(n - 4u64)])),
+                branch_label: "YES",
+            }
+        }
+    }
+    if n >= 3u64 && is_ws(bytes[n - 3u64]) {
+        let tail2 = to_lower_ascii(bytes_to_str(bytes[(n - 2u64)..n]))
+        if tail2 == "no" {
+            return TrailingBranch {
+                body: trim_str(bytes_to_str(bytes[0u64..(n - 3u64)])),
+                branch_label: "NO",
+            }
+        }
+    }
+    TrailingBranch { body: trimmed, branch_label: "" }
+}
+
+priv struct ParsedKindAndRest {
+    pub kind: NodeKind
+    pub rest: str
+}
+
+priv fn parse_kind_prefix(body: str) -> ParsedKindAndRest {
+    let trimmed = trim_str(body)
+    let raw = std.bytes.of_str(trimmed)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    if n > 2u64 && (bytes[0u64] == 91u8 || bytes[0u64] == 60u8) {
+        let close_ch: u8 = if bytes[0u64] == 91u8 { 93u8 } else { 62u8 }
+        let i: u64 = 1u64
+        while i < n && bytes[i] != close_ch {
+            i = i + 1u64
+        }
+        if i < n && bytes[i] == close_ch {
+            let tag = trim_str(bytes_to_str(bytes[1u64..i]))
+            let rest = trim_str(bytes_to_str(bytes[(i + 1u64)..n]))
+            return ParsedKindAndRest {
+                kind: parse_node_kind(tag),
+                rest: rest,
+            }
+        }
+    }
+    ParsedKindAndRest { kind: .Step, rest: trimmed }
+}
+
+priv fn matches_prefix_at(bytes: [u8], pos: u64, needle: str) -> bool {
+    let nraw = std.bytes.of_str(needle)
+    let nb = nraw.view_of()
+    let nlen = nb.len()
+    if pos + nlen > bytes.len() {
+        return false
+    }
+    for i in 0u64..nlen {
+        if bytes[pos + i] != nb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct ParsedAnnotations {
+    pub title: str
+    pub notes: str
+    pub links: Vec<str>
+}
+
+priv fn parse_annotations(rest: str) -> ParsedAnnotations {
+    let raw = std.bytes.of_str(rest)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let title_buf = Vec.new<u8>()
+    let links = Vec.new<str>()
+    let notes = ""
+    let i: u64 = 0u64
+
+    while i < n {
+        if matches_prefix_at(bytes, i, "@file:") {
+            let val_start = i + 6u64
+            let j = val_start
+            while j < n && !is_ws(bytes[j]) {
+                j = j + 1u64
+            }
+            let path = trim_str(bytes_to_str(bytes[val_start..j]))
+            if path != "" {
+                links.push(path)
+            }
+            i = j
+        } else if matches_prefix_at(bytes, i, "@note:") {
+            let val_start = i + 6u64
+            let j = val_start
+            while j < n && !matches_prefix_at(bytes, j, "@file:") && !matches_prefix_at(bytes, j, "@note:") {
+                j = j + 1u64
+            }
+            let note_text = trim_str(bytes_to_str(bytes[val_start..j]))
+            if note_text != "" {
+                if notes == "" {
+                    notes = note_text
+                } else {
+                    notes = "${notes} ${note_text}"
+                }
+            }
+            i = j
+        } else {
+            title_buf.push(bytes[i])
+            i = i + 1u64
+        }
+    }
+
+    ParsedAnnotations {
+        title: trim_str(bytes_to_str(title_buf.view_of())),
+        notes: notes,
+        links: links,
+    }
+}
+
+pub fn parse_flowchart_dsl(dsl: str) -> FlowchartGraph {
+    let segments = split_arrows(dsl)
+    let nodes = Vec.new<FlowchartGraphNode>()
+    let edges = Vec.new<FlowchartGraphEdge>()
+    let node_ids = new_id_map()
+
+    let prev_id = ""
+    let last_decision_id = ""
+    let pending_from = ""
+    let pending_label = ""
+    let next_idx: u64 = 1u64
+
+    for s_idx in 0u64..segments.len() {
+        let seg = segments[s_idx]
+        if seg == "" {
+            continue
+        }
+        let stripped = strip_trailing_branch(seg)
+        if stripped.body != "" {
+            let parsed_kind = parse_kind_prefix(stripped.body)
+            let ann = parse_annotations(parsed_kind.rest)
+            let node_id = "n${next_idx}"
+            next_idx = next_idx + 1u64
+
+            let node_idx = nodes.len()
+            nodes.push(FlowchartGraphNode {
+                id: node_id.clone(),
+                kind: parsed_kind.kind,
+                title: ann.title,
+                notes: ann.notes,
+                links: ann.links,
+            })
+            node_ids.insert(node_id.clone(), node_idx)
+
+            if pending_from != "" {
+                edges.push(FlowchartGraphEdge {
+                    from_id: pending_from.clone(),
+                    to_id: node_id.clone(),
+                    label: pending_label.clone(),
+                })
+                pending_from = ""
+                pending_label = ""
+            } else if prev_id != "" {
+                edges.push(FlowchartGraphEdge {
+                    from_id: prev_id.clone(),
+                    to_id: node_id.clone(),
+                    label: "",
+                })
+            }
+
+            if parsed_kind.kind == .Decision {
+                last_decision_id = node_id.clone()
+            }
+            prev_id = node_id.clone()
+        }
+
+        if stripped.branch_label != "" {
+            pending_from = if last_decision_id != "" { last_decision_id.clone() } else { prev_id.clone() }
+            pending_label = stripped.branch_label.clone()
+        }
+    }
+
+    FlowchartGraph {
+        id: "flowchart-1",
+        nodes: nodes,
+        edges: edges,
+    }
+}
+
+priv fn format_node_dsl(node: FlowchartGraphNode) -> str {
+    let out = match node.kind {
+        .Decision => "<decision> ${node.title}"
+        _ => "[${node_kind_tag(node.kind)}] ${node.title}"
+    }
+    for i in 0u64..node.links.len() {
+        if node.links[i] != "" {
+            out = "${out} @file:${node.links[i]}"
+        }
+    }
+    if node.notes != "" {
+        out = "${out} @note:${node.notes}"
+    }
+    out
+}
+
+priv fn append_chain_dsl(
+    graph: FlowchartGraph,
+    node_map: std.SecureMap<str, u64>,
+    mut visited: std.SecureMap<str, u64>,
+    start_id: str,
+    prefix: str,
+) -> str {
+    let out = ""
+    let curr_id = start_id.clone()
+    let first = true
+
+    while curr_id != "" {
+        let already = try {
+            let _ = visited.get(curr_id)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if already {
+            break
+        }
+        let idx = try {
+            node_map.get(curr_id)?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        visited.insert(curr_id.clone(), 1u64)
+
+        let node_str = format_node_dsl(graph.nodes[idx])
+        if first {
+            out = "${prefix}${node_str}"
+            first = false
+        } else {
+            out = "${out} -> ${node_str}"
+        }
+
+        let yes_target = ""
+        let no_target = ""
+        let plain_target = ""
+        for e_idx in 0u64..graph.edges.len() {
+            let edge = graph.edges[e_idx]
+            if edge.from_id == curr_id {
+                let lbl = to_lower_ascii(trim_str(edge.label))
+                if lbl == "yes" && yes_target == "" {
+                    yes_target = edge.to_id.clone()
+                } else if lbl == "no" && no_target == "" {
+                    no_target = edge.to_id.clone()
+                } else if plain_target == "" {
+                    plain_target = edge.to_id.clone()
+                }
+            }
+        }
+
+        if yes_target != "" || no_target != "" {
+            if yes_target != "" {
+                let yes_part = append_chain_dsl(graph, node_map, mut visited, yes_target, " yes -> ")
+                out = "${out}${yes_part}"
+            }
+            if no_target != "" {
+                let no_part = append_chain_dsl(graph, node_map, mut visited, no_target, " no -> ")
+                out = "${out}${no_part}"
+            }
+            break
+        } else {
+            curr_id = plain_target
+        }
+    }
+    out
+}
+
+pub fn serialize_flowchart_dsl(graph: FlowchartGraph) -> str {
+    if graph.nodes.len() == 0u64 {
+        return ""
+    }
+    let node_map = new_id_map()
+    for i in 0u64..graph.nodes.len() {
+        node_map.insert(graph.nodes[i].id.clone(), i)
+    }
+    let visited = new_id_map()
+    let out = append_chain_dsl(graph, node_map, mut visited, graph.nodes[0u64].id, "")
+    for i in 0u64..graph.nodes.len() {
+        let nid = graph.nodes[i].id
+        let is_seen = try {
+            let _ = visited.get(nid)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if !is_seen {
+            let extra = append_chain_dsl(graph, node_map, mut visited, nid, " -> ")
+            out = "${out}${extra}"
+        }
+    }
+    out
+}
+
+priv fn join_links(links: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..links.len() {
+        if links[i] != "" {
+            if out == "" {
+                out = links[i].clone()
+            } else {
+                out = "${out};${links[i]}"
+            }
+        }
+    }
+    out
+}
+
+priv fn split_links(joined: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = std.bytes.of_str(joined)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if bytes[i] == 59u8 {
+            let seg = trim_str(bytes_to_str(bytes[start..i]))
+            if seg != "" {
+                out.push(seg)
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let seg = trim_str(bytes_to_str(bytes[start..n]))
+        if seg != "" {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct VitaeFlowchartNode {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub notes: str
+    pub link: str
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json)
+pub struct VitaeFlowchartEdge {
+    pub from_id: str
+    pub to_id: str
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct VitaeFlowchartBlockData {
+    pub id: str
+    pub nodes: Vec<VitaeFlowchartNode>
+    pub edges: Vec<VitaeFlowchartEdge>
+}
+
+pub fn flowchart_to_vitae_block(
+    graph: FlowchartGraph,
+    positions_x: Vec<f64>,
+    positions_y: Vec<f64>,
+) -> VitaeFlowchartBlockData {
+    let out_nodes: Vec<VitaeFlowchartNode> = []
+    for i in 0u64..graph.nodes.len() {
+        let n = graph.nodes[i]
+        let px = if i < positions_x.len() { positions_x[i] } else { 0.0f64 }
+        let py = if i < positions_y.len() { positions_y[i] } else { 0.0f64 }
+        out_nodes.push(VitaeFlowchartNode {
+            id: n.id.clone(),
+            kind: node_kind_tag(n.kind),
+            title: n.title.clone(),
+            notes: n.notes.clone(),
+            link: join_links(n.links),
+            x: px,
+            y: py,
+        })
+    }
+
+    let out_edges: Vec<VitaeFlowchartEdge> = []
+    for i in 0u64..graph.edges.len() {
+        let e = graph.edges[i]
+        out_edges.push(VitaeFlowchartEdge {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label: e.label.clone(),
+        })
+    }
+
+    VitaeFlowchartBlockData {
+        id: graph.id.clone(),
+        nodes: out_nodes,
+        edges: out_edges,
+    }
+}
+
+pub fn flowchart_from_vitae_block(block: VitaeFlowchartBlockData) -> FlowchartGraph {
+    let node_map = new_id_map()
+    let out_nodes = Vec.with_capacity<FlowchartGraphNode>(block.nodes.len())
+    for i in 0u64..block.nodes.len() {
+        let n = block.nodes[i]
+        node_map.insert(n.id.clone(), i)
+        out_nodes.push(FlowchartGraphNode {
+            id: n.id.clone(),
+            kind: parse_node_kind(n.kind),
+            title: n.title.clone(),
+            notes: n.notes.clone(),
+            links: split_links(n.link),
+        })
+    }
+
+    let out_edges = Vec.with_capacity<FlowchartGraphEdge>(block.edges.len())
+    for i in 0u64..block.edges.len() {
+        let e = block.edges[i]
+        let has_from = try {
+            let _ = node_map.get(e.from_id)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        let has_to = try {
+            let _ = node_map.get(e.to_id)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if has_from && has_to {
+            out_edges.push(FlowchartGraphEdge {
+                from_id: e.from_id.clone(),
+                to_id: e.to_id.clone(),
+                label: e.label.clone(),
+            })
+        }
+    }
+
+    FlowchartGraph {
+        id: block.id.clone(),
+        nodes: out_nodes,
+        edges: out_edges,
+    }
+}

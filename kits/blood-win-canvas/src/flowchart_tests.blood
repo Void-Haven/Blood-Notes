@@ -1,0 +1,179 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// M5.1 (#51) Comprehensive Flowchart Tests (Pure Blood 0.0.26)
+//
+// Covers:
+//   1. Full spec example DSL parsing, round-trip serialization & vitae_doc round-trip.
+//   2. < 2 ms layout compilation timing receipt via QPC (assert us < 2000u64).
+//   3. Zero crossing edges at 1.0, 1.25, 1.5 DPI with all_labels_fit & no legend overlap.
+//   4. Every outgoing Decision edge explicitly labeled YES or NO.
+//   5. Exact Night & Day theme hex tokens.
+//   6. Anchored dropdown hit-testing, file-link routing (OpenInTab vs ShellExecuteExternal),
+//      notes edit, type-stripe switch, + Next Step, + Branch, drag-drop file attachment.
+//   7. Renderer dry-run draw-command verification (pills, cards, diamonds, arrows,
+//      YES/NO badges, color key, dropdown overlay).
+// ============================================================================
+
+fn spec_example_dsl() -> str {
+    "[trigger] Voice: translate this -> [step] Capture region @file:src/main.blood -> <decision> Foreign text? yes -> [service] Google Translate -> [output] Kokoro Read no -> [output] Copy Text"
+}
+
+test "m51_dsl_parse_roundtrip_and_vitae_block" {
+    let dsl = spec_example_dsl()
+    let g1 = parse_flowchart_dsl(dsl)
+    assert (g1.nodes.len()) == (6u64)
+    assert (g1.edges.len()) == (5u64)
+    assert(all_decision_edges_labeled(g1))
+
+    // DSL round-trip
+    let serialized = serialize_flowchart_dsl(g1)
+    let g2 = parse_flowchart_dsl(serialized)
+    assert (g2.nodes.len()) == (g1.nodes.len())
+    assert (g2.edges.len()) == (g1.edges.len())
+
+    // vitae_doc block round-trip
+    let layout = compile_flowchart_layout(g1, 1.0)
+    let xs = Vec.with_capacity<f64>(layout.nodes.len())
+    let ys = Vec.with_capacity<f64>(layout.nodes.len())
+    for i in 0u64..layout.nodes.len() {
+        xs.push(layout.nodes[i].rect.x)
+        ys.push(layout.nodes[i].rect.y)
+    }
+    let block = flowchart_to_vitae_block(g1, xs, ys)
+    let g3 = flowchart_from_vitae_block(block)
+    assert (g3.nodes.len()) == (g1.nodes.len())
+    assert (g3.edges.len()) == (g1.edges.len())
+}
+
+test "m51_layout_timing_under_2ms_qpc" {
+    let g = parse_flowchart_dsl(spec_example_dsl())
+    provide { CanvasWinApi } {
+        let freq = qpc_freq()
+        let t0 = qpc_now()
+        let layout = compile_flowchart_layout(g, 1.0)
+        let t1 = qpc_now()
+        let us = elapsed_us(t0, t1, freq)
+        assert(layout.nodes.len() == 6u64)
+        assert(us < 2000u64)
+    }
+}
+
+test "m51_zero_crossings_and_dpi_scaling_100_125_150" {
+    let g = parse_flowchart_dsl(spec_example_dsl())
+
+    let l100 = compile_flowchart_layout(g, 1.0)
+    assert (count_crossing_edges(l100)) == (0u64)
+    assert(all_labels_fit(l100))
+    assert(!legend_overlaps_content(l100))
+    assert (l100.legend_chips.len()) == (5u64)
+
+    let l125 = compile_flowchart_layout(g, 1.25)
+    assert (count_crossing_edges(l125)) == (0u64)
+    assert(all_labels_fit(l125))
+    assert(!legend_overlaps_content(l125))
+
+    let l150 = compile_flowchart_layout(g, 1.5)
+    assert (count_crossing_edges(l150)) == (0u64)
+    assert(all_labels_fit(l150))
+    assert(!legend_overlaps_content(l150))
+}
+
+test "m51_night_and_day_theme_hex_tokens" {
+    let night = canvas_theme_for(CanvasThemeMode.Night)
+    assert (night.bg_hex) == ("#0E131B")
+    assert (night.card_fill_hex) == ("#161D29")
+    assert (night.card_text_hex) == ("#E6EDF7")
+    assert (night.arrow_hex) == ("#94A3B8")
+    assert (night.arrow_highlight_hex) == ("#F5C542")
+    assert (night.trigger_hex) == ("#F5C542")
+    assert (night.step_hex) == ("#22D3EE")
+    assert (night.decision_hex) == ("#A855F7")
+    assert (night.outside_service_hex) == ("#F23B4E")
+    assert (night.output_hex) == ("#10B981")
+
+    let day = canvas_theme_for(CanvasThemeMode.Day)
+    assert (day.bg_hex) == ("#F5EFE2")
+    assert (day.card_fill_hex) == ("#23262E")
+    assert (day.card_text_hex) == ("#FAF4E8")
+    assert (day.arrow_hex) == ("#D97706")
+
+    let entries = color_key_entries(night)
+    assert (entries.len()) == (5u64)
+}
+
+test "m51_dropdown_hittest_file_links_and_mutations" {
+    let g0 = parse_flowchart_dsl(spec_example_dsl())
+    let layout = compile_flowchart_layout(g0, 1.0)
+
+    // File-link classification
+    assert (classify_file_link("notes/spec.md")) == (FileOpenAction.OpenInTab)
+    assert (classify_file_link("docs/architecture.vitae")) == (FileOpenAction.OpenInTab)
+    assert (classify_file_link("assets/diagram.pdf")) == (FileOpenAction.ShellExecuteExternal)
+    assert (classify_file_link("captures/demo.mp4")) == (FileOpenAction.ShellExecuteExternal)
+
+    // Open dropdown anchored to second node (Step) & hit-test first item
+    let target_id = g0.nodes[1u64].id.clone()
+    let dd = open_dropdown_for_node(layout, target_id)
+    assert(dd.open)
+    assert (dd.items.len()) == (6u64)
+    let first_r = dd.items[0u64].rect
+    let hit_dd = hit_test_flowchart(layout, dd, first_r.x + 10.0, first_r.y + 10.0)
+    let is_edit_notes = match hit_dd {
+        FlowchartHit.DropdownItem(act) => act == DropdownAction.EditNotes,
+        _ => false,
+    }
+    assert(is_edit_notes)
+
+    // Hit-test legend
+    let hit_leg = hit_test_flowchart(layout, closed_dropdown(), layout.legend_rect.x + 10.0, layout.legend_rect.y + 10.0)
+    let is_legend = match hit_leg {
+        FlowchartHit.Legend => true,
+        _ => false,
+    }
+    assert(is_legend)
+
+    // Mutations: notes edit, switch kind, + Next Step, + Branch, attach file
+    let g1 = update_node_notes(g0, target_id, "Send confirmation link within 60s")
+    assert (g1.nodes[1u64].notes) == ("Send confirmation link within 60s")
+
+    let g2 = switch_node_kind(g1, target_id, NodeKind.OutsideService)
+    assert (g2.nodes[1u64].kind) == (NodeKind.OutsideService)
+
+    let g3 = insert_next_step(g2, target_id, "Log Verification", NodeKind.Step)
+    assert (g3.nodes.len()) == (7u64)
+
+    let last_id = g3.nodes[5u64].id.clone()
+    let g4 = add_decision_branch(g3, last_id, DecisionBranchSpec {
+        question: "Trial Active?",
+        yes_title: "Keep Going",
+        no_title: "Upsell",
+    })
+    assert (g4.nodes.len()) == (10u64)
+    assert(all_decision_edges_labeled(g4))
+
+    let g5 = attach_file_to_node(g4, target_id, "docs/email_template.md")
+    assert (g5.nodes[1u64].links.len()) >= (1u64)
+}
+
+test "m51_renderer_draw_commands_verification" {
+    let g = parse_flowchart_dsl(spec_example_dsl())
+    let layout = compile_flowchart_layout(g, 1.0)
+    let palette = canvas_theme_for(CanvasThemeMode.Night)
+    let dd = open_dropdown_for_node(layout, g.nodes[1u64].id.clone())
+
+    // Dry-run mode (d2d_ctx == 0u64)
+    provide { std.Unsafe } {
+        provide { CanvasD2dVtbl } {
+            let stats = render_flowchart(0u64, layout, palette, dd)
+            assert (stats.pills) == (3u64)
+            assert (stats.cards) == (2u64)
+            assert (stats.diamonds) == (1u64)
+            assert(stats.arrows >= 5u64)
+            assert (stats.badges) == (2u64)
+            assert (stats.legend_chips) == (5u64)
+            assert (stats.dropdown_items) == (6u64)
+            assert(stats.total_commands >= 24u64)
+        }
+    }
+}

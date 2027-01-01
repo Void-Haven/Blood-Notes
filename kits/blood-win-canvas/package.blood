@@ -1,0 +1,23 @@
+Package {
+    name: "blood_win_canvas",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "d2d1",
+                "dwrite",
+                "d3d11",
+                "dxgi",
+                "user32",
+                "shell32",
+                "kernel32",
+                "ole32",
+                "uuid",
+            ],
+        },
+    },
+}

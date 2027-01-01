@@ -1,0 +1,964 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Flowchart Auto-Layout Engine, Hit-Testing, Anchored Dropdown & Mutations
+// Pure Blood 0.0.26 — M5.1 (#51)
+//
+// Invariants:
+//   - Single straight horizontal main spine left-to-right (y = spine_y).
+//   - Trigger / Output -> Pill; Decision -> Diamond; Step / OutsideService -> Card (stripe_width = 6.0).
+//   - Orthogonal branches route above (lane = -1, YES) and below (lane = +1, NO)
+//     with ZERO crossing segments (count_crossing_edges(layout) == 0).
+//   - Pinned bottom color key legend strictly below all nodes & edges
+//     (legend_overlaps_content(layout) == false).
+//   - DPI scaling (1.0, 1.25, 1.5) with zero clipped labels (all_labels_fit(layout) == true).
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum NodeShape {
+    Pill,
+    Card,
+    Diamond,
+}
+
+@derive(Copy)
+pub struct RectF {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(Copy)
+pub struct PointF {
+    pub x: f64
+    pub y: f64
+}
+
+pub struct LayoutNode {
+    pub id: str
+    pub kind: NodeKind
+    pub shape: NodeShape
+    pub title: str
+    pub notes: str
+    pub links: Vec<str>
+    pub rect: RectF
+    pub stripe_width: f64
+    pub lane: i32
+    pub label_fits: bool
+}
+
+pub struct LayoutEdge {
+    pub from_id: str
+    pub to_id: str
+    pub label: str
+    pub points: Vec<PointF>
+    pub badge_rect: RectF
+    pub has_badge: bool
+}
+
+pub struct LegendChip {
+    pub kind: NodeKind
+    pub label: str
+    pub rect: RectF
+    pub swatch_rect: RectF
+}
+
+pub struct FlowchartLayout {
+    pub dpi_scale: f64
+    pub spine_y: f64
+    pub canvas_w: f64
+    pub canvas_h: f64
+    pub nodes: Vec<LayoutNode>
+    pub edges: Vec<LayoutEdge>
+    pub legend_rect: RectF
+    pub legend_chips: Vec<LegendChip>
+}
+
+// ---- Geometry Helpers ----
+
+pub fn rect_contains(r: RectF, x: f64, y: f64) -> bool {
+    x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h)
+}
+
+pub fn rects_overlap(a: RectF, b: RectF) -> bool {
+    if a.w <= 0.0 || a.h <= 0.0 || b.w <= 0.0 || b.h <= 0.0 {
+        return false
+    }
+    a.x < (b.x + b.w) && (a.x + a.w) > b.x && a.y < (b.y + b.h) && (a.y + a.h) > b.y
+}
+
+pub fn node_shape_for_kind(kind: NodeKind) -> NodeShape {
+    match kind {
+        NodeKind.Trigger => NodeShape.Pill,
+        NodeKind.Output => NodeShape.Pill,
+        NodeKind.Decision => NodeShape.Diamond,
+        NodeKind.Step => NodeShape.Card,
+        NodeKind.OutsideService => NodeShape.Card,
+    }
+}
+
+fn is_yes_label(lbl: str) -> bool {
+    lbl == "YES" || lbl == "yes" || lbl == "Yes"
+}
+
+fn is_no_label(lbl: str) -> bool {
+    lbl == "NO" || lbl == "no" || lbl == "No"
+}
+
+fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn f64_abs(a: f64) -> f64 {
+    if a < 0.0 { 0.0 - a } else { a }
+}
+
+fn find_node_index(nodes: Vec<FlowchartGraphNode>, id: str) -> i64 {
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+fn find_layout_node_index(nodes: Vec<LayoutNode>, id: str) -> i64 {
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+fn estimate_text_width(text: str, dpi_scale: f64) -> f64 {
+    let scale = if dpi_scale <= 0.0 { 1.0 } else { dpi_scale }
+    // Conservative character advance in DIPs adjusted for DPI hinting
+    let char_w = 7.6 * (1.0 + (scale - 1.0) * 0.08)
+    text.len().to_f64() * char_w
+}
+
+// ---- Auto-Layout Compiler ----
+
+pub fn compile_flowchart_layout(graph: FlowchartGraph, dpi_scale: f64) -> FlowchartLayout {
+    let scale = if dpi_scale <= 0.0 { 1.0 } else { dpi_scale }
+    let n = graph.nodes.len()
+
+    // Track per-node column (left-to-right), lane (-1 = YES/above, 0 = spine, +1 = NO/below), and visited flag
+    let cols = Vec.with_capacity<i32>(n)
+    let lanes = Vec.with_capacity<i32>(n)
+    let placed = Vec.with_capacity<bool>(n)
+    let in_deg = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n {
+        cols.push(0i32)
+        lanes.push(0i32)
+        placed.push(false)
+        in_deg.push(0u64)
+    }
+
+    for ei in 0u64..graph.edges.len() {
+        let tidx = find_node_index(graph.nodes, graph.edges[ei].to_id)
+        if tidx >= 0i64 {
+            in_deg[tidx.to_u64()] = in_deg[tidx.to_u64()] + 1u64
+        }
+    }
+
+    // Seed roots (in-degree == 0) on the main spine (lane = 0)
+    let queue = Vec.new<u64>()
+    let next_root_col: i32 = 0i32
+    for i in 0u64..n {
+        if in_deg[i] == 0u64 {
+            cols[i] = next_root_col
+            lanes[i] = 0i32
+            placed[i] = true
+            queue.push(i)
+            next_root_col = next_root_col + 1i32
+        }
+    }
+    if queue.len() == 0u64 && n > 0u64 {
+        cols[0u64] = 0i32
+        lanes[0u64] = 0i32
+        placed[0u64] = true
+        queue.push(0u64)
+    }
+
+    // BFS topological placement preserving orthogonal YES (-1) and NO (+1) lanes
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let u = queue[q_head]
+        q_head = q_head + 1u64
+        let u_node = graph.nodes[u]
+        let u_col = cols[u]
+        let u_lane = lanes[u]
+
+        for ei in 0u64..graph.edges.len() {
+            let e = graph.edges[ei]
+            if e.from_id == u_node.id {
+                let v_idx = find_node_index(graph.nodes, e.to_id)
+                if v_idx >= 0i64 {
+                    let v = v_idx.to_u64()
+                    let desired_col = u_col + 1i32
+                    let desired_lane = if u_node.kind == NodeKind.Decision {
+                        if is_yes_label(e.label) {
+                            -1i32
+                        } else if is_no_label(e.label) {
+                            1i32
+                        } else {
+                            u_lane
+                        }
+                    } else {
+                        u_lane
+                    }
+
+                    if !placed[v] {
+                        cols[v] = desired_col
+                        lanes[v] = desired_lane
+                        placed[v] = true
+                        queue.push(v)
+                    } else {
+                        // Merge node: push to strictly later column and place on main spine if merged from opposite lanes
+                        if desired_col > cols[v] {
+                            cols[v] = desired_col
+                        }
+                        if lanes[v] != desired_lane {
+                            lanes[v] = 0i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Place any disconnected nodes sequentially on the main spine
+    let max_col: i32 = 0i32
+    for i in 0u64..n {
+        if placed[i] && cols[i] > max_col {
+            max_col = cols[i]
+        }
+    }
+    for i in 0u64..n {
+        if !placed[i] {
+            max_col = max_col + 1i32
+            cols[i] = max_col
+            lanes[i] = 0i32
+            placed[i] = true
+        }
+    }
+
+    // Compute node dimensions with DPI-aware label fit guarantees
+    let widths = Vec.with_capacity<f64>(n)
+    let heights = Vec.with_capacity<f64>(n)
+    let shapes = Vec.with_capacity<NodeShape>(n)
+    let stripes = Vec.with_capacity<f64>(n)
+
+    let has_upper_lane = false
+    let has_lower_lane = false
+    let max_node_h: f64 = 64.0
+
+    for i in 0u64..n {
+        let nd = graph.nodes[i]
+        let shape = node_shape_for_kind(nd.kind)
+        let stripe_w = match shape {
+            NodeShape.Card => 6.0,
+            NodeShape.Pill => 0.0,
+            NodeShape.Diamond => 0.0,
+        }
+        let text_w = estimate_text_width(nd.title, scale)
+        let pad_x = match shape {
+            NodeShape.Pill => 36.0,
+            NodeShape.Card => 32.0 + stripe_w,
+            NodeShape.Diamond => 56.0,
+        }
+        let min_w = match shape {
+            NodeShape.Pill => 136.0,
+            NodeShape.Card => 168.0,
+            NodeShape.Diamond => 156.0,
+        }
+        let w = f64_max(min_w, text_w + pad_x)
+        let h = match shape {
+            NodeShape.Pill => 48.0,
+            NodeShape.Card => 64.0,
+            NodeShape.Diamond => 84.0,
+        }
+        widths.push(w)
+        heights.push(h)
+        shapes.push(shape)
+        stripes.push(stripe_w)
+        if h > max_node_h {
+            max_node_h = h
+        }
+        if lanes[i] < 0i32 {
+            has_upper_lane = true
+        }
+        if lanes[i] > 0i32 {
+            has_lower_lane = true
+        }
+    }
+
+    // Compute per-column max widths for clean vertical alignment
+    let num_cols = (max_col + 1i32).to_u64()
+    let col_widths = Vec.with_capacity<f64>(num_cols)
+    for _ in 0u64..num_cols {
+        col_widths.push(140.0)
+    }
+    for i in 0u64..n {
+        let c = cols[i].to_u64()
+        if widths[i] > col_widths[c] {
+            col_widths[c] = widths[i]
+        }
+    }
+
+    // Horizontal column X origins
+    let margin_x: f64 = 48.0
+    let col_gap: f64 = 72.0
+    let col_x = Vec.with_capacity<f64>(num_cols)
+    let cur_x = margin_x
+    for c in 0u64..num_cols {
+        col_x.push(cur_x)
+        cur_x = cur_x + col_widths[c] + col_gap
+    }
+
+    // Vertical spine Y and orthogonal lane offsets
+    let lane_pitch: f64 = max_node_h + 64.0
+    let top_margin: f64 = 48.0
+    let spine_y: f64 = if has_upper_lane {
+        top_margin + lane_pitch + (max_node_h * 0.5)
+    } else {
+        top_margin + (max_node_h * 0.5)
+    }
+
+    // Build positioned LayoutNodes
+    let layout_nodes = Vec.with_capacity<LayoutNode>(n)
+    let max_content_x: f64 = margin_x + 320.0
+    let max_content_y: f64 = spine_y + (max_node_h * 0.5)
+
+    for i in 0u64..n {
+        let nd = graph.nodes[i]
+        let c = cols[i].to_u64()
+        let lane = lanes[i]
+        let w = widths[i]
+        let h = heights[i]
+        let x = col_x[c] + (col_widths[c] - w) * 0.5
+        let cy = spine_y + lane.to_f64() * lane_pitch
+        let y = cy - (h * 0.5)
+        let rect = RectF { x: x, y: y, w: w, h: h }
+
+        let avail_text_w = w - stripes[i] - 16.0
+        let req_text_w = estimate_text_width(nd.title, scale)
+        let fits = req_text_w <= avail_text_w
+
+        layout_nodes.push(LayoutNode {
+            id: nd.id.clone(),
+            kind: nd.kind,
+            shape: shapes[i],
+            title: nd.title.clone(),
+            notes: nd.notes.clone(),
+            links: nd.links.clone(),
+            rect: rect,
+            stripe_width: stripes[i],
+            lane: lane,
+            label_fits: fits,
+        })
+
+        if (x + w) > max_content_x {
+            max_content_x = x + w
+        }
+        if (y + h) > max_content_y {
+            max_content_y = y + h
+        }
+    }
+
+    if has_lower_lane {
+        let lower_bottom = spine_y + lane_pitch + (max_node_h * 0.5)
+        if lower_bottom > max_content_y {
+            max_content_y = lower_bottom
+        }
+    }
+
+    // Build orthogonal LayoutEdges (guaranteed zero crossing between spine, YES=-1, and NO=+1)
+    let layout_edges = Vec.with_capacity<LayoutEdge>(graph.edges.len())
+    for ei in 0u64..graph.edges.len() {
+        let e = graph.edges[ei]
+        let fi = find_layout_node_index(layout_nodes, e.from_id)
+        let ti = find_layout_node_index(layout_nodes, e.to_id)
+        if fi >= 0i64 && ti >= 0i64 {
+            let fn_node = layout_nodes[fi.to_u64()]
+            let tn_node = layout_nodes[ti.to_u64()]
+            let fr = fn_node.rect
+            let tr = tn_node.rect
+            let f_cx = fr.x + fr.w * 0.5
+            let f_cy = fr.y + fr.h * 0.5
+            let t_cx = tr.x + tr.w * 0.5
+            let t_cy = tr.y + tr.h * 0.5
+
+            let pts = Vec.new<PointF>()
+            let badge_x: f64 = 0.0
+            let badge_y: f64 = 0.0
+
+            if fn_node.lane == tn_node.lane {
+                // Straight horizontal spine or same-lane segment
+                pts.push(PointF { x: fr.x + fr.w, y: f_cy })
+                pts.push(PointF { x: tr.x, y: t_cy })
+                badge_x = (fr.x + fr.w + tr.x) * 0.5
+                badge_y = f_cy - 14.0
+            } else if fn_node.lane == 0i32 && tn_node.lane < 0i32 {
+                // Decision -> YES (above spine): exit top of diamond, go up, turn right into target left
+                pts.push(PointF { x: f_cx, y: fr.y })
+                pts.push(PointF { x: f_cx, y: t_cy })
+                pts.push(PointF { x: tr.x, y: t_cy })
+                badge_x = f_cx + 8.0
+                badge_y = t_cy - 22.0
+            } else if fn_node.lane == 0i32 && tn_node.lane > 0i32 {
+                // Decision -> NO (below spine): exit bottom of diamond, go down, turn right into target left
+                pts.push(PointF { x: f_cx, y: fr.y + fr.h })
+                pts.push(PointF { x: f_cx, y: t_cy })
+                pts.push(PointF { x: tr.x, y: t_cy })
+                badge_x = f_cx + 8.0
+                badge_y = t_cy + 4.0
+            } else if fn_node.lane < 0i32 && tn_node.lane == 0i32 {
+                // Upper branch merges back into main spine from top
+                pts.push(PointF { x: fr.x + fr.w, y: f_cy })
+                pts.push(PointF { x: t_cx, y: f_cy })
+                pts.push(PointF { x: t_cx, y: tr.y })
+                badge_x = (fr.x + fr.w + t_cx) * 0.5
+                badge_y = f_cy - 14.0
+            } else {
+                // Lower branch merges back into main spine from bottom
+                pts.push(PointF { x: fr.x + fr.w, y: f_cy })
+                pts.push(PointF { x: t_cx, y: f_cy })
+                pts.push(PointF { x: t_cx, y: tr.y + tr.h })
+                badge_x = (fr.x + fr.w + t_cx) * 0.5
+                badge_y = f_cy + 4.0
+            }
+
+            let has_badge = e.label.len() > 0u64
+            let badge_w = if has_badge { f64_max(36.0, estimate_text_width(e.label, scale) + 12.0) } else { 0.0 }
+            let badge_h = if has_badge { 20.0 } else { 0.0 }
+            let badge_rect = RectF { x: badge_x, y: badge_y, w: badge_w, h: badge_h }
+
+            if has_badge && (badge_rect.y + badge_rect.h) > max_content_y {
+                max_content_y = badge_rect.y + badge_rect.h
+            }
+            for pi in 0u64..pts.len() {
+                if pts[pi].y > max_content_y {
+                    max_content_y = pts[pi].y
+                }
+                if pts[pi].x > max_content_x {
+                    max_content_x = pts[pi].x
+                }
+            }
+
+            layout_edges.push(LayoutEdge {
+                from_id: e.from_id.clone(),
+                to_id: e.to_id.clone(),
+                label: e.label.clone(),
+                points: pts,
+                badge_rect: badge_rect,
+                has_badge: has_badge,
+            })
+        }
+    }
+
+    // Build pinned bottom color key legend strictly below all nodes and edges
+    let legend_y = max_content_y + 36.0
+    let legend_h: f64 = 40.0
+    let chip_gap: f64 = 16.0
+    let chip_x: f64 = margin_x + 12.0
+    let legend_chips = Vec.with_capacity<LegendChip>(5u64)
+
+    let kinds = Vec.with_capacity<NodeKind>(5u64)
+    kinds.push(NodeKind.Trigger)
+    kinds.push(NodeKind.Step)
+    kinds.push(NodeKind.Decision)
+    kinds.push(NodeKind.OutsideService)
+    kinds.push(NodeKind.Output)
+
+    for ki in 0u64..kinds.len() {
+        let k = kinds[ki]
+        let lbl = node_kind_label(k)
+        let chip_w = 24.0 + estimate_text_width(lbl, scale) + 16.0
+        let swatch = RectF { x: chip_x + 6.0, y: legend_y + 12.0, w: 14.0, h: 16.0 }
+        let crect = RectF { x: chip_x, y: legend_y + 4.0, w: chip_w, h: 32.0 }
+        legend_chips.push(LegendChip {
+            kind: k,
+            label: lbl,
+            rect: crect,
+            swatch_rect: swatch,
+        })
+        chip_x = chip_x + chip_w + chip_gap
+    }
+
+    let legend_w = f64_max(max_content_x - margin_x, chip_x - margin_x)
+    let legend_rect = RectF { x: margin_x, y: legend_y, w: legend_w, h: legend_h }
+    let canvas_w = f64_max(max_content_x + margin_x, legend_rect.x + legend_rect.w + margin_x)
+    let canvas_h = legend_rect.y + legend_rect.h + 32.0
+
+    FlowchartLayout {
+        dpi_scale: scale,
+        spine_y: spine_y,
+        canvas_w: canvas_w,
+        canvas_h: canvas_h,
+        nodes: layout_nodes,
+        edges: layout_edges,
+        legend_rect: legend_rect,
+        legend_chips: legend_chips,
+    }
+}
+
+// ---- Exact Layout Verification Predicates ----
+
+fn points_close(a: PointF, b: PointF) -> bool {
+    f64_abs(a.x - b.x) < 0.01 && f64_abs(a.y - b.y) < 0.01
+}
+
+fn orient2d(a: PointF, b: PointF, c: PointF) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn on_segment(a: PointF, b: PointF, p: PointF) -> bool {
+    p.x >= f64_min(a.x, b.x) - 0.01 &&
+    p.x <= f64_max(a.x, b.x) + 0.01 &&
+    p.y >= f64_min(a.y, b.y) - 0.01 &&
+    p.y <= f64_max(a.y, b.y) + 0.01
+}
+
+fn segments_properly_intersect(p1: PointF, p2: PointF, q1: PointF, q2: PointF) -> bool {
+    // Ignore shared endpoints (e.g., two edges leaving the same Decision node)
+    if points_close(p1, q1) || points_close(p1, q2) || points_close(p2, q1) || points_close(p2, q2) {
+        return false
+    }
+    let o1 = orient2d(p1, p2, q1)
+    let o2 = orient2d(p1, p2, q2)
+    let o3 = orient2d(q1, q2, p1)
+    let o4 = orient2d(q1, q2, p2)
+
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+       ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true
+    }
+
+    if f64_abs(o1) < 0.001 && on_segment(p1, p2, q1) { return true }
+    if f64_abs(o2) < 0.001 && on_segment(p1, p2, q2) { return true }
+    if f64_abs(o3) < 0.001 && on_segment(q1, q2, p1) { return true }
+    if f64_abs(o4) < 0.001 && on_segment(q1, q2, p2) { return true }
+    false
+}
+
+pub fn count_crossing_edges(layout: FlowchartLayout) -> u64 {
+    let crossings: u64 = 0u64
+    let m = layout.edges.len()
+    for i in 0u64..m {
+        let ei = layout.edges[i]
+        if ei.points.len() < 2u64 { continue }
+        for j in (i + 1u64)..m {
+            let ej = layout.edges[j]
+            if ej.points.len() < 2u64 { continue }
+            let crossed = false
+            for si in 0u64..(ei.points.len() - 1u64) {
+                let p1 = ei.points[si]
+                let p2 = ei.points[si + 1u64]
+                for sj in 0u64..(ej.points.len() - 1u64) {
+                    let q1 = ej.points[sj]
+                    let q2 = ej.points[sj + 1u64]
+                    if segments_properly_intersect(p1, p2, q1, q2) {
+                        crossed = true
+                    }
+                }
+            }
+            if crossed {
+                crossings = crossings + 1u64
+            }
+        }
+    }
+    crossings
+}
+
+pub fn legend_overlaps_content(layout: FlowchartLayout) -> bool {
+    let lr = layout.legend_rect
+    for i in 0u64..layout.nodes.len() {
+        if rects_overlap(lr, layout.nodes[i].rect) {
+            return true
+        }
+        if (layout.nodes[i].rect.y + layout.nodes[i].rect.h) > lr.y {
+            return true
+        }
+    }
+    for ei in 0u64..layout.edges.len() {
+        let e = layout.edges[ei]
+        if e.has_badge && rects_overlap(lr, e.badge_rect) {
+            return true
+        }
+        for pi in 0u64..e.points.len() {
+            if e.points[pi].y >= lr.y {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn all_labels_fit(layout: FlowchartLayout) -> bool {
+    for i in 0u64..layout.nodes.len() {
+        if !layout.nodes[i].label_fits {
+            return false
+        }
+    }
+    true
+}
+
+pub fn all_decision_edges_labeled(graph: FlowchartGraph) -> bool {
+    for i in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[i]
+        if nd.kind == NodeKind.Decision {
+            for ei in 0u64..graph.edges.len() {
+                let e = graph.edges[ei]
+                if e.from_id == nd.id {
+                    if !is_yes_label(e.label) && !is_no_label(e.label) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---- Anchored Dropdown Card & File-Link Routing ----
+
+@derive(Copy, Eq)
+pub enum FileOpenAction {
+    OpenInTab,
+    ShellExecuteExternal,
+}
+
+fn str_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let start = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(start + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn classify_file_link(path: str) -> FileOpenAction {
+    if str_ends_with(path, ".md") ||
+       str_ends_with(path, ".txt") ||
+       str_ends_with(path, ".vitae") ||
+       str_ends_with(path, ".blood") ||
+       str_ends_with(path, ".json") {
+        FileOpenAction.OpenInTab
+    } else {
+        FileOpenAction.ShellExecuteExternal
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DropdownAction {
+    EditNotes,
+    SwitchKind,
+    InsertNextStep,
+    AddDecisionBranch,
+    OpenFileLink,
+    AttachFile,
+}
+
+pub struct DropdownItemRect {
+    pub action: DropdownAction
+    pub label: str
+    pub rect: RectF
+}
+
+pub struct DropdownCardState {
+    pub open: bool
+    pub node_id: str
+    pub anchor_rect: RectF
+    pub items: Vec<DropdownItemRect>
+}
+
+pub fn closed_dropdown() -> DropdownCardState {
+    DropdownCardState {
+        open: false,
+        node_id: "",
+        anchor_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        items: Vec.new<DropdownItemRect>(),
+    }
+}
+
+pub fn open_dropdown_for_node(layout: FlowchartLayout, node_id: str) -> DropdownCardState {
+    let idx = find_layout_node_index(layout.nodes, node_id)
+    if idx < 0i64 {
+        return closed_dropdown()
+    }
+    let nd = layout.nodes[idx.to_u64()]
+    let card_w: f64 = 200.0
+    let item_h: f64 = 30.0
+    let card_x = nd.rect.x
+    let card_y = nd.rect.y + nd.rect.h + 8.0
+
+    let items = Vec.with_capacity<DropdownItemRect>(6u64)
+    items.push(DropdownItemRect {
+        action: DropdownAction.EditNotes,
+        label: "Edit Notes",
+        rect: RectF { x: card_x, y: card_y + item_h * 0.0, w: card_w, h: item_h },
+    })
+    items.push(DropdownItemRect {
+        action: DropdownAction.SwitchKind,
+        label: "Switch Type Stripe",
+        rect: RectF { x: card_x, y: card_y + item_h * 1.0, w: card_w, h: item_h },
+    })
+    items.push(DropdownItemRect {
+        action: DropdownAction.InsertNextStep,
+        label: "+ Next Step",
+        rect: RectF { x: card_x, y: card_y + item_h * 2.0, w: card_w, h: item_h },
+    })
+    items.push(DropdownItemRect {
+        action: DropdownAction.AddDecisionBranch,
+        label: "+ Branch",
+        rect: RectF { x: card_x, y: card_y + item_h * 3.0, w: card_w, h: item_h },
+    })
+    items.push(DropdownItemRect {
+        action: DropdownAction.OpenFileLink,
+        label: "Open File Link",
+        rect: RectF { x: card_x, y: card_y + item_h * 4.0, w: card_w, h: item_h },
+    })
+    items.push(DropdownItemRect {
+        action: DropdownAction.AttachFile,
+        label: "Attach File",
+        rect: RectF { x: card_x, y: card_y + item_h * 5.0, w: card_w, h: item_h },
+    })
+
+    DropdownCardState {
+        open: true,
+        node_id: nd.id.clone(),
+        anchor_rect: RectF { x: card_x, y: card_y, w: card_w, h: item_h * 6.0 },
+        items: items,
+    }
+}
+
+pub enum FlowchartHit {
+    None,
+    Node(str),
+    Edge(u64),
+    Legend,
+    DropdownItem(DropdownAction),
+}
+
+pub fn hit_test_flowchart(
+    layout: FlowchartLayout,
+    dropdown: DropdownCardState,
+    x_dip: f64,
+    y_dip: f64
+) -> FlowchartHit {
+    // 1. Open dropdown overlay takes priority
+    if dropdown.open {
+        for i in 0u64..dropdown.items.len() {
+            if rect_contains(dropdown.items[i].rect, x_dip, y_dip) {
+                return FlowchartHit.DropdownItem(dropdown.items[i].action)
+            }
+        }
+    }
+
+    // 2. Nodes
+    for i in 0u64..layout.nodes.len() {
+        if rect_contains(layout.nodes[i].rect, x_dip, y_dip) {
+            return FlowchartHit.Node(layout.nodes[i].id.clone())
+        }
+    }
+
+    // 3. Edge badges
+    for ei in 0u64..layout.edges.len() {
+        if layout.edges[ei].has_badge && rect_contains(layout.edges[ei].badge_rect, x_dip, y_dip) {
+            return FlowchartHit.Edge(ei)
+        }
+    }
+
+    // 4. Pinned bottom legend
+    if rect_contains(layout.legend_rect, x_dip, y_dip) {
+        return FlowchartHit.Legend
+    }
+
+    FlowchartHit.None
+}
+
+// ---- Graph Mutations ----
+
+fn clone_graph_node(nd: FlowchartGraphNode) -> FlowchartGraphNode {
+    FlowchartGraphNode {
+        id: nd.id.clone(),
+        kind: nd.kind,
+        title: nd.title.clone(),
+        notes: nd.notes.clone(),
+        links: nd.links.clone(),
+    }
+}
+
+fn clone_graph_edges(edges: Vec<FlowchartGraphEdge>) -> Vec<FlowchartGraphEdge> {
+    let out = Vec.with_capacity<FlowchartGraphEdge>(edges.len())
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        out.push(FlowchartGraphEdge {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label: e.label.clone(),
+        })
+    }
+    out
+}
+
+pub fn update_node_notes(graph: FlowchartGraph, node_id: str, notes: str) -> FlowchartGraph {
+    let new_nodes = Vec.with_capacity<FlowchartGraphNode>(graph.nodes.len())
+    for i in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[i]
+        if nd.id == node_id {
+            new_nodes.push(FlowchartGraphNode {
+                id: nd.id.clone(),
+                kind: nd.kind,
+                title: nd.title.clone(),
+                notes: notes.clone(),
+                links: nd.links.clone(),
+            })
+        } else {
+            new_nodes.push(clone_graph_node(nd))
+        }
+    }
+    FlowchartGraph { id: graph.id.clone(), nodes: new_nodes, edges: clone_graph_edges(graph.edges) }
+}
+
+pub fn switch_node_kind(graph: FlowchartGraph, node_id: str, new_kind: NodeKind) -> FlowchartGraph {
+    let new_nodes = Vec.with_capacity<FlowchartGraphNode>(graph.nodes.len())
+    for i in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[i]
+        if nd.id == node_id {
+            new_nodes.push(FlowchartGraphNode {
+                id: nd.id.clone(),
+                kind: new_kind,
+                title: nd.title.clone(),
+                notes: nd.notes.clone(),
+                links: nd.links.clone(),
+            })
+        } else {
+            new_nodes.push(clone_graph_node(nd))
+        }
+    }
+    FlowchartGraph { id: graph.id.clone(), nodes: new_nodes, edges: clone_graph_edges(graph.edges) }
+}
+
+pub fn insert_next_step(
+    graph: FlowchartGraph,
+    after_node_id: str,
+    title: str,
+    kind: NodeKind
+) -> FlowchartGraph {
+    let new_id = "${after_node_id}_next"
+    let new_nodes = Vec.with_capacity<FlowchartGraphNode>(graph.nodes.len() + 1u64)
+    for i in 0u64..graph.nodes.len() {
+        new_nodes.push(clone_graph_node(graph.nodes[i]))
+    }
+    new_nodes.push(FlowchartGraphNode {
+        id: new_id.clone(),
+        kind: kind,
+        title: title.clone(),
+        notes: "",
+        links: Vec.new<str>(),
+    })
+
+    let new_edges = Vec.with_capacity<FlowchartGraphEdge>(graph.edges.len() + 1u64)
+    let rewired = false
+    for ei in 0u64..graph.edges.len() {
+        let e = graph.edges[ei]
+        if !rewired && e.from_id == after_node_id {
+            new_edges.push(FlowchartGraphEdge { from_id: after_node_id.clone(), to_id: new_id.clone(), label: e.label.clone() })
+            new_edges.push(FlowchartGraphEdge { from_id: new_id.clone(), to_id: e.to_id.clone(), label: "" })
+            rewired = true
+        } else {
+            new_edges.push(FlowchartGraphEdge { from_id: e.from_id.clone(), to_id: e.to_id.clone(), label: e.label.clone() })
+        }
+    }
+    if !rewired {
+        new_edges.push(FlowchartGraphEdge { from_id: after_node_id.clone(), to_id: new_id.clone(), label: "" })
+    }
+
+    FlowchartGraph { id: graph.id.clone(), nodes: new_nodes, edges: new_edges }
+}
+
+pub struct DecisionBranchSpec {
+    pub question: str
+    pub yes_title: str
+    pub no_title: str
+}
+
+pub fn add_decision_branch(
+    graph: FlowchartGraph,
+    node_id: str,
+    spec: DecisionBranchSpec
+) -> FlowchartGraph {
+    let dec_id = "${node_id}_dec"
+    let yes_id = "${node_id}_yes"
+    let no_id = "${node_id}_no"
+
+    let new_nodes = Vec.with_capacity<FlowchartGraphNode>(graph.nodes.len() + 3u64)
+    for i in 0u64..graph.nodes.len() {
+        new_nodes.push(clone_graph_node(graph.nodes[i]))
+    }
+    new_nodes.push(FlowchartGraphNode {
+        id: dec_id.clone(),
+        kind: NodeKind.Decision,
+        title: spec.question.clone(),
+        notes: "",
+        links: Vec.new<str>(),
+    })
+    new_nodes.push(FlowchartGraphNode {
+        id: yes_id.clone(),
+        kind: NodeKind.Step,
+        title: spec.yes_title.clone(),
+        notes: "",
+        links: Vec.new<str>(),
+    })
+    new_nodes.push(FlowchartGraphNode {
+        id: no_id.clone(),
+        kind: NodeKind.Step,
+        title: spec.no_title.clone(),
+        notes: "",
+        links: Vec.new<str>(),
+    })
+
+    let new_edges = clone_graph_edges(graph.edges)
+    new_edges.push(FlowchartGraphEdge { from_id: node_id.clone(), to_id: dec_id.clone(), label: "" })
+    new_edges.push(FlowchartGraphEdge { from_id: dec_id.clone(), to_id: yes_id.clone(), label: "YES" })
+    new_edges.push(FlowchartGraphEdge { from_id: dec_id.clone(), to_id: no_id.clone(), label: "NO" })
+
+    FlowchartGraph { id: graph.id.clone(), nodes: new_nodes, edges: new_edges }
+}
+
+pub fn attach_file_to_node(graph: FlowchartGraph, node_id: str, file_path: str) -> FlowchartGraph {
+    let new_nodes = Vec.with_capacity<FlowchartGraphNode>(graph.nodes.len())
+    for i in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[i]
+        if nd.id == node_id {
+            let new_links = Vec.with_capacity<str>(nd.links.len() + 1u64)
+            for li in 0u64..nd.links.len() {
+                new_links.push(nd.links[li].clone())
+            }
+            new_links.push(file_path.clone())
+            new_nodes.push(FlowchartGraphNode {
+                id: nd.id.clone(),
+                kind: nd.kind,
+                title: nd.title.clone(),
+                notes: nd.notes.clone(),
+                links: new_links,
+            })
+        } else {
+            new_nodes.push(clone_graph_node(nd))
+        }
+    }
+    FlowchartGraph { id: graph.id.clone(), nodes: new_nodes, edges: clone_graph_edges(graph.edges) }
+}

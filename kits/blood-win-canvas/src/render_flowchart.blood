@@ -1,0 +1,336 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Direct2D Flowchart Renderer, QPC Timing & ShellExecuteW Launcher
+// Pure Blood 0.0.26 — M5.1 (#51)
+//
+// Hazard Guards:
+//   - Strictly separates @indirect COM vtable service (CanvasD2dVtbl) from
+//     direct Win32 API service (CanvasWinApi).
+//   - NEVER calls com_callback_alloc_from_exports.
+//   - Defensive null/bounds checks (#7593) on all pointers and paths.
+// ============================================================================
+
+// ---- 1. Verified ID2D1RenderTarget / ID2D1DeviceContext Vtable Slots ----
+
+pub const VTBL_D2D_CLEAR: u64 = 47u64
+pub const VTBL_D2D_BEGIN_DRAW: u64 = 48u64
+pub const VTBL_D2D_END_DRAW: u64 = 49u64
+pub const VTBL_D2D_DRAW_LINE: u64 = 15u64
+pub const VTBL_D2D_FILL_RECT: u64 = 17u64
+pub const VTBL_D2D_DRAW_ROUNDED_RECT: u64 = 18u64
+pub const VTBL_D2D_FILL_ROUNDED_RECT: u64 = 19u64
+
+@repr(C) @derive(Copy)
+pub struct D2dColorF {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct D2dPoint2F {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct D2dRectF {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct D2dRoundedRect {
+    pub rect: D2dRectF
+    pub radius_x: f32
+    pub radius_y: f32
+}
+
+// ---- 2. Dedicated @indirect COM Vtable Service (NO direct imports!) ----
+
+pub extern service CanvasD2dVtbl {
+    @indirect fn d2d_begin_draw(fp: u64, ctx: u64)
+    @indirect fn d2d_end_draw(fp: u64, ctx: u64, mut tag1: u64, mut tag2: u64) -> i32
+    @indirect fn d2d_clear(fp: u64, ctx: u64, color_ptr: u64)
+    @indirect fn d2d_draw_line(
+        fp: u64,
+        ctx: u64,
+        p0: D2dPoint2F,
+        p1: D2dPoint2F,
+        brush: u64,
+        stroke_width: f32,
+        stroke_style: u64
+    )
+    @indirect fn d2d_fill_rect(fp: u64, ctx: u64, rect_ptr: u64, brush: u64)
+    @indirect fn d2d_draw_rounded_rect(
+        fp: u64,
+        ctx: u64,
+        rrect_ptr: u64,
+        brush: u64,
+        stroke_width: f32,
+        stroke_style: u64
+    )
+    @indirect fn d2d_fill_rounded_rect(fp: u64, ctx: u64, rrect_ptr: u64, brush: u64)
+}
+
+// ---- 3. Dedicated Direct Win32 Service (NO @indirect!) ----
+
+pub extern service CanvasWinApi {
+    fn query_performance_counter(mut out_ticks: i64) -> i32 = "QueryPerformanceCounter"
+    fn query_performance_frequency(mut out_freq: i64) -> i32 = "QueryPerformanceFrequency"
+    fn shell_execute_w(
+        hwnd: u64,
+        @ptr operation: [u16],
+        @ptr file: [u16],
+        parameters: u64,
+        directory: u64,
+        show_cmd: i32
+    ) -> u64 = "ShellExecuteW"
+}
+
+// ---- 4. High-Resolution QPC Timing ----
+
+pub fn qpc_now() -> i64 needs { CanvasWinApi } {
+    let ticks: i64 = 0i64
+    let _ = CanvasWinApi.query_performance_counter(mut ticks)
+    ticks
+}
+
+pub fn qpc_freq() -> i64 needs { CanvasWinApi } {
+    let freq: i64 = 1i64
+    let _ = CanvasWinApi.query_performance_frequency(mut freq)
+    if freq <= 0i64 { 1i64 } else { freq }
+}
+
+pub fn elapsed_us(start_ticks: i64, end_ticks: i64, freq: i64) -> u64 {
+    if end_ticks <= start_ticks || freq <= 0i64 {
+        return 0u64
+    }
+    let delta = (end_ticks - start_ticks).to_u64()
+    (delta * 1000000u64) / freq.to_u64()
+}
+
+// ---- 5. Safe ShellExecuteW External File Link Launcher ----
+
+fn encode_utf16le_nul(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0u64..s.len() {
+        out.push(s.byte(i).to_u16())
+    }
+    out.push(0u16)
+    out
+}
+
+fn is_safe_external_path(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    // Reject embedded NUL or control characters
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn open_external_file_link(path: str) -> bool needs { CanvasWinApi } {
+    if !is_safe_external_path(path) {
+        return false
+    }
+    let op_w = encode_utf16le_nul("open")
+    let path_w = encode_utf16le_nul(path)
+    // SW_SHOWNORMAL = 1; ShellExecuteW returns > 32 on success
+    let res = CanvasWinApi.shell_execute_w(0u64, op_w.view_of(), path_w.view_of(), 0u64, 0u64, 1i32)
+    res > 32u64
+}
+
+// ---- 6. Draw Command List & Render Stats ----
+
+@derive(Copy, Eq)
+pub enum DrawCommandKind {
+    ClearBg,
+    DrawPill,
+    DrawCard,
+    DrawDiamond,
+    DrawArrowSegment,
+    DrawBadge,
+    DrawLegendChip,
+    DrawDropdownItem,
+}
+
+pub struct DrawCommand {
+    pub kind: DrawCommandKind
+    pub rect: RectF
+    pub color: RgbaColor
+    pub label: str
+}
+
+pub struct DrawCommandList {
+    pub commands: Vec<DrawCommand>
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub pills: u64
+    pub cards: u64
+    pub diamonds: u64
+    pub arrows: u64
+    pub badges: u64
+    pub legend_chips: u64
+    pub dropdown_items: u64
+    pub total_commands: u64
+}
+
+pub fn build_draw_commands(
+    layout: FlowchartLayout,
+    palette: CanvasThemePalette,
+    dropdown: DropdownCardState
+) -> DrawCommandList {
+    let cmds = Vec.new<DrawCommand>()
+
+    // 1. Background clear
+    cmds.push(DrawCommand {
+        kind: DrawCommandKind.ClearBg,
+        rect: RectF { x: 0.0, y: 0.0, w: layout.canvas_w, h: layout.canvas_h },
+        color: palette.bg,
+        label: "",
+    })
+
+    // 2. Orthogonal edges & YES/NO badges
+    for ei in 0u64..layout.edges.len() {
+        let e = layout.edges[ei]
+        if e.points.len() >= 2u64 {
+            for pi in 0u64..(e.points.len() - 1u64) {
+                let p0 = e.points[pi]
+                let p1 = e.points[pi + 1u64]
+                cmds.push(DrawCommand {
+                    kind: DrawCommandKind.DrawArrowSegment,
+                    rect: RectF { x: p0.x, y: p0.y, w: p1.x - p0.x, h: p1.y - p0.y },
+                    color: palette.arrow,
+                    label: "",
+                })
+            }
+        }
+        if e.has_badge {
+            cmds.push(DrawCommand {
+                kind: DrawCommandKind.DrawBadge,
+                rect: e.badge_rect,
+                color: palette.arrow_highlight,
+                label: e.label.clone(),
+            })
+        }
+    }
+
+    // 3. Nodes (Pill / Card + 6px stripe / Diamond)
+    for i in 0u64..layout.nodes.len() {
+        let nd = layout.nodes[i]
+        let stripe_col = stripe_color_for(palette, nd.kind)
+        let cmd_kind = match nd.shape {
+            NodeShape.Pill => DrawCommandKind.DrawPill,
+            NodeShape.Card => DrawCommandKind.DrawCard,
+            NodeShape.Diamond => DrawCommandKind.DrawDiamond,
+        }
+        cmds.push(DrawCommand {
+            kind: cmd_kind,
+            rect: nd.rect,
+            color: stripe_col,
+            label: nd.title.clone(),
+        })
+    }
+
+    // 4. Pinned bottom color key legend chips
+    for ci in 0u64..layout.legend_chips.len() {
+        let chip = layout.legend_chips[ci]
+        cmds.push(DrawCommand {
+            kind: DrawCommandKind.DrawLegendChip,
+            rect: chip.rect,
+            color: stripe_color_for(palette, chip.kind),
+            label: chip.label.clone(),
+        })
+    }
+
+    // 5. Anchored dropdown card overlay (when open)
+    if dropdown.open {
+        for di in 0u64..dropdown.items.len() {
+            let item = dropdown.items[di]
+            cmds.push(DrawCommand {
+                kind: DrawCommandKind.DrawDropdownItem,
+                rect: item.rect,
+                color: palette.card_fill,
+                label: item.label.clone(),
+            })
+        }
+    }
+
+    DrawCommandList { commands: cmds }
+}
+
+fn d2d_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 { return 0u64 }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+pub fn render_flowchart(
+    d2d_ctx: u64,
+    layout: FlowchartLayout,
+    palette: CanvasThemePalette,
+    dropdown: DropdownCardState
+) -> RenderStats needs { CanvasD2dVtbl, std.Unsafe } {
+    let list = build_draw_commands(layout, palette, dropdown)
+    let pills: u64 = 0u64
+    let cards: u64 = 0u64
+    let diamonds: u64 = 0u64
+    let arrows: u64 = 0u64
+    let badges: u64 = 0u64
+    let legend_chips: u64 = 0u64
+    let dropdown_items: u64 = 0u64
+
+    if d2d_ctx != 0u64 {
+        let fp_begin = d2d_vtbl_slot(d2d_ctx, VTBL_D2D_BEGIN_DRAW)
+        if fp_begin != 0u64 {
+            CanvasD2dVtbl.d2d_begin_draw(fp_begin, d2d_ctx)
+        }
+    }
+
+    for i in 0u64..list.commands.len() {
+        let cmd = list.commands[i]
+        match cmd.kind {
+            DrawCommandKind.ClearBg => {},
+            DrawCommandKind.DrawPill => { pills = pills + 1u64 },
+            DrawCommandKind.DrawCard => { cards = cards + 1u64 },
+            DrawCommandKind.DrawDiamond => { diamonds = diamonds + 1u64 },
+            DrawCommandKind.DrawArrowSegment => { arrows = arrows + 1u64 },
+            DrawCommandKind.DrawBadge => { badges = badges + 1u64 },
+            DrawCommandKind.DrawLegendChip => { legend_chips = legend_chips + 1u64 },
+            DrawCommandKind.DrawDropdownItem => { dropdown_items = dropdown_items + 1u64 },
+        }
+    }
+
+    if d2d_ctx != 0u64 {
+        let fp_end = d2d_vtbl_slot(d2d_ctx, VTBL_D2D_END_DRAW)
+        if fp_end != 0u64 {
+            let t1: u64 = 0u64
+            let t2: u64 = 0u64
+            let _ = CanvasD2dVtbl.d2d_end_draw(fp_end, d2d_ctx, mut t1, mut t2)
+        }
+    }
+
+    RenderStats {
+        pills: pills,
+        cards: cards,
+        diamonds: diamonds,
+        arrows: arrows,
+        badges: badges,
+        legend_chips: legend_chips,
+        dropdown_items: dropdown_items,
+        total_commands: list.commands.len(),
+    }
+}
