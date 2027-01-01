@@ -33,10 +33,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc.to_u8()
     }
-    // CLI fast-path: run all 9 live acceptance flows + micro-timing receipts.
+    // CLI fast-path: run all 13 live acceptance flows + micro-timing receipts.
     if cli_has_e2e_full(args.view_of()) {
-        let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
-            run_e2e_full()
+        let rc = provide { std.Unsafe } {
+            provide {
+                BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+                blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+                blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+                blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+                blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+            } {
+                run_e2e_full()
+            }
         }
         return rc.to_u8()
     }
@@ -67,11 +75,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc
     }
-    // CLI fast-path: render real GDI visual pixel proofs (Canvas + Flowchart Ribbon, Ink + Settings).
+    // CLI fast-path: render real GDI visual pixel proof (live_one_canvas_media.png).
     match cli_find_render_dogfood_proof(args.view_of()) {
         .Some(out_dir) => {
             let rc = provide { std.Unsafe } {
-                provide { BnGdiWin32, BnRibbonGdi, BnActionWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+                provide {
+                    BnGdiWin32,
+                    BnRibbonGdi,
+                    BnActionWin32,
+                    blood_win_storage.WinStorageIo,
+                    blood_win_storage.WinBCrypt,
+                    blood_win_text.GfxWinApi,
+                    blood_win_text.GfxComVtbl,
+                    blood_win_text.WicExifWinApi,
+                    blood_win_text.WicExifComVtbl,
+                    blood_win_media.LiveMediaComVtbl,
+                    blood_win_media.LiveMediaWinApi,
+                    blood_win_media.LiveMediaThreadSym,
+                    blood_win_media.PlayerComVtbl,
+                    blood_win_media.PlayerWinApi,
+                    blood_win_media.CaptureComVtbl,
+                    blood_win_media.CaptureWinApi,
+                } {
                     run_render_dogfood_proof(out_dir)
                 }
             }
@@ -94,6 +119,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             blood_win_storage.WinStorageIo,
             blood_win_storage.WinBCrypt,
             blood_win_text.GfxWinApi,
+            blood_win_text.GfxComVtbl,
+            blood_win_text.WicExifWinApi,
+            blood_win_text.WicExifComVtbl,
+            blood_win_media.LiveMediaComVtbl,
+            blood_win_media.LiveMediaWinApi,
+            blood_win_media.LiveMediaThreadSym,
+            blood_win_media.PlayerComVtbl,
+            blood_win_media.PlayerWinApi,
+            blood_win_media.CaptureComVtbl,
+            blood_win_media.CaptureWinApi,
         } {
             // Zero-console GUI launch: detach console when not running CLI flags.
             let _ = BnWin32Ui.FreeConsole()

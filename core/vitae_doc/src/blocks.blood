@@ -1,6 +1,6 @@
 namespace vitae_doc
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1u32
+pub const CURRENT_SCHEMA_VERSION: u32 = 2u32
 
 @derive(std.Json)
 pub struct TextBlockData {
@@ -122,7 +122,7 @@ pub fn migrate_note_json(raw: str) -> Result<NoteJson, str> {
     if note.schema_version > CURRENT_SCHEMA_VERSION {
         return .Err("unsupported future schema_version: ${note.schema_version}")
     }
-    if note.schema_version == 0u32 {
+    if note.schema_version == 0u32 || note.schema_version == 1u32 {
         let migrated_theme = if note.theme == "" { "night" } else { note.theme }
         return .Ok(NoteJson {
             schema_version: CURRENT_SCHEMA_VERSION,

@@ -261,8 +261,6 @@ test "runtime_ui_typing_caret_and_undo" {
 
 test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
     let ui = runtime_ui_state_new()
-    // Switch to Doc mode for legacy doc-block flowchart/ink assertions
-    ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Doc
     assert(ui_insert_sample_flowchart(mut ui))
     assert(ui.flowchart_layouts.len() == 1u64)
     assert(ui.flowchart_layouts[0u64].layout.nodes.len() >= 4u64)
@@ -280,20 +278,10 @@ test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
         _ => false
     }
     assert(handled)
-    assert(ui.dropdown_open)
-    assert(ui.dropdown_links.len() >= 1u64)
-
-    // Clicking the link opens the .blood file in a tab
-    let lk = ui.dropdown_links[0u64].rect
-    let lk_out = ui_hit_test_and_click(mut ui, lk.x + 4i32, lk.y + 4i32)
-    let opened_tab = match lk_out {
-        .OpenFileInTab(p) => p == "apps/blood_notes/src/main.blood"
-        _ => false
-    }
-    assert(opened_tab)
 
     // Freehand ink stroke drag & undo
     let _ = canvas_toggle_ink(mut ui.app.canvas)
+    ui.last_edit_kind = LAST_EDIT_LEGACY_INK
     ui_ink_begin(mut ui, 400i32, 250i32)
     ui_ink_move(mut ui, 450i32, 280i32)
     ui_ink_end(mut ui)
@@ -303,14 +291,14 @@ test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
 
     // Toolbar v2 hit test returns RunToolbarAction (index 6 = Flowchart, index 12 = Settings)
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
-    let btns = compute_toolbar_buttons_v2(layout.toolbar, false, false, false, false)
+    let btns = compute_toolbar_buttons_v2(layout.toolbar, false, false, false)
     let tb_out = ui_hit_test_and_click(mut ui, btns[6u64].rect.x + 4i32, btns[6u64].rect.y + 4i32)
     let is_fc = match tb_out {
         .RunToolbarAction(aid) => aid == ACTION_INSERT_FLOWCHART
         _ => false
     }
     assert(is_fc)
-    let set_out = ui_hit_test_and_click(mut ui, btns[12u64].rect.x + 4i32, btns[12u64].rect.y + 4i32)
+    let set_out = ui_hit_test_and_click(mut ui, btns[11u64].rect.x + 4i32, btns[11u64].rect.y + 4i32)
     let is_set = match set_out {
         .RunToolbarAction(aid) => aid == ACTION_TOGGLE_SETTINGS
         _ => false
@@ -370,21 +358,22 @@ test "media_fmp4_and_onnx_system32_guard" {
 
 test "wave_b_canvas_click_anywhere_type_delete_and_undo" {
     let ui = runtime_ui_state_new()
-    assert(ui_is_canvas_mode(ui))
     ui.canvas_board = vitae_doc.canvas_board_new()
-    ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
 
-    // Click empty spot on canvas -> creates TextCard and selects it
+    // Click empty spot on canvas -> arms click; first WM_CHAR creates TextCard and selects it
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
     let vp = ui_canvas_viewport_rect(layout, ui)
     let out = ui_hit_test_and_click(mut ui, vp.x + 120i32, vp.y + 90i32)
     let handled = match out { .Handled => true, _ => false }
     assert(handled)
+    assert(ui.armed_click_active)
+    assert(ui.canvas_board.cards.len() == 0u64)
+
+    // Type straight into the armed spot -> spawns TextCard
+    ui_insert_text(mut ui, "Hello Canvas")
+    assert(!ui.armed_click_active)
     assert(ui.canvas_board.cards.len() == 1u64)
     assert(ui.selected_card_id != "")
-
-    // Type straight into the selected card
-    ui_insert_text(mut ui, "Hello Canvas")
     assert(ui.canvas_board.cards[0u64].body == "Hello Canvas")
     ui_handle_backspace(mut ui)
     assert(ui.canvas_board.cards[0u64].body == "Hello Canva")
@@ -403,7 +392,6 @@ test "wave_b_canvas_click_anywhere_type_delete_and_undo" {
 test "wave_b_flowchart_ribbon_place_connect_and_ink_ribbon" {
     let ui = runtime_ui_state_new()
     ui.canvas_board = vitae_doc.canvas_board_new()
-    ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
     ui.flowchart_ribbon_open = true
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
     let vp = ui_canvas_viewport_rect(layout, ui)
@@ -457,8 +445,6 @@ test "wave_b_settings_popover_and_dogfood_proof_cli" {
     let pop = compute_settings_popover(layout.toolbar)
     let t_out = ui_hit_test_and_click(mut ui, pop.theme_row_rect.x + 10i32, pop.theme_row_rect.y + 10i32)
     assert(match t_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_THEME, _ => false })
-    let v_out = ui_hit_test_and_click(mut ui, pop.view_mode_row_rect.x + 10i32, pop.view_mode_row_rect.y + 10i32)
-    assert(match v_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_VIEW_MODE, _ => false })
     let r_out = ui_hit_test_and_click(mut ui, pop.replay_row_rect.x + 10i32, pop.replay_row_rect.y + 10i32)
     assert(match r_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_REPLAY, _ => false })
     let _ = ui_hit_test_and_click(mut ui, 20i32, 400i32)
@@ -470,5 +456,4 @@ test "wave_b_settings_popover_and_dogfood_proof_cli" {
     args.push("--render-dogfood-proof")
     args.push("proof_dir")
     assert(cli_find_render_dogfood_proof(args.view_of()) == .Some("proof_dir"))
-    assert(map_keyboard_shortcut(BN_VK_V, true, true) == BN_ACTION_TOGGLE_VIEW_MODE)
 }

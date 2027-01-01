@@ -420,7 +420,6 @@ priv fn render_toolbar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area
 
     let buttons = compute_toolbar_buttons_v2(
         area,
-        ui_is_canvas_mode(ui),
         ui.app.media.recording_active,
         ui.app.shell.dictation_active,
         ui.app.shell.mic_kill_switch_active,
@@ -431,7 +430,6 @@ priv fn render_toolbar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area
         let is_on = (btn.action_id == ACTION_TOGGLE_INK && (ui.ink_ribbon_open || ui.app.canvas.ink_mode))
             || (btn.action_id == ACTION_INSERT_FLOWCHART && ui.flowchart_ribbon_open)
             || (btn.action_id == ACTION_TOGGLE_SETTINGS && ui.settings_open)
-            || (btn.action_id == ACTION_TOGGLE_VIEW_MODE && ui_is_canvas_mode(ui))
             || (btn.action_id == ACTION_TOGGLE_DICTATION && ui.app.shell.dictation_active)
             || (btn.action_id == ACTION_TOGGLE_RECORDING && ui.app.media.recording_active)
             || (btn.action_id == ACTION_MIC_KILL_SWITCH && ui.app.shell.mic_kill_switch_active)
@@ -867,12 +865,12 @@ priv fn render_editor_viewport(hdc: u64, cache: GdiRenderCache, mut ui: RuntimeU
 priv fn render_canvas_card_body(
     hdc: u64,
     cache: GdiRenderCache,
-    ui: RuntimeUiState,
+    mut ui: RuntimeUiState,
     card: vitae_doc.CanvasCard,
     r: ChromeRect,
     colors: ChromeColors,
     is_sel: bool,
-) needs { BnGdiWin32 } {
+) needs { BnGdiWin32, BnRibbonGdi } {
     if r.w < 12i32 || r.h < 12i32 {
         return
     }
@@ -883,47 +881,91 @@ priv fn render_canvas_card_body(
         .FlowService => draw_flow_shape_gdi(hdc, cache, 3u32, r, card.title, colors, is_sel)
         .FlowEnd => draw_flow_shape_gdi(hdc, cache, 4u32, r, card.title, colors, is_sel)
         .TextCard => {
-            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, colors.card_bg, if is_sel { colors.accent } else { colors.border })
+            let is_editing = ui.editing_card_id == card.id
+            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, colors.card_bg, if is_sel || is_editing { colors.accent } else { colors.border })
             fill_solid(hdc, r.x + 1i32, r.y + 4i32, 4i32, r.h - 8i32, colors.accent)
             let display_txt = if card.body == "" { "Type or dictate..." } else { card.body.clone() }
             let txt_col = if card.body == "" { colors.muted } else { colors.card_text }
             draw_text_rect(hdc, cache.font_ui, display_txt, r.x + 12i32, r.y + 10i32, r.w - 24i32, r.h - 20i32, txt_col, BN_DT_LEFT | BN_DT_WORDBREAK)
+            if is_editing {
+                // Draw visible selection highlight rect & caret bar inside the active TextCard
+                let body_len = std.bytes.of_str(card.body).len()
+                let c_pos = if ui.editing_caret_byte <= body_len { ui.editing_caret_byte } else { body_len }
+                let a_pos = if ui.editing_sel_anchor <= body_len { ui.editing_sel_anchor } else { body_len }
+                if c_pos != a_pos {
+                    let lo = if c_pos < a_pos { c_pos } else { a_pos }
+                    let hi = if c_pos > a_pos { c_pos } else { a_pos }
+                    let sx = r.x + 12i32 + (lo.to_i32() % 28i32) * 7i32
+                    let sw = ((hi - lo).to_i32() * 7i32)
+                    let max_w = if r.w - 24i32 > 4i32 { r.w - 24i32 } else { 4i32 }
+                    let clamped_w = if sw > max_w { max_w } else if sw < 4i32 { 4i32 } else { sw }
+                    fill_solid(hdc, sx, r.y + 10i32, clamped_w, 18i32, 0x004D3624u32)
+                }
+                let cx = r.x + 12i32 + (c_pos.to_i32() % 28i32) * 7i32
+                let cy = r.y + 10i32 + (c_pos.to_i32() / 28i32) * 18i32
+                let max_cx = r.x + r.w - 14i32
+                let max_cy = r.y + r.h - 22i32
+                let caret_x = if cx > max_cx { max_cx } else { cx }
+                let caret_y = if cy > max_cy { max_cy } else { cy }
+                fill_solid(hdc, caret_x, caret_y, 2i32, 18i32, colors.accent)
+            }
         }
         .ImageCard => {
-            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, colors.card_bg, if is_sel { colors.accent } else { colors.border })
-            fill_solid(hdc, r.x + 1i32, r.y + 4i32, 4i32, r.h - 8i32, colors.stripe_info)
-            let hdr_h = 26i32
             let cap = if card.title == "" { "Screenshot" } else { card.title.clone() }
-            draw_text_rect(hdc, cache.font_bold, cap, r.x + 12i32, r.y + 3i32, r.w - 34i32, hdr_h - 4i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
-            let tx = r.x + 8i32
-            let ty = r.y + hdr_h
-            let tw = r.w - 16i32
-            let th = r.h - hdr_h - 8i32
-            if tw > 8i32 && th > 8i32 {
-                if ui.cached_thumb_w > 0i32 && ui.cached_thumb_h > 0i32 && ui.cached_thumb_bgra.len() > 0u64 {
-                    draw_bgra_thumbnail(hdc, tx, ty, tw, th, ui.cached_thumb_w, ui.cached_thumb_h, ui.cached_thumb_bgra.view_of())
-                } else {
-                    fill_round_box(hdc, tx, ty, tw, th, 6i32, colors.bg, colors.border)
-                    draw_text_rect(hdc, cache.font_small, "Screenshot (${card.w.to_i32()}x${card.h.to_i32()})", tx, ty, tw, th, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+            let empty_px: Vec<u8> = Vec.new<u8>()
+            match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, card.asset_sha256) {
+                .Some(idx) => {
+                    let ent = ui.image_cache.entries[idx]
+                    draw_image_card_live_gdi(
+                        hdc, cache, r, cap,
+                        ent.bgra.view_of(), ent.width, ent.height,
+                        card.img_zoom, card.img_pan_x, card.img_pan_y,
+                        colors, is_sel,
+                    )
+                }
+                .None => {
+                    if ui.cached_thumb_w > 0i32 && ui.cached_thumb_h > 0i32 && ui.cached_thumb_bgra.len() > 0u64 {
+                        draw_image_card_live_gdi(
+                            hdc, cache, r, cap,
+                            ui.cached_thumb_bgra.view_of(), ui.cached_thumb_w, ui.cached_thumb_h,
+                            card.img_zoom, card.img_pan_x, card.img_pan_y,
+                            colors, is_sel,
+                        )
+                    } else {
+                        draw_image_card_live_gdi(
+                            hdc, cache, r, cap,
+                            empty_px.view_of(), 0i32, 0i32,
+                            card.img_zoom, card.img_pan_x, card.img_pan_y,
+                            colors, is_sel,
+                        )
+                    }
                 }
             }
         }
         .VideoClipCard => {
-            fill_round_box(hdc, r.x, r.y, r.w, r.h, 8i32, colors.card_bg, if is_sel { colors.accent } else { colors.border })
-            fill_solid(hdc, r.x + 1i32, r.y + 4i32, 4i32, r.h - 8i32, colors.stripe_err)
-            let secs = card.duration_ms / 1000u64
-            let hdr_h = 28i32
-            draw_text_rect(hdc, cache.font_bold, "Video Clip (${secs}s) — ${card.title}", r.x + 12i32, r.y + 4i32, r.w - 40i32, hdr_h - 4i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
-            let tx = r.x + 8i32
-            let ty = r.y + hdr_h
-            let tw = r.w - 16i32
-            let th = r.h - hdr_h - 8i32
-            if tw > 8i32 && th > 8i32 {
-                fill_round_box(hdc, tx, ty, tw, th, 6i32, colors.bg, colors.border)
-                let pw = 68i32
-                let ph = 30i32
-                fill_round_box(hdc, tx + (tw - pw) / 2i32, ty + (th - ph) / 2i32, pw, ph, 15i32, colors.stripe_err, colors.stripe_err)
-                draw_text_rect(hdc, cache.font_bold, "Play", tx + (tw - pw) / 2i32, ty + (th - ph) / 2i32, pw, ph, 0x00FFFFFFu32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+            let cap = if card.title == "" { "Video Clip" } else { card.title.clone() }
+            let is_playing = ui.active_video_card_id == card.id && ui.active_video_playing
+            let empty_px: Vec<u8> = Vec.new<u8>()
+            match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, card.asset_sha256) {
+                .Some(idx) => {
+                    let ent = ui.image_cache.entries[idx]
+                    draw_video_card_live_gdi(
+                        hdc, cache, r, cap,
+                        ent.bgra.view_of(), ent.width, ent.height,
+                        is_playing, card.video_pos_ms, card.duration_ms,
+                        card.video_volume, card.video_muted, card.video_loop,
+                        colors, is_sel,
+                    )
+                }
+                .None => {
+                    draw_video_card_live_gdi(
+                        hdc, cache, r, cap,
+                        empty_px.view_of(), 0i32, 0i32,
+                        is_playing, card.video_pos_ms, card.duration_ms,
+                        card.video_volume, card.video_muted, card.video_loop,
+                        colors, is_sel,
+                    )
+                }
             }
         }
         .TranslationCard => {
@@ -1001,7 +1043,7 @@ priv fn find_canvas_card_screen_rect(
 priv fn render_canvas_viewport(
     hdc: u64,
     cache: GdiRenderCache,
-    ui: RuntimeUiState,
+    mut ui: RuntimeUiState,
     vp: ChromeRect,
     colors: ChromeColors,
 ) needs { BnGdiWin32, BnRibbonGdi } {
@@ -1069,7 +1111,7 @@ priv fn render_canvas_viewport(
             h: (y1 - y0).to_i32(),
         }
         let is_sel = ui.selected_card_id == card.id
-        render_canvas_card_body(hdc, cache, ui, card, r, colors, is_sel)
+        render_canvas_card_body(hdc, cache, mut ui, card, r, colors, is_sel)
         i += 1u64
     }
 
@@ -1133,7 +1175,6 @@ priv fn render_status_bar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, a
 
     let is_dark = ui_is_dark(ui)
     let theme_lbl = if is_dark { "Night" } else { "Day" }
-    let view_lbl = if ui_is_canvas_mode(ui) { "Canvas" } else { "Doc" }
     let pct = (ui.canvas_board.camera.zoom * 100.0 + 0.5).to_i32()
     let mode_lbl = if ui_has_active_tab(ui) && ui.app.tabs[ui.app.active_tab].is_vitae { "Vitae" } else { "Plain" }
     let enc_lbl = if ui_has_active_tab(ui) { ui.app.tabs[ui.app.active_tab].encoding.clone() } else { "UTF-8" }
@@ -1141,7 +1182,7 @@ priv fn render_status_bar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, a
     let ink_tag = if ui.ink_ribbon_open || ui.app.canvas.ink_mode { " | INK ON" } else { "" }
     let ln = ui.caret_line + 1u64
     let col = ui.caret_col + 1u64
-    let badge = "${mode_lbl} (${view_lbl} ${pct}%)  |  Ln ${ln}, Col ${col}  |  ${enc_lbl}  |  ${eol_lbl}  |  ${theme_lbl}${ink_tag}  |  ${ui.app.mic_status}  |  ${ui.app.status_message}"
+    let badge = "v${APP_VERSION}  |  ${mode_lbl} (${pct}%)  |  Ln ${ln}, Col ${col}  |  ${enc_lbl}  |  ${eol_lbl}  |  ${theme_lbl}${ink_tag}  |  ${ui.app.mic_status}  |  ${ui.app.status_message}"
     draw_text_rect(hdc, cache.font_small, badge, area.x + 12i32, area.y, area.w - 24i32, area.h, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
 }
 
@@ -1180,7 +1221,7 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
     fill_solid(hdc, 0i32, 0i32, w, h, colors.bg)
     // 2. Tab Strip
     render_tab_strip(hdc, cache, mut ui, layout.tab_strip, colors)
-    // 3. Toolbar v2 (13 decluttered buttons; NO Theme button, Settings at right)
+    // 3. Toolbar v2 (12 decluttered buttons; NO Theme button, NO Doc/Canvas toggle, Settings at right)
     render_toolbar(hdc, cache, ui, layout.toolbar, colors)
     // 4. Collapsible Notes / Open Tabs / Vault Sidebar (100% preserved)
     render_sidebar(hdc, cache, mut ui, layout.sidebar, colors)
@@ -1189,18 +1230,14 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
     // 6. Contextual 42px Ribbon Band (Flowchart or Ink)
     let rib = ui_ribbon_rect(layout, ui)
     render_contextual_ribbon(hdc, cache, ui, rib, colors)
-    // 7. Editor Viewport (Infinite 2D Canvas OR Structured Doc View)
+    // 7. Editor Viewport (Single Infinite 2D Canvas)
     let vp = ui_canvas_viewport_rect(layout, ui)
-    if ui_is_canvas_mode(ui) {
-        render_canvas_viewport(hdc, cache, ui, vp, colors)
-    } else {
-        render_editor_viewport(hdc, cache, mut ui, vp, colors)
-    }
+    render_canvas_viewport(hdc, cache, mut ui, vp, colors)
     // 8. Status Bar
     render_status_bar(hdc, cache, ui, layout.status_bar, colors)
     // 9. Live Edge Pill & Corner Toast
     render_edge_pill_and_toast(hdc, cache, ui, layout, colors)
-    // 10. Floating Settings Popover (highest z-order)
+    // 10. Floating Settings Popover (highest z-order before fullscreen)
     if ui.settings_open {
         let pop = compute_settings_popover(layout.toolbar)
         let sapi_lbl = if ui.app.shell.mic_kill_switch_active {
@@ -1210,7 +1247,56 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
         } else {
             "Ready (inproc)"
         }
-        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui_is_canvas_mode(ui), ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
+        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
+    }
+    // 11. Fullscreen Lightbox Overlay (double-clicked ImageCard / VideoClipCard)
+    if ui.fullscreen_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.fullscreen_card_id) {
+            .Some(ci) => {
+                let fc = ui.canvas_board.cards[ci]
+                let empty_px: Vec<u8> = Vec.new<u8>()
+                let is_video = match fc.kind { .VideoClipCard => true, _ => false }
+                let cap = if fc.title != "" { fc.title.clone() } else if is_video { "Video Clip" } else { "Image" }
+                match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, fc.asset_sha256) {
+                    .Some(idx) => {
+                        let ent = ui.image_cache.entries[idx]
+                        if is_video {
+                            let playing = ui.active_video_card_id == fc.id && ui.active_video_playing
+                            draw_fullscreen_video_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                ent.bgra.view_of(), ent.width, ent.height,
+                                playing, fc.video_pos_ms, fc.duration_ms,
+                                fc.video_volume, fc.video_muted, fc.video_loop, colors,
+                            )
+                        } else {
+                            draw_fullscreen_image_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                ent.bgra.view_of(), ent.width, ent.height,
+                                fc.img_zoom, fc.img_pan_x, fc.img_pan_y, colors,
+                            )
+                        }
+                    }
+                    .None => {
+                        if is_video {
+                            let playing = ui.active_video_card_id == fc.id && ui.active_video_playing
+                            draw_fullscreen_video_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                empty_px.view_of(), 0i32, 0i32,
+                                playing, fc.video_pos_ms, fc.duration_ms,
+                                fc.video_volume, fc.video_muted, fc.video_loop, colors,
+                            )
+                        } else {
+                            draw_fullscreen_image_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                empty_px.view_of(), 0i32, 0i32,
+                                fc.img_zoom, fc.img_pan_x, fc.img_pan_y, colors,
+                            )
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
     }
 }
 
@@ -1331,7 +1417,50 @@ priv fn make_sample_screenshot_bgra(w: i32, h: i32) -> Vec<u8> {
     out
 }
 
-pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbonGdi, BnActionWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe, std.sys.Stdio } {
+priv fn make_proof_video_frame_bgra(w: i32, h: i32, frame_idx: i32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    let badge_x = 40i32 + (frame_idx * 28i32) % (w - 140i32)
+    let y: i32 = 0i32
+    while y < h {
+        let x: i32 = 0i32
+        while x < w {
+            let in_bar = y < 38i32
+            let in_badge = x >= badge_x && x <= badge_x + 110i32 && y >= 110i32 && y <= 178i32
+            let in_wave = (y >= 220i32 && y <= 246i32) && (((x + frame_idx * 16i32) / 28i32) % 2i32 == 0i32)
+            if in_bar {
+                // Deep teal top header bar (distinct from warm sunset body)
+                out.push(110u8); out.push(92u8); out.push(28u8); out.push(255u8)
+            } else if in_badge {
+                // Bright amber/gold moving badge
+                out.push(48u8); out.push(190u8); out.push(245u8); out.push(255u8)
+            } else if in_wave {
+                // Vibrant coral-orange animated bars
+                out.push(64u8); out.push(108u8); out.push(232u8); out.push(255u8)
+            } else {
+                // Warm sunset gradient (distinct from ImageCard cool slate-cyan blueprint)
+                let b = (42i32 + (x * 48i32) / w).to_u8()
+                let g = (38i32 + (y * 84i32) / h).to_u8()
+                let r = (120i32 + (y * 100i32) / h).to_u8()
+                out.push(b); out.push(g); out.push(r); out.push(255u8)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    out
+}
+
+pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
+    BnGdiWin32, BnRibbonGdi, BnActionWin32,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
+    blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe, std.sys.Stdio,
+} {
     let _ = blood_win_storage.ensure_dir_all(out_dir)
 
     // Probe live ONNX DLL status for Settings popover
@@ -1344,91 +1473,149 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbon
         .None => "DLL missing"
     }
 
-    // Proof 1: Infinite Canvas + Word-Style Flowchart Ribbon + 560x315 Screenshot + Selection Chrome
-    let ui1 = runtime_ui_state_new()
-    action_refresh_vault_sidebar(mut ui1)
-    ui1.onnx_status_label = onnx_lbl.clone()
-    ui1.flowchart_ribbon_open = true
-    ui1.active_flow_tool = FlowRibbonTool.DecisionDiamond
-    ui1.canvas_board = vitae_doc.canvas_board_new()
-    ui1.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
-    ui1.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
-    ui1.cached_thumb_w = 560i32
-    ui1.cached_thumb_h = 315i32
-    ui1.cached_thumb_bgra = make_sample_screenshot_bgra(560i32, 315i32)
+    // Unified Single-Canvas Visual Proof: live_one_canvas_media.png (1280x800)
+    let ui = runtime_ui_state_new()
+    action_refresh_vault_sidebar(mut ui)
+    ui.onnx_status_label = onnx_lbl
+    ui.flowchart_ribbon_open = true
+    ui.active_flow_tool = FlowRibbonTool.Select
+    ui.canvas_board = vitae_doc.canvas_board_new()
+    ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
 
-    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 40.0, 48.0, "Start")
-    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 270.0, 48.0, "Capture Note")
-    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 500.0, 48.0, "Valid?")
-    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui1.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 760.0, 48.0, "Save Vitae")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_start, id_step, "")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_step, id_dec, "")
-    let _ = vitae_doc.canvas_add_connector(mut ui1.canvas_board, id_dec, id_end, "YES")
-    let _ = vitae_doc.canvas_add_text_card_at(mut ui1.canvas_board, 40.0, 180.0, "Click anywhere to type or dictate!\n\n- Drag cards or corner grip to resize\n- Ctrl+Wheel to zoom (0.25x..3.0x)")
-    let id_img = vitae_doc.canvas_add_image_card(mut ui1.canvas_board, 400.0, 180.0, 1920u32, 1080u32, "sha256:dogfood_preview", "Screenshot (560x315 default)")
-    ui1.selected_card_id = id_img
-    ui1.app.status_message = "Zoom 85%"
+    // 1. Flowchart shapes & connector arrow
+    let id_start = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 36.0, 32.0, "Start")
+    let id_step = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStep, 260.0, 32.0, "Capture Media")
+    let id_dec = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowDecision, 490.0, 32.0, "Valid?")
+    let id_end = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowEnd, 730.0, 32.0, "Save Vitae")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_start, id_step, "")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_step, id_dec, "")
+    let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, id_dec, id_end, "YES")
 
-    let path1 = "${out_dir}\\live_canvas_flowchart_ribbon.png"
-    let ok1 = render_ui_to_png_file(mut ui1, 1280i32, 800i32, path1.clone())
-    proof_writeln("${if ok1 { "PASS" } else { "FAIL" }} proof1: ${path1}")
+    // 2. Editable Text Card with visible caret bar
+    let id_txt = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, 36.0, 148.0, "One Canvas v26.00.2\nClick anywhere to type!")
+    ui.editing_card_id = id_txt
+    ui.editing_caret_byte = 19u64
+    ui.editing_sel_anchor = 19u64
 
-    // Proof 2: Rich Ink Ribbon (8 swatches, 4 sizes, 7 tools) + World-Space Strokes + Settings Popover
-    let ui2 = runtime_ui_state_new()
-    action_refresh_vault_sidebar(mut ui2)
-    ui2.onnx_status_label = onnx_lbl
-    ui2.ink_ribbon_open = true
-    ui2.settings_open = true
-    ui2.canvas_board = vitae_doc.canvas_board_new()
-    ui2.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
-    ui2.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 1.0 }
-    let _ = vitae_doc.canvas_add_text_card_at(mut ui2.canvas_board, 60.0, 60.0, "Rich Ink Canvas (#68)\n\n8 color swatches, 4 brush sizes, 7 tools.\nWorld-space strokes zoom & pan with cards.")
+    // 3. REAL Image Card: write colorful PNG to temp file and decode via WIC!
+    let tmp_png = "${out_dir}\\_proof_img_src.png"
+    let raw_img = make_sample_screenshot_bgra(560i32, 315i32)
+    let wic_ok = false
+    match blood_win_wgc.encode_fast_png_bgra(raw_img.view_of(), 560i32, 315i32, 560i32 * 4i32) {
+        .Ok(png_bytes) => {
+            match blood_win_storage.atomic_write_file(tmp_png.clone(), png_bytes.view_of()) {
+                .Ok(_) => {
+                    let dec = blood_win_text.wic_decode_file_bgra(tmp_png.clone())
+                    if dec.ok && dec.width > 0u32 && dec.height > 0u32 && dec.bgra.len() > 0u64 {
+                        let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, tmp_png.clone(), dec.width.to_i32(), dec.height.to_i32(), dec.bgra)
+                        wic_ok = true
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 620.0, 148.0, 560u32, 315u32, tmp_png.clone(), "Screenshot (WIC decoded)")
+    ui.selected_card_id = id_img
 
-    // Draw multi-color Pen, Highlighter, Arrow, Box, Circle strokes
-    ui2.world_ink.active_color_index = 0u32 // Cyan Pen
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Pen
-    let spen = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 80.0, 260.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 140.0, 230.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 210.0, 280.0)
-    blood_win_canvas.world_ink_extend_stroke(mut spen, 290.0, 240.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, spen)
+    // 4. REAL Playing Video Card: encode multi-frame H.264 MP4 -> play via live_video_open/play -> poll live decoded frame!
+    let tmp_mp4 = "${out_dir}\\_proof_clip_live.mp4"
+    let vid_w = 560i32
+    let vid_h = 314i32
+    let fps = 15u32
+    let dur_100ns: i64 = (10000000u64 / fps.to_u64()).to_i64()
+    let writer = blood_win_media.live_mp4_writer_open(tmp_mp4.clone(), vid_w.to_u32(), vid_h.to_u32(), fps, 1500000u32)
+    let encoded_frames = 0u64
+    if writer.ok {
+        let fi: i32 = 0i32
+        while fi < 15i32 {
+            let fpx = make_proof_video_frame_bgra(vid_w, vid_h, fi)
+            if blood_win_media.live_mp4_writer_write_bgra(mut writer, fpx.view_of(), fi.to_i64() * dur_100ns, dur_100ns) {
+                encoded_frames += 1u64
+            }
+            fi += 1i32
+        }
+        let _ = blood_win_media.live_mp4_writer_finalize(mut writer)
+    }
 
-    ui2.world_ink.active_color_index = 1u32 // Yellow Highlighter
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Thick
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Highlighter
-    let shi = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 80.0, 340.0)
-    blood_win_canvas.world_ink_extend_stroke(mut shi, 340.0, 340.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, shi)
+    let live_fseq: u64 = 0u64
+    let live_pos_ms: u64 = 0u64
+    let live_dur_ms: u64 = 1000u64
+    let vid_decoded = false
+    if encoded_frames > 0u64 {
+        let pctx = blood_win_media.live_video_open(tmp_mp4.clone(), 0u64, 0u32)
+        if pctx != 0u64 {
+            blood_win_media.live_video_play(pctx)
+            blood_win_media.LiveMediaWinApi.sleep_ms(300u32)
+            let pbuf: Vec<u8> = Vec.new<u8>()
+            let pw: i32 = 0i32
+            let ph: i32 = 0i32
+            let ppos: u64 = 0u64
+            let pdur: u64 = 0u64
+            let pfseq: u64 = 0u64
+            let pplaying = false
+            let got = blood_win_media.live_video_poll_state(pctx, mut pbuf, mut pw, mut ph, mut ppos, mut pdur, mut pfseq, mut pplaying)
+            if got && pw > 0i32 && ph > 0i32 && pbuf.len() > 0u64 {
+                let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, tmp_mp4.clone(), pw, ph, pbuf)
+                live_fseq = pfseq
+                live_pos_ms = ppos
+                if pdur > 0u64 { live_dur_ms = pdur }
+                vid_decoded = true
+            }
+            blood_win_media.live_video_close(pctx)
+        }
+    }
+    let id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 36.0, 300.0, vid_w.to_u32(), vid_h.to_u32(), live_dur_ms, "", tmp_mp4.clone(), "Live Video (H.264 f#${live_fseq})")
+    ui.active_video_card_id = id_vid.clone()
+    ui.active_video_playing = true
+    for vi in 0u64..ui.canvas_board.cards.len() {
+        if ui.canvas_board.cards[vi].id == id_vid {
+            ui.canvas_board.cards[vi].video_pos_ms = if live_pos_ms > 0u64 { live_pos_ms } else { 200u64 }
+            ui.canvas_board.cards[vi].video_volume = 0.8
+            ui.canvas_board.cards[vi].video_muted = false
+            ui.canvas_board.cards[vi].video_loop = true
+        }
+    }
 
-    ui2.world_ink.active_color_index = 2u32 // Red Arrow
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
-    let sarr = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 360.0, 280.0)
-    blood_win_canvas.world_ink_extend_stroke(mut sarr, 520.0, 210.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, sarr)
+    // 5. Multi-color Ink Strokes (Pen, Highlighter, Arrow, Circle)
+    ui.world_ink.active_color_index = 0u32 // Cyan Pen
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Pen
+    let spen = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 500.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 690.0, 470.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 760.0, 520.0)
+    blood_win_canvas.world_ink_extend_stroke(mut spen, 840.0, 480.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, spen)
 
-    ui2.world_ink.active_color_index = 3u32 // Green Box
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Box
-    let sbox = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 460.0, 300.0)
-    blood_win_canvas.world_ink_extend_stroke(mut sbox, 640.0, 420.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, sbox)
+    ui.world_ink.active_color_index = 1u32 // Yellow Highlighter
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Thick
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Highlighter
+    let shi = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 620.0, 560.0)
+    blood_win_canvas.world_ink_extend_stroke(mut shi, 860.0, 560.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, shi)
 
-    ui2.world_ink.active_color_index = 4u32 // Purple Circle
-    ui2.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Circle
-    let scir = blood_win_canvas.world_ink_begin_stroke(ui2.world_ink, 110.0, 410.0)
-    blood_win_canvas.world_ink_extend_stroke(mut scir, 280.0, 560.0)
-    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui2.world_ink, mut ui2.world_ink_undo, scir)
+    ui.world_ink.active_color_index = 2u32 // Red Arrow
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
+    let sarr = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 870.0, 530.0)
+    blood_win_canvas.world_ink_extend_stroke(mut sarr, 970.0, 470.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, sarr)
 
-    ui2.world_ink.active_color_index = 0u32
-    ui2.world_ink.active_tool = blood_win_canvas.InkToolKind.Arrow
-    ui2.app.status_message = "Ink: Arrow | Settings Open"
+    ui.world_ink.active_color_index = 4u32 // Purple Circle
+    ui.world_ink.active_brush = blood_win_canvas.InkBrushPreset.Medium
+    ui.world_ink.active_tool = blood_win_canvas.InkToolKind.Circle
+    let scir = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 960.0, 490.0)
+    blood_win_canvas.world_ink_extend_stroke(mut scir, 1080.0, 590.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, scir)
 
-    let path2 = "${out_dir}\\live_ink_settings.png"
-    let ok2 = render_ui_to_png_file(mut ui2, 1280i32, 800i32, path2.clone())
-    proof_writeln("${if ok2 { "PASS" } else { "FAIL" }} proof2: ${path2}")
+    ui.app.status_message = "One Canvas | WIC=${wic_ok} | VideoFrame=${live_fseq} pos=${live_pos_ms}ms"
 
-    if ok1 && ok2 { 0u8 } else { 1u8 }
+    let path_main = "${out_dir}\\live_one_canvas_media.png"
+    let ok = render_ui_to_png_file(mut ui, 1280i32, 800i32, path_main.clone())
+    let _ = blood_win_storage.delete_file(tmp_png)
+    let _ = blood_win_storage.delete_file(tmp_mp4)
+    proof_writeln("${if ok && wic_ok && vid_decoded { "PASS" } else { "FAIL" }} live_one_canvas_media: wic_ok=${wic_ok} vid_decoded=${vid_decoded} frame_seq=${live_fseq} pos_ms=${live_pos_ms} path=${path_main}")
+
+    if ok && wic_ok && vid_decoded { 0u8 } else { 1u8 }
 }

@@ -1,5 +1,5 @@
 Package {
     name: "vitae_doc",
-    version: "0.1.0",
+    version: "26.0.2",
     caps: [],
 }
