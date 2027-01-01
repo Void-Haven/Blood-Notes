@@ -1,0 +1,245 @@
+namespace vitae_doc
+
+pub struct SearchHit {
+    pub block_index: u64
+    pub field: str
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+@derive(Copy, Eq)
+pub struct FindOptions {
+    pub case_sensitive: bool
+    pub whole_word: bool
+}
+
+pub struct SearchIndex {
+    pub postings: std.SecureMap<str, Vec<u64>>
+}
+
+fn default_search_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    ])
+}
+
+fn ascii_to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+fn normalize_token_bytes(slice: [u8]) -> Option<str> {
+    let out = Vec.with_capacity<u8>(slice.len())
+    for i in 0u64..slice.len() {
+        out.push(ascii_to_lower(slice[i]))
+    }
+    try {
+        .Some(std.text.from_utf8_slice(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+fn index_text_into_map(mut postings: std.SecureMap<str, Vec<u64>>, text: str, block_idx: u64) {
+    let raw = std.bytes.of_str(text)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !is_word_byte(bytes[i]) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && is_word_byte(bytes[i]) {
+            i = i + 1u64
+        }
+        if i > start {
+            match normalize_token_bytes(bytes[start..i]) {
+                .Some(tok) => {
+                    if tok != "" {
+                        let list = try {
+                            postings.get(tok)?.clone()
+                        } catch {
+                            std.NotFound { .. } => Vec.new<u64>()
+                        }
+                        let already = false
+                        for j in 0u64..list.len() {
+                            if list[j] == block_idx {
+                                already = true
+                            }
+                        }
+                        if !already {
+                            list.push(block_idx)
+                            postings.insert(tok, list)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn search_index_build(blocks: [Block]) -> SearchIndex {
+    let postings = std.SecureMap.with_key<str, Vec<u64>>(default_search_sip_key())
+    for i in 0u64..blocks.len() {
+        match blocks[i] {
+            .Text(tb) => {
+                index_text_into_map(mut postings, tb.text, i)
+            }
+            .TranslationPair(tp) => {
+                index_text_into_map(mut postings, tp.source_text, i)
+                index_text_into_map(mut postings, tp.target_text, i)
+            }
+            .Flowchart(fc) => {
+                for j in 0u64..fc.nodes.len() {
+                    let node = fc.nodes[j]
+                    index_text_into_map(mut postings, node.title, i)
+                    index_text_into_map(mut postings, node.notes, i)
+                }
+            }
+            _ => {}
+        }
+    }
+    SearchIndex { postings: postings }
+}
+
+pub fn search_index_query(idx: SearchIndex, term: str) -> Vec<u64> {
+    let raw = std.bytes.of_str(term)
+    let norm = match normalize_token_bytes(raw.view_of()) {
+        .Some(s) => s
+        .None => return Vec.new<u64>()
+    }
+    if norm == "" {
+        return Vec.new<u64>()
+    }
+    try {
+        idx.postings.get(norm)?.clone()
+    } catch {
+        std.NotFound { .. } => Vec.new<u64>()
+    }
+}
+
+fn byte_matches(a: u8, b: u8, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        ascii_to_lower(a) == ascii_to_lower(b)
+    }
+}
+
+pub fn find_all_in_str(text: str, query: str, opts: FindOptions) -> Vec<(u64, u64)> {
+    let results = Vec.new<(u64, u64)>()
+    let t_raw = std.bytes.of_str(text)
+    let q_raw = std.bytes.of_str(query)
+    let tb = t_raw.view_of()
+    let qb = q_raw.view_of()
+    let tlen = tb.len()
+    let qlen = qb.len()
+    if qlen == 0u64 || qlen > tlen {
+        return results
+    }
+
+    let i: u64 = 0u64
+    let limit = tlen - qlen
+    while i <= limit {
+        let matched = true
+        let k: u64 = 0u64
+        while k < qlen {
+            if !byte_matches(tb[i + k], qb[k], opts.case_sensitive) {
+                matched = false
+                break
+            }
+            k = k + 1u64
+        }
+        if matched {
+            let boundary_ok = true
+            if opts.whole_word {
+                if i > 0u64 && is_word_byte(tb[i - 1u64]) {
+                    boundary_ok = false
+                }
+                if (i + qlen) < tlen && is_word_byte(tb[i + qlen]) {
+                    boundary_ok = false
+                }
+            }
+            if boundary_ok {
+                results.push((i, i + qlen))
+                i = i + qlen
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    results
+}
+
+pub fn find_next_in_str(text: str, query: str, from_byte: u64, opts: FindOptions) -> Option<(u64, u64)> {
+    let hits = find_all_in_str(text, query, opts)
+    for i in 0u64..hits.len() {
+        let (s, e) = hits[i]
+        if s >= from_byte {
+            return .Some((s, e))
+        }
+    }
+    .None
+}
+
+pub fn find_prev_in_str(text: str, query: str, before_byte: u64, opts: FindOptions) -> Option<(u64, u64)> {
+    let hits = find_all_in_str(text, query, opts)
+    let found: Option<(u64, u64)> = .None
+    for i in 0u64..hits.len() {
+        let (s, e) = hits[i]
+        if s < before_byte {
+            found = .Some((s, e))
+        }
+    }
+    found
+}
+
+pub fn replace_all_in_pt(
+    mut pt: PieceTable,
+    query: str,
+    replacement: str,
+    opts: FindOptions,
+    caret: u64,
+) -> u64 {
+    let snapshot = pt_to_str(pt)
+    let hits = find_all_in_str(snapshot, query, opts)
+    let count = hits.len()
+    if count == 0u64 {
+        return 0u64
+    }
+
+    let rep_bytes = std.bytes.of_str(replacement).len()
+    pt_begin_tx(mut pt, caret)
+
+    // Apply from right to left so earlier byte offsets stay valid.
+    let idx = count
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let (start, end) = hits[idx]
+        let del_len = end - start
+        let _ = pt_delete_tx(mut pt, start, del_len, end, start)
+        if rep_bytes > 0u64 {
+            pt_insert_tx(mut pt, start, replacement, start, start + rep_bytes, false)
+        }
+    }
+
+    let new_caret = if caret > pt_byte_len(pt) { pt_byte_len(pt) } else { caret }
+    pt_commit_tx(mut pt, new_caret)
+    count
+}

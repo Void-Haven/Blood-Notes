@@ -1,0 +1,93 @@
+namespace vitae_doc
+
+@derive(Copy, Eq, std.Json)
+pub struct ColorRgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn color_rgb(r: u8, g: u8, b: u8) -> ColorRgb {
+    ColorRgb { r: r, g: g, b: b }
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        65u8 + (n - 10u8)
+    }
+}
+
+pub fn color_hex(c: ColorRgb) -> str {
+    let out = Vec.with_capacity<u8>(7u64)
+    out.push(35u8) // '#'
+    out.push(hex_nibble((c.r >> 4) & 0x0Fu8))
+    out.push(hex_nibble(c.r & 0x0Fu8))
+    out.push(hex_nibble((c.g >> 4) & 0x0Fu8))
+    out.push(hex_nibble(c.g & 0x0Fu8))
+    out.push(hex_nibble((c.b >> 4) & 0x0Fu8))
+    out.push(hex_nibble(c.b & 0x0Fu8))
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => "#000000"
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ThemeMode {
+    Day
+    Night
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ThemeTokens {
+    pub bg: ColorRgb
+    pub card_bg: ColorRgb
+    pub text: ColorRgb
+    pub ink: ColorRgb
+    pub accent_trigger: ColorRgb
+    pub accent_step: ColorRgb
+    pub accent_decision: ColorRgb
+    pub accent_outside: ColorRgb
+    pub accent_output: ColorRgb
+    pub arrow: ColorRgb
+}
+
+pub fn theme_night() -> ThemeTokens {
+    ThemeTokens {
+        bg: color_rgb(0x0Eu8, 0x13u8, 0x1Bu8),
+        card_bg: color_rgb(0x16u8, 0x1Du8, 0x29u8),
+        text: color_rgb(0xE6u8, 0xEDu8, 0xF7u8),
+        ink: color_rgb(0xE6u8, 0xEDu8, 0xF7u8),
+        accent_trigger: color_rgb(0xEAu8, 0xB3u8, 0x08u8),
+        accent_step: color_rgb(0x06u8, 0xB6u8, 0xD4u8),
+        accent_decision: color_rgb(0xA8u8, 0x55u8, 0xF7u8),
+        accent_outside: color_rgb(0xEFu8, 0x44u8, 0x44u8),
+        accent_output: color_rgb(0x22u8, 0xC5u8, 0x5Eu8),
+        arrow: color_rgb(0xEAu8, 0xB3u8, 0x08u8),
+    }
+}
+
+pub fn theme_day() -> ThemeTokens {
+    ThemeTokens {
+        bg: color_rgb(0xF5u8, 0xEFu8, 0xE2u8),
+        card_bg: color_rgb(0x23u8, 0x26u8, 0x2Eu8),
+        text: color_rgb(0xFAu8, 0xF4u8, 0xE8u8),
+        ink: color_rgb(0x1Cu8, 0x1Fu8, 0x26u8),
+        accent_trigger: color_rgb(0xEAu8, 0xB3u8, 0x08u8),
+        accent_step: color_rgb(0x06u8, 0xB6u8, 0xD4u8),
+        accent_decision: color_rgb(0xA8u8, 0x55u8, 0xF7u8),
+        accent_outside: color_rgb(0xEFu8, 0x44u8, 0x44u8),
+        accent_output: color_rgb(0x22u8, 0xC5u8, 0x5Eu8),
+        arrow: color_rgb(0xD9u8, 0x77u8, 0x06u8),
+    }
+}
+
+pub fn theme_for(mode: ThemeMode) -> ThemeTokens {
+    match mode {
+        .Day => theme_day()
+        .Night => theme_night()
+    }
+}

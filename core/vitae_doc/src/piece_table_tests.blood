@@ -1,0 +1,153 @@
+/// Unit tests for `vitae_doc` PieceTable, line/col indexing,
+/// UTF-8 <-> UTF-16 mapping, and transactional grouped undo/redo.
+namespace vitae_doc
+
+test "piece_table_empty_doc" {
+    let pt = piece_table_from_str("")
+    assert(pt_byte_len(pt) == 0u64)
+    assert(pt_line_count(pt) == 1u64)
+    assert(pt_to_str(pt) == "")
+    assert(pt_line_start_byte(pt, 0u64) == 0u64)
+    assert(pt_line_text(pt, 0u64) == "")
+    let lc = pt_byte_to_line_col(pt, 0u64)
+    assert(lc.0 == 0u64 && lc.1 == 0u64)
+    assert(pt_line_col_to_byte(pt, 0u64, 0u64) == 0u64)
+    assert(pt_delete(mut pt, 0u64, 5u64) == "")
+}
+
+test "piece_table_multiline_insert_delete_and_line_index" {
+    let pt = piece_table_from_str("hello\nworld")
+    assert(pt_byte_len(pt) == 11u64)
+    assert(pt_line_count(pt) == 2u64)
+    assert(pt_line_start_byte(pt, 0u64) == 0u64)
+    assert(pt_line_start_byte(pt, 1u64) == 6u64)
+    assert(pt_line_text(pt, 0u64) == "hello")
+    assert(pt_line_text(pt, 1u64) == "world")
+
+    // Insert at start
+    pt_insert(mut pt, 0u64, "top\n")
+    assert(pt_to_str(pt) == "top\nhello\nworld")
+    assert(pt_line_count(pt) == 3u64)
+    assert(pt_line_start_byte(pt, 1u64) == 4u64)
+    assert(pt_line_start_byte(pt, 2u64) == 10u64)
+
+    // Insert in middle (splitting a piece)
+    pt_insert(mut pt, 6u64, "XX\nYY")
+    assert(pt_to_str(pt) == "top\nheXX\nYYllo\nworld")
+    assert(pt_line_count(pt) == 4u64)
+    assert(pt_line_text(pt, 1u64) == "heXX")
+    assert(pt_line_text(pt, 2u64) == "YYllo")
+    assert(pt_line_text(pt, 3u64) == "world")
+
+    // Insert at end
+    let end_off = pt_byte_len(pt)
+    pt_insert(mut pt, end_off, "\ntail")
+    assert(pt_line_count(pt) == 5u64)
+    assert(pt_line_text(pt, 4u64) == "tail")
+
+    // Verify byte <-> (line, col) roundtrip across pieces
+    let lc2 = pt_byte_to_line_col(pt, 11u64)
+    assert(lc2.0 == 2u64 && lc2.1 == 2u64)
+    assert(pt_line_col_to_byte(pt, 2u64, 2u64) == 11u64)
+
+    // Delete across multiple pieces and newlines
+    let del = pt_delete(mut pt, 4u64, 11u64)
+    assert(del == "heXX\nYYllo\n")
+    assert(pt_to_str(pt) == "top\nworld\ntail")
+    assert(pt_line_count(pt) == 3u64)
+    assert(pt_line_text(pt, 0u64) == "top")
+    assert(pt_line_text(pt, 1u64) == "world")
+    assert(pt_line_text(pt, 2u64) == "tail")
+}
+
+test "utf8_utf16_mapping_ascii_2byte_cjk_emoji" {
+    // "A" (1B, 1 u16) + "é" (2B, 1 u16) + "😀" (4B, 2 u16) + "中" (3B, 1 u16) = 10B, 5 u16
+    let s = "Aé😀中"
+    let raw = std.bytes.of_str(s)
+    assert(raw.len() == 10u64)
+
+    let u16s = utf8_bytes_to_utf16(raw.view_of())
+    assert(u16s.len() == 5u64)
+    assert(u16s[0u64] == 0x0041u16)
+    assert(u16s[1u64] == 0x00E9u16)
+    assert(u16s[2u64] == 0xD83Du16)
+    assert(u16s[3u64] == 0xDE00u16)
+    assert(u16s[4u64] == 0x4E2Du16)
+
+    // UTF-8 -> UTF-16 offsets
+    assert(utf8_to_utf16_offset(s, 0u64) == 0u64)
+    assert(utf8_to_utf16_offset(s, 1u64) == 1u64)
+    assert(utf8_to_utf16_offset(s, 3u64) == 2u64)
+    assert(utf8_to_utf16_offset(s, 7u64) == 4u64)
+    assert(utf8_to_utf16_offset(s, 10u64) == 5u64)
+
+    // UTF-16 -> UTF-8 offsets
+    assert(utf16_to_utf8_offset(s, 0u64) == 0u64)
+    assert(utf16_to_utf8_offset(s, 1u64) == 1u64)
+    assert(utf16_to_utf8_offset(s, 2u64) == 3u64)
+    assert(utf16_to_utf8_offset(s, 4u64) == 7u64)
+    assert(utf16_to_utf8_offset(s, 5u64) == 10u64)
+}
+
+test "piece_table_undo_redo_coalescing_and_transactions" {
+    let pt = piece_table_from_str("")
+
+    // Contiguous typing coalesces into a single UndoGroup
+    pt_insert_tx(mut pt, 0u64, "a", 0u64, 1u64, true)
+    pt_insert_tx(mut pt, 1u64, "b", 1u64, 2u64, true)
+    pt_insert_tx(mut pt, 2u64, "c", 2u64, 3u64, true)
+    assert(pt_to_str(pt) == "abc")
+    assert(pt.undo_stack.len() == 1u64)
+
+    // Whitespace breaks coalescing
+    pt_insert_tx(mut pt, 3u64, " ", 3u64, 4u64, true)
+    pt_insert_tx(mut pt, 4u64, "d", 4u64, 5u64, true)
+    assert(pt_to_str(pt) == "abc d")
+    assert(pt.undo_stack.len() == 3u64)
+
+    // Undo preserves caret_before
+    let c1 = match pt_undo(mut pt) {
+        .Some(v) => v
+        .None => 999u64
+    }
+    assert(c1 == 4u64)
+    assert(pt_to_str(pt) == "abc ")
+
+    // Redo preserves caret_after
+    let c2 = match pt_redo(mut pt) {
+        .Some(v) => v
+        .None => 999u64
+    }
+    assert(c2 == 5u64)
+    assert(pt_to_str(pt) == "abc d")
+
+    // Undo then new edit clears redo_stack
+    let _ = pt_undo(mut pt)
+    assert(pt.redo_stack.len() == 1u64)
+    pt_insert_tx(mut pt, 4u64, "x", 4u64, 5u64, true)
+    assert(pt.redo_stack.len() == 0u64)
+    assert(pt_to_str(pt) == "abc x")
+
+    // Explicit transaction: begin + multiple ops + commit
+    pt_begin_tx(mut pt, 5u64)
+    pt_insert_tx(mut pt, 5u64, "!", 5u64, 6u64, false)
+    let del_x = pt_delete_tx(mut pt, 4u64, 1u64, 6u64, 5u64)
+    assert(del_x == "x")
+    pt_commit_tx(mut pt, 5u64)
+    assert(pt_to_str(pt) == "abc !")
+
+    let c3 = match pt_undo(mut pt) {
+        .Some(v) => v
+        .None => 999u64
+    }
+    assert(c3 == 5u64)
+    assert(pt_to_str(pt) == "abc x")
+
+    // Explicit transaction: begin + rollback restores text and caret
+    pt_begin_tx(mut pt, 5u64)
+    pt_insert_tx(mut pt, 5u64, "TEMP", 5u64, 9u64, false)
+    assert(pt_to_str(pt) == "abc xTEMP")
+    let rb_caret = pt_rollback_tx(mut pt)
+    assert(rb_caret == 5u64)
+    assert(pt_to_str(pt) == "abc x")
+}

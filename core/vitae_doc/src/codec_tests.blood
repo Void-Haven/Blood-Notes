@@ -1,0 +1,295 @@
+namespace vitae_doc
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let v = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        v.push(b[i])
+    }
+    v
+}
+
+test "vitae_zip_roundtrip_deflate_and_store" {
+    let note_str = "{\"schema_version\":1,\"title\":\"Hello Vitae\",\"theme\":\"dark\",\"blocks\":[]}"
+    let asset_bytes = Vec.new<u8>()
+    for i in 0u64..256u64 {
+        asset_bytes.push((i & 255u64).to_u8())
+    }
+
+    let inputs = Vec.new<ZipEntryInput>()
+    inputs.push(ZipEntryInput {
+        name: "note.json",
+        data: str_to_vec(note_str),
+        compress: true,
+    })
+    inputs.push(ZipEntryInput {
+        name: "assets/deadbeef.bin",
+        data: asset_bytes,
+        compress: false,
+    })
+
+    let encoded = match encode_vitae_archive(inputs.view_of()) {
+        .Ok(b) => b
+        .Err(e) => {
+            assert(false)
+            return
+        }
+    }
+
+    let decoded = match decode_vitae_archive(encoded.view_of(), default_zip_limits()) {
+        .Ok(d) => d
+        .Err(e) => {
+            assert(false)
+            return
+        }
+    }
+
+    assert(decoded.order.len() == 2u64)
+    assert(decoded.order[0u64] == "note.json")
+    assert(decoded.order[1u64] == "assets/deadbeef.bin")
+
+    let note_v = decoded.entries.get("note.json")?
+    let got_note = std.text.from_utf8_slice(note_v.view_of())?
+    assert(got_note == note_str)
+
+    let asset_v = decoded.entries.get("assets/deadbeef.bin")?
+    assert(asset_v.len() == 256u64)
+    assert(asset_v[0u64] == 0u8)
+    assert(asset_v[255u64] == 255u8)
+}
+
+test "vitae_zip_path_traversal_rejected" {
+    assert(!is_safe_zip_path(""))
+    assert(!is_safe_zip_path("../evil.txt"))
+    assert(!is_safe_zip_path("a/../evil.txt"))
+    assert(!is_safe_zip_path("/abs/path"))
+    assert(!is_safe_zip_path("a\\b"))
+    assert(!is_safe_zip_path("C:foo"))
+    assert(is_safe_zip_path("note.json"))
+    assert(is_safe_zip_path("assets/abc123.png"))
+
+    let bad = Vec.new<ZipEntryInput>()
+    bad.push(ZipEntryInput {
+        name: "../evil.txt",
+        data: str_to_vec("nope"),
+        compress: false,
+    })
+    match encode_vitae_archive(bad.view_of()) {
+        .Ok(_) => assert(false)
+        .Err(_) => assert(true)
+    }
+}
+
+test "vitae_zip_bomb_and_crc_corruption_rejected" {
+    let big = Vec.filled<u8>(4096u64, 65u8)
+    let inputs = Vec.new<ZipEntryInput>()
+    inputs.push(ZipEntryInput {
+        name: "note.json",
+        data: big,
+        compress: true,
+    })
+
+    let encoded = match encode_vitae_archive(inputs.view_of()) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+
+    // Exceeds max_entry_bytes
+    let tight_entry = ZipLimits {
+        max_entries: 16u64,
+        max_entry_bytes: 1024u64,
+        max_total_bytes: 8192u64,
+    }
+    match decode_vitae_archive(encoded.view_of(), tight_entry) {
+        .Ok(_) => assert(false)
+        .Err(_) => assert(true)
+    }
+
+    // Exceeds max_total_bytes
+    let tight_total = ZipLimits {
+        max_entries: 16u64,
+        max_entry_bytes: 8192u64,
+        max_total_bytes: 2048u64,
+    }
+    match decode_vitae_archive(encoded.view_of(), tight_total) {
+        .Ok(_) => assert(false)
+        .Err(_) => assert(true)
+    }
+
+    // Exceeds max_entries
+    let tight_count = ZipLimits {
+        max_entries: 0u64,
+        max_entry_bytes: 8192u64,
+        max_total_bytes: 8192u64,
+    }
+    match decode_vitae_archive(encoded.view_of(), tight_count) {
+        .Ok(_) => assert(false)
+        .Err(_) => assert(true)
+    }
+
+    // Corrupted CRC32 in STORE entry
+    let store_inputs = Vec.new<ZipEntryInput>()
+    store_inputs.push(ZipEntryInput {
+        name: "data.bin",
+        data: str_to_vec("0123456789"),
+        compress: false,
+    })
+    let corrupted = match encode_vitae_archive(store_inputs.view_of()) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    // Flip a byte inside the stored payload (after 30-byte LFH + 8-byte name "data.bin")
+    corrupted[38u64] = corrupted[38u64] ^ 0xFFu8
+    match decode_vitae_archive(corrupted.view_of(), default_zip_limits()) {
+        .Ok(_) => assert(false)
+        .Err(_) => assert(true)
+    }
+}
+
+test "wal_encode_replay_and_torn_tail_recovery" {
+    let f1 = encode_wal_frame(1u64, str_to_vec("frame-one").view_of())
+    let f2 = encode_wal_frame(2u64, str_to_vec("frame-two-payload").view_of())
+    let f3 = encode_wal_frame(3u64, str_to_vec("frame-three").view_of())
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    let valid_len = stream.len()
+    stream.push_bytes(f3.view_of())
+    let full = stream.into_vec()
+
+    // Full clean replay
+    let r_full = replay_wal_bytes(full.view_of())
+    assert(!r_full.had_torn_tail)
+    assert(r_full.frames.len() == 3u64)
+    assert(r_full.frames[0u64].seq == 1u64)
+    assert(r_full.frames[1u64].seq == 2u64)
+    assert(r_full.frames[2u64].seq == 3u64)
+    assert(r_full.discarded_tail_bytes == 0u64)
+
+    // Truncated mid-header of frame 3 (8 bytes into f3)
+    let r_hdr = replay_wal_bytes(full.view_of()[0u64..(valid_len + 8u64)])
+    assert(r_hdr.had_torn_tail)
+    assert(r_hdr.frames.len() == 2u64)
+    assert(r_hdr.valid_end_offset == valid_len)
+    assert(r_hdr.discarded_tail_bytes == 8u64)
+
+    // Truncated mid-payload of frame 3
+    let r_pay = replay_wal_bytes(full.view_of()[0u64..(valid_len + WAL_HEADER_BYTES + 4u64)])
+    assert(r_pay.had_torn_tail)
+    assert(r_pay.frames.len() == 2u64)
+    assert(r_pay.valid_end_offset == valid_len)
+
+    // Truncated mid-CRC of frame 3 (2 bytes missing at end)
+    let r_crc = replay_wal_bytes(full.view_of()[0u64..(full.len() - 2u64)])
+    assert(r_crc.had_torn_tail)
+    assert(r_crc.frames.len() == 2u64)
+    assert(r_crc.valid_end_offset == valid_len)
+
+    // Corrupted CRC byte in frame 3
+    full[full.len() - 1u64] = full[full.len() - 1u64] ^ 0x5Au8
+    let r_bad = replay_wal_bytes(full.view_of())
+    assert(r_bad.had_torn_tail)
+    assert(r_bad.frames.len() == 2u64)
+    assert(r_bad.valid_end_offset == valid_len)
+    assert(r_bad.discarded_tail_bytes == f3.len())
+}
+
+test "md_export_all_six_blocks" {
+    let blocks = Vec.new<Block>()
+    blocks.push(Block.Text(TextBlockData {
+        id: "b1",
+        text: "Intro paragraph.",
+    }))
+    blocks.push(Block.Image(ImageBlockData {
+        id: "b2",
+        asset_sha256: "imgsha1",
+        width: 800u32,
+        height: 600u32,
+        alt: "Diagram",
+        caption: "Figure 1",
+    }))
+    blocks.push(Block.TranslationPair(TranslationPairData {
+        id: "b3",
+        source_text: "Bonjour",
+        target_text: "Hello",
+        source_lang: "fr",
+        target_lang: "en",
+        screenshot_sha256: "shotsha2",
+    }))
+    blocks.push(Block.VideoClip(VideoClipData {
+        id: "b4",
+        duration_ms: 4200u64,
+        thumb_sha256: "thumbsha3",
+        asset_sha256: "vidsha4",
+        caption: "Demo clip",
+    }))
+
+    let nodes = Vec.new<FlowchartNode>()
+    nodes.push(FlowchartNode {
+        id: "n1",
+        kind: "start",
+        title: "Start",
+        notes: "",
+        link: "",
+        x: 0.0f64,
+        y: 0.0f64,
+    })
+    nodes.push(FlowchartNode {
+        id: "n2",
+        kind: "end",
+        title: "End",
+        notes: "",
+        link: "",
+        x: 100.0f64,
+        y: 100.0f64,
+    })
+    let edges = Vec.new<FlowchartEdge>()
+    edges.push(FlowchartEdge {
+        from_id: "n1",
+        to_id: "n2",
+        label: "next",
+    })
+    blocks.push(Block.Flowchart(FlowchartBlockData {
+        id: "b5",
+        nodes: nodes,
+        edges: edges,
+    }))
+
+    let pts = Vec.new<InkPoint>()
+    pts.push(InkPoint { x: 1.0f64, y: 2.0f64, pressure: 0.5f64 })
+    let strokes = Vec.new<InkStroke>()
+    strokes.push(InkStroke {
+        color_hex: "#ff0000",
+        width: 2.0f64,
+        points: pts,
+    })
+    blocks.push(Block.Drawing(DrawingBlockData {
+        id: "b6",
+        width: 640u32,
+        height: 480u32,
+        strokes: strokes,
+    }))
+
+    let note = NoteJson {
+        schema_version: 1u32,
+        title: "Test Note",
+        theme: "dark",
+        blocks: blocks,
+    }
+
+    let res = export_note_to_markdown(note, "assets")
+    assert(res.assets.len() == 4u64)
+    assert(res.assets[0u64].asset_sha256 == "imgsha1")
+    assert(res.assets[0u64].rel_path == "assets/imgsha1.png")
+    assert(res.assets[1u64].asset_sha256 == "shotsha2")
+    assert(res.assets[2u64].asset_sha256 == "vidsha4")
+    assert(res.assets[3u64].asset_sha256 == "thumbsha3")
+    assert(res.markdown.len() > 0u64)
+}
