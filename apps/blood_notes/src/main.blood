@@ -50,26 +50,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return rc.to_u8()
     }
 
-    provide { BnWin32Ui, BnWndProcSym } {
-        // Zero-console GUI launch: detach console when not running CLI flags.
-        let _ = BnWin32Ui.FreeConsole()
+    provide { std.Unsafe } {
+        provide {
+            BnWin32Ui,
+            BnWndProcSym,
+            BnGdiWin32,
+            BnActionWin32,
+            blood_win_storage.WinStorageIo,
+            blood_win_storage.WinBCrypt,
+            blood_win_text.GfxWinApi,
+        } {
+            // Zero-console GUI launch: detach console when not running CLI flags.
+            let _ = BnWin32Ui.FreeConsole()
 
-        // Single-instance named mutex check (activate existing window if already running).
-        let (is_primary, h_mutex) = try_acquire_app_instance()
-        if !is_primary {
-            return 0u8
+            // Single-instance named mutex check (activate existing window if already running).
+            let (is_primary, h_mutex) = try_acquire_app_instance()
+            if !is_primary {
+                return 0u8
+            }
+            defer release_app_instance(h_mutex)
+
+            run_interactive_gui()
         }
-        defer release_app_instance(h_mutex)
-
-        // Initialize default application state (Night theme by default).
-        let is_dark = true
-        let hwnd = register_and_create_main_window(is_dark)
-        if hwnd == 0u64 {
-            return 1u8
-        }
-
-        // Run clean zero-idle-polling message loop.
-        let _ = run_message_loop()
-        0u8
     }
 }

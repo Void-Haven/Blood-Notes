@@ -230,3 +230,82 @@ test "e2e_full_cli_and_helpers" {
     let snap = e2e_state_snapshot(state)
     assert(snap.starts_with("title=SnapTest|blocks=2|"))
 }
+
+test "runtime_ui_typing_caret_and_undo" {
+    let ui = runtime_ui_state_new()
+    assert(ui.app.tabs.len() == 1u64)
+    assert(ui.app.tabs[0u64].title == "Welcome.vitae")
+    assert(ui_is_dark(ui))
+    assert(!ui.app.tabs[0u64].dirty)
+
+    let before_len = vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text)
+    ui_insert_char(mut ui, 65u32) // 'A'
+    ui_insert_char(mut ui, 66u32) // 'B'
+    assert(ui.app.tabs[0u64].dirty)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == before_len + 2u64)
+
+    ui_handle_backspace(mut ui)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == before_len + 1u64)
+
+    ui_handle_enter(mut ui)
+    ui_handle_tab(mut ui)
+    assert(ui.caret_col == 4u64)
+
+    ui_move_caret(mut ui, BN_VK_HOME)
+    assert(ui.caret_col == 0u64)
+    ui_move_caret(mut ui, BN_VK_END)
+    assert(ui.caret_col == 4u64)
+
+    assert(ui_undo(mut ui))
+}
+
+test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
+    let ui = runtime_ui_state_new()
+    assert(ui_insert_sample_flowchart(mut ui))
+    assert(ui.flowchart_layouts.len() == 1u64)
+    assert(ui.flowchart_layouts[0u64].layout.nodes.len() >= 4u64)
+    assert(ui.toast_visible)
+
+    // Position flowchart in editor area and click node 1 (with @file link)
+    ui.flowchart_layouts[0u64].origin_x = 300i32
+    ui.flowchart_layouts[0u64].origin_y = 200i32
+    let n1 = ui.flowchart_layouts[0u64].layout.nodes[1u64]
+    let click_x = 300i32 + n1.rect.x.to_i32() + 10i32
+    let click_y = 200i32 + n1.rect.y.to_i32() + 10i32
+    let out = ui_hit_test_and_click(mut ui, click_x, click_y)
+    let handled = match out {
+        .Handled => true
+        _ => false
+    }
+    assert(handled)
+    assert(ui.dropdown_open)
+    assert(ui.dropdown_links.len() >= 1u64)
+
+    // Clicking the link opens the .blood file in a tab
+    let lk = ui.dropdown_links[0u64].rect
+    let lk_out = ui_hit_test_and_click(mut ui, lk.x + 4i32, lk.y + 4i32)
+    let opened_tab = match lk_out {
+        .OpenFileInTab(p) => p == "apps/blood_notes/src/main.blood"
+        _ => false
+    }
+    assert(opened_tab)
+
+    // Freehand ink stroke drag & undo
+    let _ = canvas_toggle_ink(mut ui.app.canvas)
+    ui_ink_begin(mut ui, 400i32, 250i32)
+    ui_ink_move(mut ui, 450i32, 280i32)
+    ui_ink_end(mut ui)
+    assert(ui.app.ink_strokes.len() == 1u64)
+    assert(ui_undo(mut ui))
+    assert(ui.app.ink_strokes.len() == 0u64)
+
+    // Toolbar hit test returns RunToolbarAction
+    let layout = compute_chrome_layout(1280i32, 800i32, true, false)
+    let btns = compute_toolbar_buttons(layout.toolbar, false, false)
+    let tb_out = ui_hit_test_and_click(mut ui, btns[7u64].rect.x + 4i32, btns[7u64].rect.y + 4i32)
+    let is_fc = match tb_out {
+        .RunToolbarAction(aid) => aid == ACTION_INSERT_FLOWCHART
+        _ => false
+    }
+    assert(is_fc)
+}
