@@ -1,0 +1,13 @@
+Package {
+    name: "blood_win_websocket",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: ["*", "@indirect"],
+        windows: Link {
+            libs: [
+                "winhttp",
+                "kernel32",
+            ],
+        },
+    },
+}

@@ -1,0 +1,523 @@
+namespace blood_win_websocket
+
+// ---- WinHTTP & WebSocket Constants ----
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32   = 0u32
+pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32        = 1u32
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4u32
+
+pub const INTERNET_DEFAULT_HTTP_PORT: u16  = 80u16
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443u16
+
+pub const WINHTTP_FLAG_SECURE: u32                 = 0x00800000u32
+pub const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114u32
+pub const WINHTTP_QUERY_STATUS_CODE: u32           = 19u32
+pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32      = 22u32
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32           = 0x20000000u32
+
+pub const WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE: u32  = 0u32
+pub const WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE: u32 = 1u32
+pub const WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE: u32    = 2u32
+pub const WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE: u32   = 3u32
+pub const WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE: u32           = 4u32
+
+pub const WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS: u16 = 1000u16
+pub const DEFAULT_WS_TIMEOUT_MS: i32                   = 25000i32
+pub const DEFAULT_WS_RECV_CHUNK_BYTES: u64             = 16384u64
+
+// ---- WinHTTP WebSocket + Kernel32 FFI Service ----
+pub extern service WinHttpWs {
+    fn WinHttpOpen(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn WinHttpSetTimeouts(h: u64, resolve: i32, conn: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts";
+    fn WinHttpConnect(sess: u64, @ptr host: [u16], port: u16, res: u32) -> u64 = "WinHttpConnect";
+    fn WinHttpOpenRequest(conn: u64, @ptr verb: [u16], @ptr path: [u16], ver: u64, ref: u64, acc: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn WinHttpSetOption(h: u64, opt: u32, buf: u64, buf_len: u32) -> i32 = "WinHttpSetOption";
+    fn WinHttpSendRequest(req: u64, @ptr hdr: [u16], hdr_len: u32, body: u64, body_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest";
+    fn WinHttpReceiveResponse(req: u64, res: u64) -> i32 = "WinHttpReceiveResponse";
+    fn WinHttpQueryHeaders(req: u64, info: u32, name: u64, mut buf: u32, mut buf_len: u32, idx: u64) -> i32 = "WinHttpQueryHeaders";
+    fn WinHttpQueryHeadersRaw(req: u64, info: u32, name: u64, @ptr mut buf: [u16], mut buf_len: u32, idx: u64) -> i32 = "WinHttpQueryHeaders";
+    fn WinHttpWebSocketCompleteUpgrade(req: u64, ctx: u64) -> u64 = "WinHttpWebSocketCompleteUpgrade";
+    fn WinHttpWebSocketSend(ws: u64, buf_type: u32, @ptr data: [u8], len: u32) -> u32 = "WinHttpWebSocketSend";
+    fn WinHttpWebSocketReceive(ws: u64, @ptr mut buf: [u8], len: u32, mut bytes_read: u32, mut buf_type: u32) -> u32 = "WinHttpWebSocketReceive";
+    fn WinHttpWebSocketClose(ws: u64, status: u16, @ptr reason: [u8], reason_len: u32) -> u32 = "WinHttpWebSocketClose";
+    fn WinHttpWebSocketQueryCloseStatus(ws: u64, mut status: u16, @ptr mut reason: [u8], reason_len: u32, mut reason_consumed: u32) -> u32 = "WinHttpWebSocketQueryCloseStatus";
+    fn WinHttpCloseHandle(h: u64) -> i32 = "WinHttpCloseHandle";
+    fn GetLastError() -> u32 = "GetLastError";
+}
+
+// ---- UTF-16 Conversion Helpers ----
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFF {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf16_slice_to_str(buf: [u16]) -> Result<str, WsError> {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < buf.len() {
+        let u = buf[i].to_u64()
+        if u == 0u64 {
+            break
+        }
+        let cp: u64 = if u >= 0xD800u64 && u <= 0xDBFFu64 && i + 1u64 < buf.len() {
+            let lo = buf[i + 1u64].to_u64()
+            if lo >= 0xDC00u64 && lo <= 0xDFFFu64 {
+                i += 1u64
+                0x10000u64 + (((u - 0xD800u64) << 10) | (lo - 0xDC00u64))
+            } else {
+                0xFFFDu64
+            }
+        } else {
+            u
+        }
+        if cp <= 0x7Fu64 {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FFu64 {
+            b.push_byte((0xC0u64 | (cp >> 6)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else if cp <= 0xFFFFu64 {
+            b.push_byte((0xE0u64 | (cp >> 12)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else {
+            b.push_byte((0xF0u64 | (cp >> 18)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 12) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        }
+        i += 1u64
+    }
+    let s = try {
+        b.to_str()?
+    } catch {
+        _ => return .Err(.InvalidUtf8)
+    }
+    .Ok(s)
+}
+
+// ---- Strict WebSocket URL Parser ----
+pub struct WsUrl {
+    pub secure: bool
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+priv fn parse_port_bytes(data: [u8]) -> Result<u16, WsError> {
+    if data.len() == 0u64 || data.len() > 5u64 {
+        return .Err(.InvalidUrl("invalid port"))
+    }
+    let acc: u32 = 0u32
+    for i in 0..data.len() {
+        let c = data[i]
+        if c < '0' || c > '9' {
+            return .Err(.InvalidUrl("non-digit in port"))
+        }
+        acc = acc * 10u32 + (c - '0').to_u32()
+    }
+    if acc == 0u32 || acc > 65535u32 {
+        return .Err(.InvalidUrl("port out of range 1..=65535"))
+    }
+    .Ok(acc.to_u16())
+}
+
+priv fn bytes_to_url_str(data: [u8]) -> Result<str, WsError> {
+    let s = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        _ => return .Err(.InvalidUrl("non-utf8 url component"))
+    }
+    .Ok(s)
+}
+
+pub fn parse_ws_url(url: str) -> Result<WsUrl, WsError> {
+    if url.is_empty() {
+        return .Err(.InvalidUrl("empty url"))
+    }
+    if has_crlf_or_nul(url) || has_control_chars(url) {
+        return .Err(.InvalidUrl("url contains control characters"))
+    }
+    let raw = std.bytes.of_str(url)
+    let n = raw.len()
+    for i in 0..n {
+        if raw[i] == ' ' {
+            return .Err(.InvalidUrl("url contains whitespace"))
+        }
+    }
+
+    let secure: bool = false
+    let pos: u64 = 0u64
+    if n >= 6u64 && raw[0] == 'w' && raw[1] == 's' && raw[2] == 's' &&
+        raw[3] == ':' && raw[4] == '/' && raw[5] == '/' {
+        secure = true
+        pos = 6u64
+    } else if n >= 5u64 && raw[0] == 'w' && raw[1] == 's' &&
+        raw[2] == ':' && raw[3] == '/' && raw[4] == '/' {
+        secure = false
+        pos = 5u64
+    } else {
+        return .Err(.InvalidUrl("scheme must be ws:// or wss://"))
+    }
+
+    // Find end of authority ('/' or '?' or '#' or end).
+    let auth_start = pos
+    let auth_end = n
+    let i = pos
+    while i < n {
+        let c = raw[i]
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+        if c == '@' {
+            return .Err(.InvalidUrl("userinfo not permitted in ws url"))
+        }
+        i += 1u64
+    }
+
+    if auth_end == auth_start {
+        return .Err(.InvalidUrl("empty host"))
+    }
+
+    // Split host and optional :port (handling bracketed IPv6 if present).
+    let host_start = auth_start
+    let host_end = auth_end
+    let port: u16 = if secure { INTERNET_DEFAULT_HTTPS_PORT } else { INTERNET_DEFAULT_HTTP_PORT }
+
+    if raw[auth_start] == '[' {
+        let close_b = auth_start + 1u64
+        let found_close = false
+        while close_b < auth_end {
+            if raw[close_b] == ']' {
+                found_close = true
+                break
+            }
+            close_b += 1u64
+        }
+        if !found_close || close_b == auth_start + 1u64 {
+            return .Err(.InvalidUrl("invalid ipv6 host"))
+        }
+        host_end = close_b + 1u64
+        if host_end < auth_end {
+            if raw[host_end] != ':' {
+                return .Err(.InvalidUrl("unexpected characters after ipv6 host"))
+            }
+            port = parse_port_bytes(raw[(host_end + 1u64)..auth_end])?
+        }
+    } else {
+        let colon = auth_start
+        let found_colon = false
+        while colon < auth_end {
+            if raw[colon] == ':' {
+                found_colon = true
+                break
+            }
+            colon += 1u64
+        }
+        if found_colon {
+            host_end = colon
+            port = parse_port_bytes(raw[(colon + 1u64)..auth_end])?
+        }
+    }
+
+    if host_end == host_start {
+        return .Err(.InvalidUrl("empty host"))
+    }
+
+    let host = bytes_to_url_str(raw[host_start..host_end])?
+
+    // Reject fragment '#' and extract path + query.
+    let path_end = n
+    let k = auth_end
+    while k < n {
+        if raw[k] == '#' {
+            path_end = k
+            break
+        }
+        k += 1u64
+    }
+
+    let path: str = if auth_end == path_end {
+        "/"
+    } else if raw[auth_end] == '?' {
+        let b = std.bytes.Bytes.with_capacity(1u64 + (path_end - auth_end))
+        b.push_byte('/')
+        b.push_bytes(raw[auth_end..path_end])
+        let s = try {
+            b.to_str()?
+        } catch {
+            _ => return .Err(.InvalidUrl("invalid query encoding"))
+        }
+        s
+    } else {
+        bytes_to_url_str(raw[auth_end..path_end])?
+    }
+
+    .Ok(WsUrl {
+        secure: secure,
+        host: host,
+        port: port,
+        path: path,
+    })
+}
+
+// ---- Lazy WinHTTP WebSocket Handle ----
+@derive(Copy)
+pub struct WinHttpWsHandle {
+    session: u64
+    connection: u64
+    websocket: u64
+    connected: bool
+}
+
+pub fn WinHttpWsHandle.new() -> WinHttpWsHandle {
+    WinHttpWsHandle {
+        session: 0u64,
+        connection: 0u64,
+        websocket: 0u64,
+        connected: false,
+    }
+}
+
+pub fn WinHttpWsHandle.is_connected(h: WinHttpWsHandle) -> bool {
+    h.connected && h.websocket != 0u64
+}
+
+pub fn WinHttpWsHandle.close(mut h: WinHttpWsHandle) needs { WinHttpWs } {
+    if h.websocket != 0u64 {
+        let _ = WinHttpWs.WinHttpCloseHandle(h.websocket)
+        h.websocket = 0u64
+    }
+    if h.connection != 0u64 {
+        let _ = WinHttpWs.WinHttpCloseHandle(h.connection)
+        h.connection = 0u64
+    }
+    if h.session != 0u64 {
+        let _ = WinHttpWs.WinHttpCloseHandle(h.session)
+        h.session = 0u64
+    }
+    h.connected = false
+}
+
+pub fn WinHttpWsHandle.connect(
+    mut h: WinHttpWsHandle,
+    url: WsUrl,
+    headers: std.SecureMap<str, str>,
+    timeout_ms: i32
+) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+    if h.connected {
+        return .Err(.AlreadyConnected)
+    }
+    let hdr_str = format_request_headers(headers)?
+
+    let agent_w = utf8_to_utf16_vec("BloodWinWebSocket/0.1")
+    let host_w = utf8_to_utf16_vec(url.host)
+    let path_w = utf8_to_utf16_vec(url.path)
+    let verb_w = utf8_to_utf16_vec("GET")
+    let hdr_w = utf8_to_utf16_vec(hdr_str)
+    defer {
+        let hw = hdr_w.items.slice_mut(0u64, hdr_w.len())
+        for i in 0..hw.len() {
+            hw[i] = 0u16
+        }
+    }
+
+    let sess = WinHttpWs.WinHttpOpen(agent_w.view_of(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0u64, 0u64, 0u32)
+    if sess == 0u64 {
+        return .Err(.ConnectionFailed(WinHttpWs.GetLastError()))
+    }
+    h.session = sess
+
+    let t_ms = if timeout_ms <= 0i32 { DEFAULT_WS_TIMEOUT_MS } else { timeout_ms }
+    let _ = WinHttpWs.WinHttpSetTimeouts(sess, t_ms, t_ms, t_ms, t_ms)
+
+    let conn = WinHttpWs.WinHttpConnect(sess, host_w.view_of(), url.port, 0u32)
+    if conn == 0u64 {
+        let err = WinHttpWs.GetLastError()
+        h.close()
+        return .Err(.ConnectionFailed(err))
+    }
+    h.connection = conn
+
+    let req_flags: u32 = if url.secure { WINHTTP_FLAG_SECURE } else { 0u32 }
+    let req = WinHttpWs.WinHttpOpenRequest(conn, verb_w.view_of(), path_w.view_of(), 0u64, 0u64, 0u64, req_flags)
+    if req == 0u64 {
+        let err = WinHttpWs.GetLastError()
+        h.close()
+        return .Err(.ConnectionFailed(err))
+    }
+
+    if WinHttpWs.WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, 0u64, 0u32) == 0i32 {
+        let err = WinHttpWs.GetLastError()
+        let _ = WinHttpWs.WinHttpCloseHandle(req)
+        h.close()
+        return .Err(.UpgradeFailed(err))
+    }
+
+    let hdr_len: u32 = if hdr_str.is_empty() { 0u32 } else { 0xFFFFFFFFu32 }
+    if WinHttpWs.WinHttpSendRequest(req, hdr_w.view_of(), hdr_len, 0u64, 0u32, 0u32, 0u64) == 0i32 {
+        let err = WinHttpWs.GetLastError()
+        let _ = WinHttpWs.WinHttpCloseHandle(req)
+        h.close()
+        return .Err(.ConnectionFailed(err))
+    }
+
+    if WinHttpWs.WinHttpReceiveResponse(req, 0u64) == 0i32 {
+        let err = WinHttpWs.GetLastError()
+        let _ = WinHttpWs.WinHttpCloseHandle(req)
+        h.close()
+        return .Err(.ConnectionFailed(err))
+    }
+
+    let status_code: u32 = 0u32
+    let status_sz: u32 = 4u32
+    let _ = WinHttpWs.WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        0u64,
+        mut status_code,
+        mut status_sz,
+        0u64
+    )
+    if status_code != 101u32 {
+        let _ = WinHttpWs.WinHttpCloseHandle(req)
+        h.close()
+        return .Err(.UpgradeFailed(status_code))
+    }
+
+    // Query raw response headers into std.SecureMap<str, str>.
+    let raw_hdr_buf = Vec.filled<u16>(4096u64, 0u16)
+    let raw_hdr_bytes: u32 = (raw_hdr_buf.len() * 2u64).to_u32()
+    let resp_headers = if WinHttpWs.WinHttpQueryHeadersRaw(
+        req,
+        WINHTTP_QUERY_RAW_HEADERS_CRLF,
+        0u64,
+        mut raw_hdr_buf.items.slice_mut(0u64, raw_hdr_buf.len()),
+        mut raw_hdr_bytes,
+        0u64
+    ) != 0i32 {
+        match utf16_slice_to_str(raw_hdr_buf.view_of()) {
+            .Ok(raw_str) => {
+                match parse_raw_headers(raw_str) {
+                    .Ok(m) => m
+                    .Err(_) => new_header_map()
+                }
+            }
+            .Err(_) => new_header_map()
+        }
+    } else {
+        new_header_map()
+    }
+
+    let ws = WinHttpWs.WinHttpWebSocketCompleteUpgrade(req, 0u64)
+    let _ = WinHttpWs.WinHttpCloseHandle(req)
+    if ws == 0u64 {
+        let err = WinHttpWs.GetLastError()
+        h.close()
+        return .Err(.UpgradeFailed(err))
+    }
+
+    h.websocket = ws
+    h.connected = true
+    .Ok(resp_headers)
+}
+
+pub fn WinHttpWsHandle.send_raw(h: WinHttpWsHandle, buffer_type: u32, data: [u8]) -> Result<(), WsError> needs { WinHttpWs } {
+    if !h.is_connected() {
+        return .Err(.NotConnected)
+    }
+    let rc = WinHttpWs.WinHttpWebSocketSend(h.websocket, buffer_type, data, data.len().to_u32())
+    if rc != 0u32 {
+        return .Err(.SendFailed(rc))
+    }
+    .Ok(())
+}
+
+pub fn WinHttpWsHandle.recv_raw(h: WinHttpWsHandle, max_chunk: u64) -> Result<WsFrame, WsError> needs { WinHttpWs } {
+    if !h.is_connected() {
+        return .Err(.NotConnected)
+    }
+    let chunk_sz = if max_chunk == 0u64 { DEFAULT_WS_RECV_CHUNK_BYTES } else { max_chunk }
+    let buf = Vec.filled<u8>(chunk_sz, 0u8)
+    let buf_len_u32 = buf.len().to_u32()
+    let bytes_read: u32 = 0u32
+    let buf_type: u32 = 0u32
+    let rc = WinHttpWs.WinHttpWebSocketReceive(
+        h.websocket,
+        mut buf.items.slice_mut(0u64, chunk_sz),
+        buf_len_u32,
+        mut bytes_read,
+        mut buf_type
+    )
+    if rc != 0u32 {
+        return .Err(.ReceiveFailed(rc))
+    }
+    let payload = Vec.with_capacity<u8>(bytes_read.to_u64())
+    for i in 0..bytes_read.to_u64() {
+        payload.push(buf[i])
+    }
+    if buf_type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE {
+        return .Ok(WsFrame { opcode: .Text, fin: true, payload: payload })
+    }
+    if buf_type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE {
+        return .Ok(WsFrame { opcode: .Text, fin: false, payload: payload })
+    }
+    if buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE {
+        return .Ok(WsFrame { opcode: .Binary, fin: true, payload: payload })
+    }
+    if buf_type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE {
+        return .Ok(WsFrame { opcode: .Binary, fin: false, payload: payload })
+    }
+    if buf_type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+        let status: u16 = WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS
+        let reason_buf = Vec.filled<u8>(123u64, 0u8)
+        let reason_len_u32 = reason_buf.len().to_u32()
+        let reason_consumed: u32 = 0u32
+        let _ = WinHttpWs.WinHttpWebSocketQueryCloseStatus(
+            h.websocket,
+            mut status,
+            mut reason_buf.items.slice_mut(0u64, 123u64),
+            reason_len_u32,
+            mut reason_consumed
+        )
+        let close_payload = Vec.with_capacity<u8>(2u64 + reason_consumed.to_u64())
+        close_payload.push(((status >> 8) & 0xFFu16).to_u8())
+        close_payload.push((status & 0xFFu16).to_u8())
+        for i in 0..reason_consumed.to_u64() {
+            close_payload.push(reason_buf[i])
+        }
+        return .Ok(WsFrame { opcode: .Close, fin: true, payload: close_payload })
+    }
+    .Err(.InvalidFrame("unknown WinHTTP WebSocket buffer type"))
+}
+
+pub fn WinHttpWsHandle.close_ws(mut h: WinHttpWsHandle, code: u16, reason: str) -> Result<(), WsError> needs { WinHttpWs } {
+    if !is_valid_close_code(code) {
+        return .Err(.InvalidCloseCode(code))
+    }
+    if !h.is_connected() {
+        h.close()
+        return .Ok(())
+    }
+    let reason_bytes = std.bytes.of_str(reason)
+    if reason_bytes.len() > 123u64 {
+        return .Err(.InvalidFrame("close reason exceeds 123 bytes"))
+    }
+    let rc = WinHttpWs.WinHttpWebSocketClose(h.websocket, code, reason_bytes, reason_bytes.len().to_u32())
+    h.close()
+    if rc != 0u32 {
+        return .Err(.CloseFailed(rc))
+    }
+    .Ok(())
+}

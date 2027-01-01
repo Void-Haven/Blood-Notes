@@ -1,0 +1,461 @@
+namespace blood_win_websocket
+
+pub const DEFAULT_QUEUE_CAPACITY: u64 = 64u64
+
+pub struct WsConfig {
+    pub url: str
+    pub headers: std.SecureMap<str, str>
+    pub timeout_ms: i32
+    pub max_message_bytes: u64
+    pub send_queue_capacity: u64
+    pub recv_queue_capacity: u64
+    pub keepalive: KeepalivePolicy
+}
+
+pub fn WsConfig.new(url: str) -> WsConfig {
+    WsConfig {
+        url: url.clone(),
+        headers: new_header_map(),
+        timeout_ms: DEFAULT_WS_TIMEOUT_MS,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        send_queue_capacity: DEFAULT_QUEUE_CAPACITY,
+        recv_queue_capacity: DEFAULT_QUEUE_CAPACITY,
+        keepalive: KeepalivePolicy.default(),
+    }
+}
+
+pub fn WsConfig.set_header(mut cfg: WsConfig, name: str, value: str) -> Result<(), WsError> {
+    validate_header_pair(name, value)?
+    cfg.headers.insert(name.clone(), value.clone())
+    .Ok(())
+}
+
+@derive(Copy)
+pub struct WinHttpWsTransport {
+    handle: WinHttpWsHandle
+}
+
+pub fn WinHttpWsTransport.new() -> WinHttpWsTransport {
+    WinHttpWsTransport {
+        handle: WinHttpWsHandle.new(),
+    }
+}
+
+pub fn WinHttpWsTransport.is_connected(t: WinHttpWsTransport) -> bool {
+    t.handle.is_connected()
+}
+
+pub fn WinHttpWsTransport.connect(
+    mut t: WinHttpWsTransport,
+    url: WsUrl,
+    headers: std.SecureMap<str, str>,
+    timeout_ms: i32
+) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+    t.handle.connect(url, headers, timeout_ms)
+}
+
+pub fn WinHttpWsTransport.send_message(t: WinHttpWsTransport, msg: WsMessage) -> Result<(), WsError> needs { WinHttpWs } {
+    match msg {
+        .Text(s) => {
+            let raw = std.bytes.of_str(s)
+            t.handle.send_raw(WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, raw)
+        }
+        .Binary(b) => {
+            t.handle.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.view_of())
+        }
+        .Ping(b) => {
+            t.handle.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.view_of())
+        }
+        .Pong(b) => {
+            t.handle.send_raw(WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b.view_of())
+        }
+        .Close(_, _) => {
+            .Ok(())
+        }
+    }
+}
+
+pub fn WinHttpWsTransport.recv_frame(t: WinHttpWsTransport) -> Result<WsFrame, WsError> needs { WinHttpWs } {
+    t.handle.recv_raw(DEFAULT_WS_RECV_CHUNK_BYTES)
+}
+
+pub fn WinHttpWsTransport.close(mut t: WinHttpWsTransport, code: u16, reason: str) -> Result<(), WsError> needs { WinHttpWs } {
+    t.handle.close_ws(code, reason)
+}
+
+pub struct MockWsTransport {
+    pub connected: bool
+    pub connect_url: Option<WsUrl>
+    pub sent_frames: Vec<WsFrame>
+    pub incoming_frames: BoundedQueue<WsFrame>
+    pub response_headers: std.SecureMap<str, str>
+    pub closed_code: Option<u16>
+    pub closed_reason: str
+    pub fail_next_connect: bool
+    pub fail_next_send: bool
+    pub fail_next_recv: bool
+}
+
+pub fn MockWsTransport.new(incoming_capacity: u64) -> MockWsTransport {
+    MockWsTransport {
+        connected: false,
+        connect_url: .None,
+        sent_frames: Vec.new<WsFrame>(),
+        incoming_frames: BoundedQueue.new<WsFrame>(incoming_capacity),
+        response_headers: new_header_map(),
+        closed_code: .None,
+        closed_reason: "",
+        fail_next_connect: false,
+        fail_next_send: false,
+        fail_next_recv: false,
+    }
+}
+
+pub fn MockWsTransport.push_incoming(mut m: MockWsTransport, move frame: WsFrame) -> Result<(), WsError> {
+    m.incoming_frames.try_push(move frame)
+}
+
+pub fn MockWsTransport.connect(
+    mut m: MockWsTransport,
+    move url: WsUrl,
+    headers: std.SecureMap<str, str>
+) -> Result<std.SecureMap<str, str>, WsError> {
+    if m.connected {
+        return .Err(.AlreadyConnected)
+    }
+    let _ = format_request_headers(headers)?
+    if m.fail_next_connect {
+        m.fail_next_connect = false
+        return .Err(.ConnectionFailed(12029u32))
+    }
+    m.connected = true
+    m.connect_url = .Some(move url)
+    let out = new_header_map()
+    let keys = m.response_headers.keys_view()
+    let vals = m.response_headers.values_view()
+    for i in 0..keys.len() {
+        out.insert(keys[i].clone(), vals[i].clone())
+    }
+    .Ok(out)
+}
+
+pub fn MockWsTransport.send_message(mut m: MockWsTransport, move msg: WsMessage) -> Result<(), WsError> {
+    if !m.connected {
+        return .Err(.NotConnected)
+    }
+    if m.fail_next_send {
+        m.fail_next_send = false
+        return .Err(.SendFailed(12030u32))
+    }
+    match msg {
+        .Text(s) => {
+            let raw = std.bytes.of_str(s)
+            let v = Vec.with_capacity<u8>(raw.len())
+            for i in 0..raw.len() {
+                v.push(raw[i])
+            }
+            m.sent_frames.push(WsFrame { opcode: .Text, fin: true, payload: v })
+        }
+        .Binary(b) => {
+            m.sent_frames.push(WsFrame { opcode: .Binary, fin: true, payload: b })
+        }
+        .Ping(b) => {
+            m.sent_frames.push(WsFrame { opcode: .Ping, fin: true, payload: b })
+        }
+        .Pong(b) => {
+            m.sent_frames.push(WsFrame { opcode: .Pong, fin: true, payload: b })
+        }
+        .Close(code, reason) => {
+            let rb = std.bytes.of_str(reason)
+            let v = Vec.with_capacity<u8>(2u64 + rb.len())
+            v.push(((code >> 8) & 0xFFu16).to_u8())
+            v.push((code & 0xFFu16).to_u8())
+            for i in 0..rb.len() {
+                v.push(rb[i])
+            }
+            m.sent_frames.push(WsFrame { opcode: .Close, fin: true, payload: v })
+        }
+    }
+    .Ok(())
+}
+
+pub fn MockWsTransport.recv_frame(mut m: MockWsTransport) -> Result<Option<WsFrame>, WsError> {
+    if !m.connected {
+        return .Err(.NotConnected)
+    }
+    if m.fail_next_recv {
+        m.fail_next_recv = false
+        return .Err(.ReceiveFailed(12030u32))
+    }
+    .Ok(m.incoming_frames.try_pop())
+}
+
+pub fn MockWsTransport.close(mut m: MockWsTransport, code: u16, reason: str) -> Result<(), WsError> {
+    if !is_valid_close_code(code) {
+        return .Err(.InvalidCloseCode(code))
+    }
+    m.connected = false
+    m.closed_code = .Some(code)
+    m.closed_reason = reason.clone()
+    .Ok(())
+}
+
+pub struct WsClient {
+    pub config: WsConfig
+    pub is_mock: bool
+    pub live: WinHttpWsTransport
+    pub mock: MockWsTransport
+    pub assembler: FragmentAssembler
+    pub send_queue: BoundedQueue<WsMessage>
+    pub recv_queue: BoundedQueue<WsMessage>
+    pub keepalive: KeepaliveState
+    pub cancel_token: CancelToken
+}
+
+pub fn WsClient.new(move config: WsConfig) -> WsClient {
+    let max_bytes = config.max_message_bytes
+    let send_cap = config.send_queue_capacity
+    let recv_cap = config.recv_queue_capacity
+    let policy = config.keepalive
+    WsClient {
+        config: move config,
+        is_mock: false,
+        live: WinHttpWsTransport.new(),
+        mock: MockWsTransport.new(0u64),
+        assembler: FragmentAssembler.new(max_bytes),
+        send_queue: BoundedQueue.new<WsMessage>(send_cap),
+        recv_queue: BoundedQueue.new<WsMessage>(recv_cap),
+        keepalive: KeepaliveState.new(policy, 0u64),
+        cancel_token: CancelToken.new(),
+    }
+}
+
+pub fn WsClient.with_mock(move config: WsConfig, move mock: MockWsTransport) -> WsClient {
+    let max_bytes = config.max_message_bytes
+    let send_cap = config.send_queue_capacity
+    let recv_cap = config.recv_queue_capacity
+    let policy = config.keepalive
+    WsClient {
+        config: move config,
+        is_mock: true,
+        live: WinHttpWsTransport.new(),
+        mock: move mock,
+        assembler: FragmentAssembler.new(max_bytes),
+        send_queue: BoundedQueue.new<WsMessage>(send_cap),
+        recv_queue: BoundedQueue.new<WsMessage>(recv_cap),
+        keepalive: KeepaliveState.new(policy, 0u64),
+        cancel_token: CancelToken.new(),
+    }
+}
+
+pub fn WsClient.cancel(mut c: WsClient) {
+    c.cancel_token.cancel()
+}
+
+pub fn WsClient.is_cancelled(c: WsClient) -> bool {
+    c.cancel_token.is_cancelled()
+}
+
+pub fn WsClient.is_connected(c: WsClient) -> bool {
+    if c.is_mock {
+        c.mock.connected
+    } else {
+        c.live.is_connected()
+    }
+}
+
+pub fn WsClient.enqueue_send(mut c: WsClient, move msg: WsMessage) -> Result<(), WsError> {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    c.send_queue.try_push(move msg)
+}
+
+pub fn WsClient.try_recv_queued(mut c: WsClient) -> Option<WsMessage> {
+    c.recv_queue.try_pop()
+}
+
+pub fn WsClient.poll_keepalive(c: WsClient, now_ms: u64) -> KeepaliveAction {
+    c.keepalive.poll(now_ms)
+}
+
+priv fn clone_headers(src: std.SecureMap<str, str>) -> std.SecureMap<str, str> {
+    let out = new_header_map()
+    let keys = src.keys_view()
+    let vals = src.values_view()
+    for i in 0..keys.len() {
+        out.insert(keys[i].clone(), vals[i].clone())
+    }
+    out
+}
+
+pub fn WsClient.connect_live(mut c: WsClient, now_ms: u64) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if c.is_mock {
+        return .Err(.ConnectionFailed(0u32))
+    }
+    let parsed = parse_ws_url(c.config.url)?
+    let hdrs = clone_headers(c.config.headers)
+    let resp = c.live.connect(parsed, hdrs, c.config.timeout_ms)?
+    c.keepalive.on_activity(now_ms)
+    .Ok(resp)
+}
+
+pub fn WsClient.flush_send_live(mut c: WsClient, now_ms: u64) -> Result<u64, WsError> needs { WinHttpWs } {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if c.is_mock {
+        return .Err(.NotConnected)
+    }
+    let sent: u64 = 0u64
+    while !c.send_queue.is_empty() {
+        if c.cancel_token.is_cancelled() {
+            return .Err(.Cancelled)
+        }
+        match c.send_queue.try_pop() {
+            .Some(msg) => {
+                let is_ping = match msg {
+                    .Ping(_) => true
+                    _ => false
+                }
+                c.live.send_message(msg)?
+                if is_ping {
+                    c.keepalive.on_ping_sent(now_ms)
+                } else {
+                    c.keepalive.on_activity(now_ms)
+                }
+                sent += 1u64
+            }
+            .None => break
+        }
+    }
+    .Ok(sent)
+}
+
+pub fn WsClient.pump_recv_live(mut c: WsClient, now_ms: u64) -> Result<Option<WsMessage>, WsError> needs { WinHttpWs } {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if c.is_mock {
+        return .Err(.NotConnected)
+    }
+    let frame = c.live.recv_frame()?
+    let assembled = c.assembler.push_frame(move frame)?
+    match assembled {
+        .Some(msg) => {
+            match msg {
+                .Pong(_) => c.keepalive.on_pong(now_ms)
+                _ => c.keepalive.on_activity(now_ms)
+            }
+            .Ok(.Some(msg))
+        }
+        .None => .Ok(.None)
+    }
+}
+
+pub fn WsClient.close_live(mut c: WsClient, code: u16, reason: str) -> Result<(), WsError> needs { WinHttpWs } {
+    c.assembler.reset()
+    c.send_queue.clear()
+    if c.is_mock {
+        return .Ok(())
+    }
+    c.live.close(code, reason)
+}
+
+pub fn WsClient.connect_mock(mut c: WsClient, now_ms: u64) -> Result<std.SecureMap<str, str>, WsError> {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if !c.is_mock {
+        return .Err(.ConnectionFailed(0u32))
+    }
+    let parsed = parse_ws_url(c.config.url)?
+    let hdrs = clone_headers(c.config.headers)
+    let resp = c.mock.connect(move parsed, hdrs)?
+    c.keepalive.on_activity(now_ms)
+    .Ok(resp)
+}
+
+pub fn WsClient.flush_send_mock(mut c: WsClient, now_ms: u64) -> Result<u64, WsError> {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if !c.is_mock {
+        return .Err(.NotConnected)
+    }
+    let sent: u64 = 0u64
+    while !c.send_queue.is_empty() {
+        if c.cancel_token.is_cancelled() {
+            return .Err(.Cancelled)
+        }
+        match c.send_queue.try_pop() {
+            .Some(msg) => {
+                let is_ping = match msg {
+                    .Ping(_) => true
+                    _ => false
+                }
+                c.mock.send_message(move msg)?
+                if is_ping {
+                    c.keepalive.on_ping_sent(now_ms)
+                } else {
+                    c.keepalive.on_activity(now_ms)
+                }
+                sent += 1u64
+            }
+            .None => break
+        }
+    }
+    .Ok(sent)
+}
+
+pub fn WsClient.pump_recv_mock(mut c: WsClient, now_ms: u64) -> Result<Option<WsMessage>, WsError> {
+    if c.cancel_token.is_cancelled() {
+        return .Err(.Cancelled)
+    }
+    if !c.is_mock {
+        return .Err(.NotConnected)
+    }
+    let maybe_frame = c.mock.recv_frame()?
+    match maybe_frame {
+        .Some(frame) => {
+            let assembled = c.assembler.push_frame(move frame)?
+            match assembled {
+                .Some(msg) => {
+                    match msg {
+                        .Pong(_) => c.keepalive.on_pong(now_ms)
+                        _ => c.keepalive.on_activity(now_ms)
+                    }
+                    .Ok(.Some(msg))
+                }
+                .None => .Ok(.None)
+            }
+        }
+        .None => .Ok(.None)
+    }
+}
+
+pub fn WsClient.close_mock(mut c: WsClient, code: u16, reason: str) -> Result<(), WsError> {
+    c.assembler.reset()
+    c.send_queue.clear()
+    if !c.is_mock {
+        return .Ok(())
+    }
+    c.mock.close(code, reason)
+}
+
+pub fn WsClient.mock_push_incoming(mut c: WsClient, move frame: WsFrame) -> Result<(), WsError> {
+    if !c.is_mock {
+        return .Err(.NotConnected)
+    }
+    c.mock.push_incoming(move frame)
+}
+
+pub fn WsClient.mock_sent_count(c: WsClient) -> u64 {
+    if !c.is_mock {
+        return 0u64
+    }
+    c.mock.sent_frames.len()
+}

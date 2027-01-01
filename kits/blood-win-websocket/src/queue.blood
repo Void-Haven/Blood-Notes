@@ -1,0 +1,90 @@
+namespace blood_win_websocket
+
+pub struct BoundedQueue<T> {
+    slots: Vec<Option<T>>
+    head: u64
+    tail: u64
+    count: u64
+    cap: u64
+}
+
+pub fn BoundedQueue.new<T>(cap: u64) -> BoundedQueue<T> {
+    let slots = Vec.with_capacity<Option<T>>(cap)
+    for _ in 0..cap {
+        slots.push(.None)
+    }
+    BoundedQueue {
+        slots: slots,
+        head: 0u64,
+        tail: 0u64,
+        count: 0u64,
+        cap: cap,
+    }
+}
+
+pub fn BoundedQueue.capacity<T>(q: BoundedQueue<T>) -> u64 {
+    q.cap
+}
+
+pub fn BoundedQueue.len<T>(q: BoundedQueue<T>) -> u64 {
+    q.count
+}
+
+pub fn BoundedQueue.is_empty<T>(q: BoundedQueue<T>) -> bool {
+    q.count == 0u64
+}
+
+pub fn BoundedQueue.is_full<T>(q: BoundedQueue<T>) -> bool {
+    q.count >= q.cap
+}
+
+pub fn BoundedQueue.try_push<T>(mut q: BoundedQueue<T>, move item: T) -> Result<(), WsError> {
+    if q.cap == 0u64 || q.count >= q.cap {
+        return .Err(.QueueFull)
+    }
+    let idx = q.tail
+    q.slots[idx] = .Some(move item)
+    q.tail = (idx + 1u64) % q.cap
+    q.count += 1u64
+    .Ok(())
+}
+
+pub fn BoundedQueue.try_pop<T: std.Storable>(mut q: BoundedQueue<T>) -> Option<T> {
+    if q.count == 0u64 {
+        return .None
+    }
+    let idx = q.head
+    let item = std.mem.replace(mut q.slots[idx], .None)
+    q.head = (idx + 1u64) % q.cap
+    q.count -= 1u64
+    item
+}
+
+pub fn BoundedQueue.clear<T: std.Storable>(mut q: BoundedQueue<T>) {
+    while q.count > 0u64 {
+        let _ = q.try_pop()
+    }
+    q.head = 0u64
+    q.tail = 0u64
+}
+
+@derive(Copy)
+pub struct CancelToken {
+    cancelled: bool
+}
+
+pub fn CancelToken.new() -> CancelToken {
+    CancelToken { cancelled: false }
+}
+
+pub fn CancelToken.cancel(mut tok: CancelToken) {
+    tok.cancelled = true
+}
+
+pub fn CancelToken.is_cancelled(tok: CancelToken) -> bool {
+    tok.cancelled
+}
+
+pub fn CancelToken.reset(mut tok: CancelToken) {
+    tok.cancelled = false
+}
