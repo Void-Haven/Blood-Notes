@@ -1,0 +1,837 @@
+namespace blood_notes
+
+// ---- Hit-Test Rect Descriptors for Interactive Chrome & Rich Blocks ----
+
+@derive(Copy)
+pub struct TabHitRect {
+    pub tab_index: u64
+    pub rect: ChromeRect
+    pub close_rect: ChromeRect
+}
+
+pub struct SidebarHitRect {
+    pub label: str
+    pub path: str
+    pub is_open_tab: bool
+    pub tab_index: u64
+    pub rect: ChromeRect
+}
+
+pub struct ClickableLink {
+    pub label: str
+    pub target_uri: str
+    pub rect: ChromeRect
+}
+
+pub struct CachedFlowchart {
+    pub block_index: u64
+    pub origin_x: i32
+    pub origin_y: i32
+    pub layout: blood_win_canvas.FlowchartLayout
+}
+
+pub enum UiClickOutcome {
+    Nothing
+    Handled
+    RunToolbarAction(u32)
+    OpenExternalLink(str)
+    OpenFileInTab(str)
+    OpenSidebarPath(str)
+}
+
+// ---- Editor Metrics (96 DPI Baseline) ----
+pub const EDITOR_GUTTER_WIDTH: i32  = 48i32
+pub const EDITOR_LINE_HEIGHT: i32   = 22i32
+pub const EDITOR_CHAR_WIDTH: i32    = 9i32
+pub const EDITOR_PAD_X: i32         = 14i32
+pub const EDITOR_PAD_Y: i32         = 12i32
+
+// ---- Navigation Virtual Keys ----
+pub const BN_VK_BACK: u64           = 0x08u64
+pub const BN_VK_RETURN: u64         = 0x0Du64
+pub const BN_VK_ESCAPE: u64         = 0x1Bu64
+pub const BN_VK_PRIOR: u64          = 0x21u64
+pub const BN_VK_NEXT: u64           = 0x22u64
+pub const BN_VK_END: u64            = 0x23u64
+pub const BN_VK_HOME: u64           = 0x24u64
+pub const BN_VK_LEFT: u64           = 0x25u64
+pub const BN_VK_UP: u64             = 0x26u64
+pub const BN_VK_RIGHT: u64          = 0x27u64
+pub const BN_VK_DOWN: u64           = 0x28u64
+pub const BN_VK_DELETE: u64         = 0x2Eu64
+
+// ---- Live Attached Window State ----
+pub struct RuntimeUiState {
+    pub app: AppState
+    pub caret_line: u64
+    pub caret_col: u64
+    pub caret_byte: u64
+    pub sel_anchor_byte: u64
+    pub scroll_y: i32
+    pub ink_dragging: bool
+    pub active_stroke: Option<InkStroke>
+    pub last_edit_was_ink: bool
+    pub find_focused: bool
+    pub replace_focused: bool
+    pub cached_thumb_path: str
+    pub cached_thumb_w: i32
+    pub cached_thumb_h: i32
+    pub cached_thumb_bgra: Vec<u8>
+    pub flowchart_layouts: Vec<CachedFlowchart>
+    pub dropdown_node_id: str
+    pub dropdown_node_title: str
+    pub dropdown_node_notes: str
+    pub dropdown_open: bool
+    pub dropdown_rect: ChromeRect
+    pub dropdown_links: Vec<ClickableLink>
+    pub toast_title: str
+    pub toast_body: str
+    pub toast_visible: bool
+    pub client_w: i32
+    pub client_h: i32
+    pub tab_rects: Vec<TabHitRect>
+    pub new_tab_rect: ChromeRect
+    pub sidebar_new_rect: ChromeRect
+    pub sidebar_item_rects: Vec<SidebarHitRect>
+    pub find_input_rect: ChromeRect
+    pub find_replace_rect: ChromeRect
+    pub find_next_rect: ChromeRect
+    pub find_replace_btn_rect: ChromeRect
+    pub find_close_rect: ChromeRect
+    pub content_total_h: i32
+}
+
+pub fn empty_rect() -> ChromeRect {
+    ChromeRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+pub fn rect_hit(r: ChromeRect, x: i32, y: i32) -> bool {
+    r.w > 0i32 && r.h > 0i32 && x >= r.x && x < (r.x + r.w) && y >= r.y && y < (r.y + r.h)
+}
+
+pub fn default_welcome_text() -> str {
+    "Welcome to Blood Notes (100% Pure Blood 0.0.26)\n\nStart typing anywhere in this note, or use the toolbar and shortcuts:\n  - Ctrl+N: New Note   |   Ctrl+O: Open File   |   Ctrl+S: Save Note\n  - Ctrl+F / Ctrl+H: Find & Replace   |   Ctrl+B: Toggle Sidebar\n  - Ctrl+Shift+T: Night / Day Theme   |   Ctrl+Shift+I: Freehand Ink\n  - Ctrl+Shift+S: Screenshot          |   Ctrl+Shift+E: Export Markdown\n  - Toolbar [Flowchart]: Insert an interactive horizontal flowchart\n\nVoice commands (when Dictate is ON): screenshot, clip that, translate this, new note, stop reading.\n"
+}
+
+pub fn runtime_ui_state_new() -> RuntimeUiState {
+    let app = app_state_new()
+    let welcome = default_welcome_text()
+    let _ = app_new_vitae_tab(mut app, "Welcome.vitae", welcome)
+    app.tabs[0u64].dirty = false
+    app.status_message = "Ready"
+
+    let end_byte = vitae_doc.pt_byte_len(app.tabs[0u64].doc.active_text)
+    let (line0, col0) = vitae_doc.pt_byte_to_line_col(app.tabs[0u64].doc.active_text, end_byte)
+    app.tabs[0u64].doc.caret_byte = end_byte
+
+    RuntimeUiState {
+        app: app,
+        caret_line: line0,
+        caret_col: col0,
+        caret_byte: end_byte,
+        sel_anchor_byte: end_byte,
+        scroll_y: 0i32,
+        ink_dragging: false,
+        active_stroke: .None,
+        last_edit_was_ink: false,
+        find_focused: false,
+        replace_focused: false,
+        cached_thumb_path: "",
+        cached_thumb_w: 0i32,
+        cached_thumb_h: 0i32,
+        cached_thumb_bgra: Vec.new<u8>(),
+        flowchart_layouts: Vec.new<CachedFlowchart>(),
+        dropdown_node_id: "",
+        dropdown_node_title: "",
+        dropdown_node_notes: "",
+        dropdown_open: false,
+        dropdown_rect: empty_rect(),
+        dropdown_links: Vec.new<ClickableLink>(),
+        toast_title: "",
+        toast_body: "",
+        toast_visible: false,
+        client_w: 1280i32,
+        client_h: 800i32,
+        tab_rects: Vec.new<TabHitRect>(),
+        new_tab_rect: empty_rect(),
+        sidebar_new_rect: empty_rect(),
+        sidebar_item_rects: Vec.new<SidebarHitRect>(),
+        find_input_rect: empty_rect(),
+        find_replace_rect: empty_rect(),
+        find_next_rect: empty_rect(),
+        find_replace_btn_rect: empty_rect(),
+        find_close_rect: empty_rect(),
+        content_total_h: 600i32,
+    }
+}
+
+pub fn ui_is_dark(ui: RuntimeUiState) -> bool {
+    match ui.app.theme {
+        .Night => true
+        .Day => false
+    }
+}
+
+pub fn ui_has_active_tab(ui: RuntimeUiState) -> bool {
+    ui.app.tabs.len() > 0u64 && ui.app.active_tab < ui.app.tabs.len()
+}
+
+pub fn ui_show_toast(mut ui: RuntimeUiState, title: str, body: str) {
+    ui.toast_title = title.clone()
+    ui.toast_body = body.clone()
+    ui.toast_visible = true
+    ui.app.status_message = body.clone()
+}
+
+pub fn ui_dismiss_toast(mut ui: RuntimeUiState) {
+    ui.toast_visible = false
+}
+
+pub fn ui_sync_caret(mut ui: RuntimeUiState) {
+    if !ui_has_active_tab(ui) {
+        ui.caret_line = 0u64
+        ui.caret_col = 0u64
+        ui.caret_byte = 0u64
+        return
+    }
+    let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    if ui.caret_byte > max_b {
+        ui.caret_byte = max_b
+    }
+    let (ln, col) = vitae_doc.pt_byte_to_line_col(ui.app.tabs[idx].doc.active_text, ui.caret_byte)
+    ui.caret_line = ln
+    ui.caret_col = col
+    ui.app.tabs[idx].doc.caret_byte = ui.caret_byte
+}
+
+pub fn ui_switch_to_tab(mut ui: RuntimeUiState, index: u64) {
+    if index >= ui.app.tabs.len() {
+        return
+    }
+    ui.app.active_tab = index
+    ui.caret_byte = ui.app.tabs[index].doc.caret_byte
+    ui.sel_anchor_byte = ui.caret_byte
+    ui.scroll_y = 0i32
+    ui.dropdown_open = false
+    ui.dropdown_node_id = ""
+    ui_sync_caret(mut ui)
+    ui_rebuild_flowchart_cache(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+priv fn codepoint_to_utf8_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "?"
+    }
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    if n == 0u64 {
+        return ""
+    }
+    let cut = n - 1u64
+    while cut > 0u64 && (b[cut] & 0xC0u8) == 0x80u8 {
+        cut = cut - 1u64
+    }
+    try {
+        std.text.from_utf8_slice(b[0u64..cut])?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
+    if text == "" {
+        return
+    }
+    if ui.app.find.open && ui.find_focused {
+        ui.app.find.query = "${ui.app.find.query}${text}"
+        let _ = app_find_matches(mut ui.app)
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.app.find.replacement = "${ui.app.find.replacement}${text}"
+        return
+    }
+    if !ui_has_active_tab(ui) {
+        let _ = app_new_vitae_tab(mut ui.app, "Untitled.vitae", "")
+        ui.caret_byte = 0u64
+    }
+    let idx = ui.app.active_tab
+    let byte_len = std.bytes.of_str(text).len()
+    let before = ui.caret_byte
+    let after = before + byte_len
+    vitae_doc.pt_insert_tx(mut ui.app.tabs[idx].doc.active_text, before, text, before, after, true)
+    ui.caret_byte = after
+    ui.sel_anchor_byte = after
+    ui.app.tabs[idx].dirty = true
+    ui.last_edit_was_ink = false
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_insert_char(mut ui: RuntimeUiState, cp: u32) {
+    // Ignore control characters (handled in WM_KEYDOWN) except printable >= 0x20.
+    if cp < 0x20u32 || cp == 0x7Fu32 {
+        return
+    }
+    let s = codepoint_to_utf8_str(cp)
+    ui_insert_text(mut ui, s)
+}
+
+pub fn ui_handle_enter(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        if ui.app.find.match_count > 0u64 {
+            ui.app.find.active_match = (ui.app.find.active_match + 1u64) % ui.app.find.match_count
+        }
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        let count = app_replace_all(mut ui.app)
+        ui_show_toast(mut ui, "Replace All", "Replaced ${count} occurrence(s)")
+        return
+    }
+    ui_insert_text(mut ui, "\n")
+}
+
+pub fn ui_handle_tab(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        ui.find_focused = false
+        ui.replace_focused = true
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.replace_focused = false
+        ui.find_focused = true
+        return
+    }
+    ui_insert_text(mut ui, "    ")
+}
+
+pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        ui.app.find.query = pop_last_utf8_char(ui.app.find.query)
+        let _ = app_find_matches(mut ui.app)
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.app.find.replacement = pop_last_utf8_char(ui.app.find.replacement)
+        return
+    }
+    if !ui_has_active_tab(ui) || ui.caret_byte == 0u64 {
+        return
+    }
+    let idx = ui.app.active_tab
+    let full = vitae_doc.pt_to_str(ui.app.tabs[idx].doc.active_text)
+    let raw = std.bytes.of_str(full)
+    let b = raw.view_of()
+    let pos = if ui.caret_byte > b.len() { b.len() } else { ui.caret_byte }
+    if pos == 0u64 {
+        return
+    }
+    let prev = pos - 1u64
+    while prev > 0u64 && (b[prev] & 0xC0u8) == 0x80u8 {
+        prev = prev - 1u64
+    }
+    let del_len = pos - prev
+    let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, prev, del_len, pos, prev)
+    ui.caret_byte = prev
+    ui.sel_anchor_byte = prev
+    ui.app.tabs[idx].dirty = true
+    ui.last_edit_was_ink = false
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_handle_delete(mut ui: RuntimeUiState) {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let full = vitae_doc.pt_to_str(ui.app.tabs[idx].doc.active_text)
+    let raw = std.bytes.of_str(full)
+    let b = raw.view_of()
+    let pos = ui.caret_byte
+    if pos >= b.len() {
+        return
+    }
+    let next = pos + 1u64
+    while next < b.len() && (b[next] & 0xC0u8) == 0x80u8 {
+        next = next + 1u64
+    }
+    let del_len = next - pos
+    let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, pos, del_len, pos, pos)
+    ui.app.tabs[idx].dirty = true
+    ui.last_edit_was_ink = false
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_move_caret(mut ui: RuntimeUiState, vk: u64) {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let pt = ui.app.tabs[idx].doc.active_text
+    let max_b = vitae_doc.pt_byte_len(pt)
+    let total_lines = vitae_doc.pt_line_count(pt)
+
+    if vk == BN_VK_LEFT {
+        if ui.caret_byte > 0u64 {
+            let full = vitae_doc.pt_to_str(pt)
+            let raw = std.bytes.of_str(full)
+            let b = raw.view_of()
+            let p = ui.caret_byte - 1u64
+            while p > 0u64 && (b[p] & 0xC0u8) == 0x80u8 {
+                p = p - 1u64
+            }
+            ui.caret_byte = p
+        }
+    } else if vk == BN_VK_RIGHT {
+        if ui.caret_byte < max_b {
+            let full = vitae_doc.pt_to_str(pt)
+            let raw = std.bytes.of_str(full)
+            let b = raw.view_of()
+            let p = ui.caret_byte + 1u64
+            while p < b.len() && (b[p] & 0xC0u8) == 0x80u8 {
+                p = p + 1u64
+            }
+            ui.caret_byte = p
+        }
+    } else if vk == BN_VK_UP {
+        if ui.caret_line > 0u64 {
+            ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line - 1u64, ui.caret_col)
+        }
+    } else if vk == BN_VK_DOWN {
+        if ui.caret_line + 1u64 < total_lines {
+            ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line + 1u64, ui.caret_col)
+        }
+    } else if vk == BN_VK_HOME {
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line, 0u64)
+    } else if vk == BN_VK_END {
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line, 1000000u64)
+    } else if vk == BN_VK_PRIOR {
+        let target = if ui.caret_line > 10u64 { ui.caret_line - 10u64 } else { 0u64 }
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, target, ui.caret_col)
+    } else if vk == BN_VK_NEXT {
+        let target = ui.caret_line + 10u64
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, target, ui.caret_col)
+    }
+    ui.sel_anchor_byte = ui.caret_byte
+    ui_sync_caret(mut ui)
+}
+
+pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
+    if (ui.app.canvas.ink_mode || ui.last_edit_was_ink) && ui.app.ink_strokes.len() > 0u64 {
+        let ok = app_ink_undo(mut ui.app)
+        if ok {
+            let _ = canvas_record_ink_undo(mut ui.app.canvas)
+            ui.app.status_message = "Undid ink stroke"
+            return true
+        }
+    }
+    if !ui_has_active_tab(ui) {
+        return false
+    }
+    let idx = ui.app.active_tab
+    match vitae_doc.pt_undo(mut ui.app.tabs[idx].doc.active_text) {
+        .Some(new_caret) => {
+            ui.caret_byte = new_caret
+            ui.sel_anchor_byte = new_caret
+            ui.app.tabs[idx].dirty = true
+            ui_sync_caret(mut ui)
+            ui.app.status_message = "Undid text edit"
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn ui_handle_escape(mut ui: RuntimeUiState) {
+    if ui.dropdown_open {
+        ui.dropdown_open = false
+        ui.dropdown_node_id = ""
+        canvas_close_dropdown(mut ui.app.canvas)
+        return
+    }
+    if ui.app.find.open {
+        ui.app.find.open = false
+        ui.find_focused = false
+        ui.replace_focused = false
+        return
+    }
+    if ui.app.canvas.ink_mode {
+        let _ = canvas_toggle_ink(mut ui.app.canvas)
+        ui.ink_dragging = false
+        ui.active_stroke = .None
+        ui.app.status_message = "Ink mode OFF"
+        return
+    }
+    ui.toast_visible = false
+}
+
+pub fn ui_scroll_wheel(mut ui: RuntimeUiState, delta: i32) {
+    let step = -(delta / 120i32) * (EDITOR_LINE_HEIGHT * 3i32)
+    let next = ui.scroll_y + step
+    let max_scroll = if ui.content_total_h > 300i32 { ui.content_total_h - 300i32 } else { 0i32 }
+    if next < 0i32 {
+        ui.scroll_y = 0i32
+    } else if next > max_scroll {
+        ui.scroll_y = max_scroll
+    } else {
+        ui.scroll_y = next
+    }
+}
+
+// ---- Flowchart Graph Construction & Layout Cache ----
+
+pub fn build_flowchart_graph_from_block(fc: vitae_doc.FlowchartBlockData) -> blood_win_canvas.FlowchartGraph {
+    // If stored as a single DSL root node, parse its DSL; otherwise convert structured nodes/edges.
+    if fc.nodes.len() == 1u64 && fc.nodes[0u64].kind == "dsl" {
+        return blood_win_canvas.parse_flowchart_dsl(fc.nodes[0u64].title)
+    }
+    let out_nodes = Vec.with_capacity<blood_win_canvas.VitaeFlowchartNode>(fc.nodes.len())
+    for i in 0u64..fc.nodes.len() {
+        let n = fc.nodes[i]
+        out_nodes.push(blood_win_canvas.VitaeFlowchartNode {
+            id: n.id.clone(),
+            kind: n.kind.clone(),
+            title: n.title.clone(),
+            notes: n.notes.clone(),
+            link: n.link.clone(),
+            x: n.x,
+            y: n.y,
+        })
+    }
+    let out_edges = Vec.with_capacity<blood_win_canvas.VitaeFlowchartEdge>(fc.edges.len())
+    for i in 0u64..fc.edges.len() {
+        let e = fc.edges[i]
+        out_edges.push(blood_win_canvas.VitaeFlowchartEdge {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label: e.label.clone(),
+        })
+    }
+    let vblock = blood_win_canvas.VitaeFlowchartBlockData {
+        id: fc.id.clone(),
+        nodes: out_nodes,
+        edges: out_edges,
+    }
+    blood_win_canvas.flowchart_from_vitae_block(vblock)
+}
+
+pub fn ui_insert_sample_flowchart(mut ui: RuntimeUiState) -> bool {
+    if !ui_has_active_tab(ui) {
+        let _ = app_new_vitae_tab(mut ui.app, "Flowchart.vitae", "")
+    }
+    let dsl = "[trigger] Capture Note -> [step] Parse Blocks @file:apps/blood_notes/src/main.blood -> <decision> Valid Vitae? -> YES -> [output] Save & Export @file:README.md -> NO -> [outside_service] Show Toast"
+    let ok = app_insert_flowchart_block(mut ui.app, dsl)
+    if ok {
+        ui_rebuild_flowchart_cache(mut ui)
+        ui_show_toast(mut ui, "Flowchart Inserted", "Click any node to open notes & links")
+    }
+    ok
+}
+
+pub fn ui_rebuild_flowchart_cache(mut ui: RuntimeUiState) {
+    ui.flowchart_layouts.clear()
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let blocks = ui.app.tabs[idx].doc.blocks
+    for bi in 0u64..blocks.len() {
+        match blocks[bi] {
+            .Flowchart(fc) => {
+                let graph = build_flowchart_graph_from_block(fc)
+                let layout = blood_win_canvas.compile_flowchart_layout(graph, 1.0)
+                ui.flowchart_layouts.push(CachedFlowchart {
+                    block_index: bi,
+                    origin_x: 0i32,
+                    origin_y: 0i32,
+                    layout: layout,
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- Freehand Ink Dragging ----
+
+pub fn ui_ink_begin(mut ui: RuntimeUiState, x: i32, y: i32) {
+    if !ui.app.canvas.ink_mode {
+        return
+    }
+    let color = if ui_is_dark(ui) { "#22D3EE" } else { "#D97706" }
+    let pts = Vec.new<InkPoint>()
+    pts.push(InkPoint { x: x.to_f64(), y: (y + ui.scroll_y).to_f64(), pressure: 1.0 })
+    ui.active_stroke = .Some(InkStroke {
+        color_hex: color,
+        width: 3.0,
+        points: pts,
+    })
+    ui.ink_dragging = true
+}
+
+pub fn ui_ink_move(mut ui: RuntimeUiState, x: i32, y: i32) {
+    if !ui.ink_dragging {
+        return
+    }
+    let cur = std.mem.replace(mut ui.active_stroke, .None)
+    match cur {
+        .Some(s) => {
+            let pts = s.points
+            pts.push(InkPoint { x: x.to_f64(), y: (y + ui.scroll_y).to_f64(), pressure: 1.0 })
+            ui.active_stroke = .Some(InkStroke {
+                color_hex: s.color_hex,
+                width: s.width,
+                points: pts,
+            })
+        }
+        .None => {}
+    }
+}
+
+pub fn ui_ink_end(mut ui: RuntimeUiState) {
+    if !ui.ink_dragging {
+        return
+    }
+    ui.ink_dragging = false
+    let finished = std.mem.replace(mut ui.active_stroke, .None)
+    match finished {
+        .Some(s) => {
+            if s.points.len() > 0u64 {
+                let _ = app_ink_add_stroke(mut ui.app, s)
+                let _ = canvas_record_ink_stroke(mut ui.app.canvas)
+                ui.last_edit_was_ink = true
+                if ui_has_active_tab(ui) {
+                    ui.app.tabs[ui.app.active_tab].dirty = true
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn ui_ink_erase_at(mut ui: RuntimeUiState, x: i32, y: i32) -> u64 {
+    let erased = app_ink_erase_near(mut ui.app, x.to_f64(), (y + ui.scroll_y).to_f64(), 16.0)
+    if erased > 0u64 {
+        let _ = canvas_record_ink_erase(mut ui.app.canvas)
+        ui.app.status_message = "Erased ${erased} ink stroke(s)"
+    }
+    erased
+}
+
+// ---- Mouse Hit-Testing & Click Dispatch ----
+
+pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickOutcome {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+
+    // 1. Anchored Flowchart Dropdown (highest z-order when open)
+    if ui.dropdown_open {
+        if rect_hit(ui.dropdown_rect, x, y) {
+            for li in 0u64..ui.dropdown_links.len() {
+                if rect_hit(ui.dropdown_links[li].rect, x, y) {
+                    let uri = ui.dropdown_links[li].target_uri.clone()
+                    ui.dropdown_open = false
+                    if uri.ends_with(".blood") || uri.ends_with(".txt") || uri.ends_with(".md") || uri.ends_with(".vitae") {
+                        return .OpenFileInTab(uri)
+                    }
+                    return .OpenExternalLink(uri)
+                }
+            }
+            return .Handled
+        }
+        ui.dropdown_open = false
+        ui.dropdown_node_id = ""
+        canvas_close_dropdown(mut ui.app.canvas)
+    }
+
+    // 2. Tab Strip
+    if rect_hit(layout.tab_strip, x, y) {
+        if rect_hit(ui.new_tab_rect, x, y) {
+            let n = ui.app.next_tab_id
+            let _ = app_new_vitae_tab(mut ui.app, "Note-${n}.vitae", "")
+            ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+            return .Handled
+        }
+        for ti in 0u64..ui.tab_rects.len() {
+            let tr = ui.tab_rects[ti]
+            if rect_hit(tr.close_rect, x, y) {
+                let _ = app_close_tab(mut ui.app, tr.tab_index)
+                if ui.app.tabs.len() == 0u64 {
+                    let _ = app_new_vitae_tab(mut ui.app, "Untitled.vitae", "")
+                }
+                ui_switch_to_tab(mut ui, ui.app.active_tab)
+                return .Handled
+            }
+            if rect_hit(tr.rect, x, y) {
+                ui_switch_to_tab(mut ui, tr.tab_index)
+                return .Handled
+            }
+        }
+        return .Handled
+    }
+
+    // 3. Toolbar (all 12 buttons)
+    if rect_hit(layout.toolbar, x, y) {
+        let buttons = compute_toolbar_buttons(layout.toolbar, ui.app.media.replay_armed, ui.app.shell.mic_kill_switch_active)
+        match hit_test_toolbar(buttons.view_of(), x, y) {
+            .Some(action_id) => return .RunToolbarAction(action_id)
+            .None => return .Handled
+        }
+    }
+
+    // 4. Sidebar
+    if ui.app.sidebar.visible && rect_hit(layout.sidebar, x, y) {
+        if rect_hit(ui.sidebar_new_rect, x, y) {
+            let n = ui.app.next_tab_id
+            let _ = app_new_vitae_tab(mut ui.app, "Note-${n}.vitae", "")
+            ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+            return .Handled
+        }
+        for si in 0u64..ui.sidebar_item_rects.len() {
+            let item = ui.sidebar_item_rects[si]
+            if rect_hit(item.rect, x, y) {
+                if item.is_open_tab {
+                    ui_switch_to_tab(mut ui, item.tab_index)
+                    return .Handled
+                }
+                return .OpenSidebarPath(item.path.clone())
+            }
+        }
+        return .Handled
+    }
+
+    // 5. Find & Replace Bar
+    if ui.app.find.open && rect_hit(layout.find_bar, x, y) {
+        if rect_hit(ui.find_close_rect, x, y) {
+            ui.app.find.open = false
+            ui.find_focused = false
+            ui.replace_focused = false
+            return .Handled
+        }
+        if rect_hit(ui.find_next_rect, x, y) {
+            if ui.app.find.match_count > 0u64 {
+                ui.app.find.active_match = (ui.app.find.active_match + 1u64) % ui.app.find.match_count
+            }
+            return .Handled
+        }
+        if rect_hit(ui.find_replace_btn_rect, x, y) {
+            let count = app_replace_all(mut ui.app)
+            ui_show_toast(mut ui, "Replace All", "Replaced ${count} occurrence(s)")
+            return .Handled
+        }
+        if rect_hit(ui.find_input_rect, x, y) {
+            ui.find_focused = true
+            ui.replace_focused = false
+            return .Handled
+        }
+        if rect_hit(ui.find_replace_rect, x, y) {
+            ui.find_focused = false
+            ui.replace_focused = true
+            return .Handled
+        }
+        return .Handled
+    }
+
+    // 6. Editor Area
+    if rect_hit(layout.editor_area, x, y) {
+        ui.find_focused = false
+        ui.replace_focused = false
+
+        // 6a. Ink Mode takes precedence for drawing
+        if ui.app.canvas.ink_mode {
+            ui_ink_begin(mut ui, x, y)
+            return .Handled
+        }
+
+        // 6b. Flowchart Node Hit-Test (anchored dropdown card)
+        for fi in 0u64..ui.flowchart_layouts.len() {
+            let fc = ui.flowchart_layouts[fi]
+            let lx = (x - fc.origin_x).to_f64()
+            let ly = (y - fc.origin_y).to_f64()
+            for ni in 0u64..fc.layout.nodes.len() {
+                let node = fc.layout.nodes[ni]
+                if blood_win_canvas.rect_contains(node.rect, lx, ly) {
+                    ui.dropdown_open = true
+                    ui.dropdown_node_id = node.id.clone()
+                    ui.dropdown_node_title = node.title.clone()
+                    ui.dropdown_node_notes = if node.notes != "" { node.notes.clone() } else { "Node ${node.id} — click link below to open" }
+                    let dx = fc.origin_x + node.rect.x.to_i32()
+                    let dy = fc.origin_y + (node.rect.y + node.rect.h).to_i32() + 6i32
+                    let dw = 260i32
+                    let dh = 76i32 + (node.links.len().to_i32() * 24i32)
+                    let clamped_x = if dx + dw > ui.client_w - 16i32 { ui.client_w - dw - 16i32 } else { dx }
+                    ui.dropdown_rect = ChromeRect {
+                        x: if clamped_x < layout.editor_area.x + 8i32 { layout.editor_area.x + 8i32 } else { clamped_x },
+                        y: dy,
+                        w: dw,
+                        h: dh,
+                    }
+                    ui.dropdown_links.clear()
+                    let ly_item = dy + 52i32
+                    for lidx in 0u64..node.links.len() {
+                        let uri = node.links[lidx]
+                        ui.dropdown_links.push(ClickableLink {
+                            label: "Open: ${uri}",
+                            target_uri: uri.clone(),
+                            rect: ChromeRect { x: ui.dropdown_rect.x + 10i32, y: ly_item, w: dw - 20i32, h: 20i32 },
+                        })
+                        ly_item = ly_item + 24i32
+                    }
+                    canvas_select_node(mut ui.app.canvas, node.id)
+                    return .Handled
+                }
+            }
+        }
+
+        // 6c. Place Text Caret at Clicked (line, col)
+        if ui_has_active_tab(ui) {
+            let text_x = layout.editor_area.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X
+            let text_y = layout.editor_area.y + EDITOR_PAD_Y - ui.scroll_y
+            let rel_y = y - text_y
+            let line_idx: u64 = if rel_y > 0i32 { (rel_y / EDITOR_LINE_HEIGHT).to_u64() } else { 0u64 }
+            let rel_x = x - text_x
+            let col_idx: u64 = if rel_x > 0i32 { ((rel_x + EDITOR_CHAR_WIDTH / 2i32) / EDITOR_CHAR_WIDTH).to_u64() } else { 0u64 }
+            let pt = ui.app.tabs[ui.app.active_tab].doc.active_text
+            ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, line_idx, col_idx)
+            ui.sel_anchor_byte = ui.caret_byte
+            ui_sync_caret(mut ui)
+            return .Handled
+        }
+    }
+
+    .Nothing
+}

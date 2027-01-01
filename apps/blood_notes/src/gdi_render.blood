@@ -1,0 +1,932 @@
+namespace blood_notes
+
+// ---- Win32/GDI Constants ----
+pub const BN_TRANSPARENT: i32         = 1i32
+pub const BN_SRCCOPY: u32             = 0x00CC0020u32
+pub const BN_DIB_RGB_COLORS: u32      = 0u32
+pub const BN_PS_SOLID: i32            = 0i32
+pub const BN_PS_NULL: i32             = 5i32
+pub const BN_HOLLOW_BRUSH: i32        = 5i32
+
+pub const BN_DT_LEFT: u32             = 0x00000000u32
+pub const BN_DT_CENTER: u32           = 0x00000001u32
+pub const BN_DT_RIGHT: u32            = 0x00000002u32
+pub const BN_DT_VCENTER: u32          = 0x00000004u32
+pub const BN_DT_WORDBREAK: u32        = 0x00000010u32
+pub const BN_DT_SINGLELINE: u32       = 0x00000020u32
+pub const BN_DT_NOPREFIX: u32         = 0x00000800u32
+pub const BN_DT_END_ELLIPSIS: u32     = 0x00008000u32
+
+pub const BN_FW_NORMAL: i32           = 400i32
+pub const BN_FW_SEMIBOLD: i32         = 600i32
+pub const BN_FW_BOLD: i32             = 700i32
+pub const BN_DEFAULT_CHARSET: u32     = 1u32
+pub const BN_CLEARTYPE_QUALITY: u32   = 5u32
+pub const BN_FIXED_PITCH: u32         = 1u32
+pub const BN_VARIABLE_PITCH: u32      = 2u32
+
+@repr(C) @derive(Copy)
+pub struct BnRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+// ---- Direct GDI32 / User32 Painting Service (Zero @indirect Mixed Here) ----
+pub extern service BnGdiWin32 {
+    fn GetDC(hwnd: u64) -> u64 = "GetDC";
+    fn ReleaseDC(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC";
+    fn GetClientRect(hwnd: u64, mut rc: BnRect) -> i32 = "GetClientRect";
+    fn CreateCompatibleDC(hdc: u64) -> u64 = "CreateCompatibleDC";
+    fn CreateCompatibleBitmap(hdc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    fn SelectObject(hdc: u64, obj: u64) -> u64 = "SelectObject";
+    fn DeleteObject(obj: u64) -> i32 = "DeleteObject";
+    fn DeleteDC(hdc: u64) -> i32 = "DeleteDC";
+    fn BitBlt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt";
+    fn StretchDIBits(
+        hdc: u64,
+        x_dest: i32, y_dest: i32, w_dest: i32, h_dest: i32,
+        x_src: i32, y_src: i32, w_src: i32, h_src: i32,
+        @ptr lp_bits: [u8],
+        @ptr lp_bmi: [u8],
+        i_usage: u32,
+        rop: u32,
+    ) -> i32 = "StretchDIBits";
+    fn CreateSolidBrush(col: u32) -> u64 = "CreateSolidBrush";
+    fn CreatePen(style: i32, width: i32, col: u32) -> u64 = "CreatePen";
+    fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, @ptr face: [u16]) -> u64 = "CreateFontW";
+    fn FillRect(hdc: u64, rc: BnRect, hbr: u64) -> i32 = "FillRect";
+    fn FrameRect(hdc: u64, rc: BnRect, hbr: u64) -> i32 = "FrameRect";
+    fn RoundRect(hdc: u64, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32 = "RoundRect";
+    fn Polygon(hdc: u64, @ptr apt: [u8], cpt: i32) -> i32 = "Polygon";
+    fn MoveToEx(hdc: u64, x: i32, y: i32, pt: u64) -> i32 = "MoveToEx";
+    fn LineTo(hdc: u64, x: i32, y: i32) -> i32 = "LineTo";
+    fn SetBkMode(hdc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn SetTextColor(hdc: u64, col: u32) -> u32 = "SetTextColor";
+    fn DrawTextW(hdc: u64, @ptr txt: [u16], len: i32, mut rc: BnRect, fmt: u32) -> i32 = "DrawTextW";
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> u64 = "CreateRectRgn";
+    fn SelectClipRgn(hdc: u64, hrgn: u64) -> i32 = "SelectClipRgn";
+    fn GetStockObject(idx: i32) -> u64 = "GetStockObject";
+}
+
+// ---- Persistent Double-Buffer + Font Cache (Flat GDI Handle Count) ----
+@derive(Copy)
+pub struct GdiRenderCache {
+    pub mem_dc: u64
+    pub mem_bmp: u64
+    pub old_bmp: u64
+    pub width: i32
+    pub height: i32
+    pub font_ui: u64
+    pub font_bold: u64
+    pub font_mono: u64
+    pub font_small: u64
+}
+
+pub fn gdi_cache_new() -> GdiRenderCache {
+    GdiRenderCache {
+        mem_dc: 0u64,
+        mem_bmp: 0u64,
+        old_bmp: 0u64,
+        width: 0i32,
+        height: 0i32,
+        font_ui: 0u64,
+        font_bold: 0u64,
+        font_mono: 0u64,
+        font_small: 0u64,
+    }
+}
+
+priv fn create_font_w(height: i32, weight: i32, pitch: u32, face: str) -> u64 needs { BnGdiWin32 } {
+    let wface = blood_win_storage.utf8_to_utf16_z(face)
+    let f = BnGdiWin32.CreateFontW(
+        -height,
+        0i32,
+        0i32,
+        0i32,
+        weight,
+        0u32,
+        0u32,
+        0u32,
+        BN_DEFAULT_CHARSET,
+        0u32,
+        0u32,
+        BN_CLEARTYPE_QUALITY,
+        pitch,
+        wface.view_of(),
+    )
+    blood_win_storage.keep_u16(wface)
+    f
+}
+
+pub fn gdi_ensure_fonts(mut cache: GdiRenderCache) needs { BnGdiWin32 } {
+    if cache.font_ui == 0u64 {
+        cache.font_ui = create_font_w(14i32, BN_FW_NORMAL, BN_VARIABLE_PITCH, "Segoe UI")
+    }
+    if cache.font_bold == 0u64 {
+        cache.font_bold = create_font_w(14i32, BN_FW_BOLD, BN_VARIABLE_PITCH, "Segoe UI")
+    }
+    if cache.font_mono == 0u64 {
+        cache.font_mono = create_font_w(16i32, BN_FW_NORMAL, BN_FIXED_PITCH, "Consolas")
+    }
+    if cache.font_small == 0u64 {
+        cache.font_small = create_font_w(12i32, BN_FW_SEMIBOLD, BN_VARIABLE_PITCH, "Segoe UI")
+    }
+}
+
+pub fn gdi_destroy_backbuffer(mut cache: GdiRenderCache) needs { BnGdiWin32 } {
+    if cache.mem_dc != 0u64 {
+        if cache.old_bmp != 0u64 {
+            let _ = BnGdiWin32.SelectObject(cache.mem_dc, cache.old_bmp)
+            cache.old_bmp = 0u64
+        }
+        if cache.mem_bmp != 0u64 {
+            let _ = BnGdiWin32.DeleteObject(cache.mem_bmp)
+            cache.mem_bmp = 0u64
+        }
+        let _ = BnGdiWin32.DeleteDC(cache.mem_dc)
+        cache.mem_dc = 0u64
+    }
+    cache.width = 0i32
+    cache.height = 0i32
+}
+
+pub fn gdi_destroy_all(mut cache: GdiRenderCache) needs { BnGdiWin32 } {
+    gdi_destroy_backbuffer(mut cache)
+    if cache.font_ui != 0u64 { let _ = BnGdiWin32.DeleteObject(cache.font_ui); cache.font_ui = 0u64 }
+    if cache.font_bold != 0u64 { let _ = BnGdiWin32.DeleteObject(cache.font_bold); cache.font_bold = 0u64 }
+    if cache.font_mono != 0u64 { let _ = BnGdiWin32.DeleteObject(cache.font_mono); cache.font_mono = 0u64 }
+    if cache.font_small != 0u64 { let _ = BnGdiWin32.DeleteObject(cache.font_small); cache.font_small = 0u64 }
+}
+
+pub fn gdi_ensure_backbuffer(hwnd: u64, mut cache: GdiRenderCache, w: i32, h: i32) -> bool needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return false
+    }
+    if cache.mem_dc != 0u64 && cache.width == w && cache.height == h {
+        return true
+    }
+    gdi_destroy_backbuffer(mut cache)
+    let screen_dc = BnGdiWin32.GetDC(hwnd)
+    if screen_dc == 0u64 {
+        return false
+    }
+    let dc = BnGdiWin32.CreateCompatibleDC(screen_dc)
+    let bmp = BnGdiWin32.CreateCompatibleBitmap(screen_dc, w, h)
+    let _ = BnGdiWin32.ReleaseDC(hwnd, screen_dc)
+    if dc == 0u64 || bmp == 0u64 {
+        if bmp != 0u64 { let _ = BnGdiWin32.DeleteObject(bmp) }
+        if dc != 0u64 { let _ = BnGdiWin32.DeleteDC(dc) }
+        return false
+    }
+    cache.old_bmp = BnGdiWin32.SelectObject(dc, bmp)
+    cache.mem_dc = dc
+    cache.mem_bmp = bmp
+    cache.width = w
+    cache.height = h
+    true
+}
+
+// ---- Low-Level GDI Drawing Helpers (Guaranteed Resource Cleanup) ----
+
+priv fn fill_solid(hdc: u64, x: i32, y: i32, w: i32, h: i32, col: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(col)
+    if br != 0u64 {
+        let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+        let _ = BnGdiWin32.FillRect(hdc, rc, br)
+        let _ = BnGdiWin32.DeleteObject(br)
+    }
+}
+
+priv fn fill_round_box(hdc: u64, x: i32, y: i32, w: i32, h: i32, radius: i32, fill_col: u32, border_col: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, 1i32, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.RoundRect(hdc, x, y, x + w, y + h, radius, radius)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn draw_line(hdc: u64, x1: i32, y1: i32, x2: i32, y2: i32, width: i32, col: u32) needs { BnGdiWin32 } {
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, width, col)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.MoveToEx(hdc, x1, y1, 0u64)
+    let _ = BnGdiWin32.LineTo(hdc, x2, y2)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn draw_text_rect(hdc: u64, font: u64, text: str, x: i32, y: i32, w: i32, h: i32, col: u32, fmt: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 || text == "" {
+        return
+    }
+    let old_font = if font != 0u64 { BnGdiWin32.SelectObject(hdc, font) } else { 0u64 }
+    let _ = BnGdiWin32.SetBkMode(hdc, BN_TRANSPARENT)
+    let _ = BnGdiWin32.SetTextColor(hdc, col)
+    let wtxt = blood_win_storage.utf8_to_utf16_z(text)
+    let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+    let _ = BnGdiWin32.DrawTextW(hdc, wtxt.view_of(), -1i32, mut rc, fmt | BN_DT_NOPREFIX)
+    blood_win_storage.keep_u16(wtxt)
+    if old_font != 0u64 {
+        let _ = BnGdiWin32.SelectObject(hdc, old_font)
+    }
+}
+
+priv fn push_i32_le_gdi(mut buf: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    buf.push((u & 0xFFu32).to_u8())
+    buf.push(((u >> 8) & 0xFFu32).to_u8())
+    buf.push(((u >> 16) & 0xFFu32).to_u8())
+    buf.push(((u >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_u16_le_gdi(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn draw_diamond(hdc: u64, x: i32, y: i32, w: i32, h: i32, fill_col: u32, border_col: u32) needs { BnGdiWin32 } {
+    let cx = x + w / 2i32
+    let cy = y + h / 2i32
+    let pts = Vec.with_capacity<u8>(32)
+    // Top, Right, Bottom, Left
+    push_i32_le_gdi(mut pts, cx);     push_i32_le_gdi(mut pts, y)
+    push_i32_le_gdi(mut pts, x + w);  push_i32_le_gdi(mut pts, cy)
+    push_i32_le_gdi(mut pts, cx);     push_i32_le_gdi(mut pts, y + h)
+    push_i32_le_gdi(mut pts, x);      push_i32_le_gdi(mut pts, cy)
+
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, 2i32, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.Polygon(hdc, pts.view_of(), 4i32)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+    blood_win_storage.keep_u8(pts)
+}
+
+priv fn rgba_to_colorref(c: blood_win_canvas.RgbaColor) -> u32 {
+    let r = (c.r * 255.0f32).to_u32() & 0xFFu32
+    let g = (c.g * 255.0f32).to_u32() & 0xFFu32
+    let b = (c.b * 255.0f32).to_u32() & 0xFFu32
+    r | (g << 8) | (b << 16)
+}
+
+priv fn stripe_color_for_kind(kind: blood_win_canvas.NodeKind, is_dark: bool) -> u32 {
+    let mode = if is_dark { blood_win_canvas.CanvasThemeMode.Night } else { blood_win_canvas.CanvasThemeMode.Day }
+    let pal = blood_win_canvas.canvas_theme_for(mode)
+    match kind {
+        .Trigger => rgba_to_colorref(pal.trigger)
+        .Step => rgba_to_colorref(pal.step)
+        .Decision => rgba_to_colorref(pal.decision)
+        .OutsideService => rgba_to_colorref(pal.outside_service)
+        .Output => rgba_to_colorref(pal.output)
+    }
+}
+
+priv fn hex_to_colorref(hex: str, fallback: u32) -> u32 {
+    let c = blood_win_canvas.rgba_from_hex(hex)
+    if hex == "" {
+        return fallback
+    }
+    rgba_to_colorref(c)
+}
+
+priv fn split_text_lines_render(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = std.bytes.of_str(text)
+    let b = raw.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = try {
+                std.text.from_utf8_slice(b[start..end])?
+            } catch {
+                std.Malformed { .. } => "<invalid-utf8>"
+            }
+            out.push(line)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let tail = try {
+        std.text.from_utf8_slice(b[start..b.len()])?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+    out.push(tail)
+    out
+}
+
+priv fn draw_bgra_thumbnail(
+    hdc: u64,
+    dx: i32, dy: i32, dw: i32, dh: i32,
+    src_w: i32, src_h: i32,
+    bgra: [u8],
+) needs { BnGdiWin32 } {
+    if src_w <= 0i32 || src_h <= 0i32 || bgra.len() < (src_w.to_u64() * src_h.to_u64() * 4u64) {
+        return
+    }
+    // BITMAPINFOHEADER (40 bytes), top-down (-src_h)
+    let bmi = Vec.with_capacity<u8>(40)
+    push_i32_le_gdi(mut bmi, 40i32)      // biSize
+    push_i32_le_gdi(mut bmi, src_w)      // biWidth
+    push_i32_le_gdi(mut bmi, -src_h)     // biHeight (top-down)
+    push_u16_le_gdi(mut bmi, 1u16)       // biPlanes
+    push_u16_le_gdi(mut bmi, 32u16)      // biBitCount
+    push_i32_le_gdi(mut bmi, 0i32)       // biCompression = BI_RGB
+    push_i32_le_gdi(mut bmi, 0i32)       // biSizeImage
+    push_i32_le_gdi(mut bmi, 0i32)       // biXPelsPerMeter
+    push_i32_le_gdi(mut bmi, 0i32)       // biYPelsPerMeter
+    push_i32_le_gdi(mut bmi, 0i32)       // biClrUsed
+    push_i32_le_gdi(mut bmi, 0i32)       // biClrImportant
+    let _ = BnGdiWin32.StretchDIBits(
+        hdc,
+        dx, dy, dw, dh,
+        0i32, 0i32, src_w, src_h,
+        bgra,
+        bmi.view_of(),
+        BN_DIB_RGB_COLORS,
+        BN_SRCCOPY,
+    )
+    blood_win_storage.keep_u8(bmi)
+}
+
+// ---- Section Renderers ----
+
+priv fn render_tab_strip(hdc: u64, cache: GdiRenderCache, mut ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.tab_strip_bg)
+    draw_line(hdc, area.x, area.y + area.h - 1i32, area.x + area.w, area.y + area.h - 1i32, 1i32, colors.border)
+
+    ui.tab_rects.clear()
+    let x = area.x + 8i32
+    let tab_h = area.h - 6i32
+    let tab_y = area.y + 4i32
+
+    for i in 0u64..ui.app.tabs.len() {
+        let tab = ui.app.tabs[i]
+        let is_active = i == ui.app.active_tab
+        let label = format_tab_label(tab.title, tab.dirty)
+        let est_w = (label.len().to_i32() * 8i32) + 46i32
+        let tw = if est_w < CHROME_TAB_MIN_WIDTH { CHROME_TAB_MIN_WIDTH } else if est_w > 220i32 { 220i32 } else { est_w }
+
+        let fill = if is_active { colors.tab_active_bg } else { colors.tab_strip_bg }
+        let border = if is_active { colors.border } else { colors.tab_strip_bg }
+        fill_round_box(hdc, x, tab_y, tw, tab_h, 6i32, fill, border)
+        if is_active {
+            fill_solid(hdc, x + 2i32, tab_y, tw - 4i32, 3i32, colors.accent)
+        }
+
+        let txt_col = if is_active { colors.text } else { colors.muted }
+        let font = if is_active { cache.font_bold } else { cache.font_ui }
+        draw_text_rect(hdc, font, label, x + 10i32, tab_y + 2i32, tw - 32i32, tab_h - 4i32, txt_col, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+
+        // Clickable 'x' close button
+        let close_r = ChromeRect { x: x + tw - 22i32, y: tab_y + 6i32, w: 16i32, h: 16i32 }
+        draw_text_rect(hdc, cache.font_small, "x", close_r.x, close_r.y, close_r.w, close_r.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+        ui.tab_rects.push(TabHitRect {
+            tab_index: i,
+            rect: ChromeRect { x: x, y: tab_y, w: tw, h: tab_h },
+            close_rect: close_r,
+        })
+        x = x + tw + 4i32
+    }
+
+    // '+' New Tab button
+    let plus_r = ChromeRect { x: x + 2i32, y: tab_y + 2i32, w: 28i32, h: tab_h - 4i32 }
+    fill_round_box(hdc, plus_r.x, plus_r.y, plus_r.w, plus_r.h, 6i32, colors.card_bg, colors.border)
+    draw_text_rect(hdc, cache.font_bold, "+", plus_r.x, plus_r.y, plus_r.w, plus_r.h, colors.accent, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.new_tab_rect = plus_r
+}
+
+priv fn render_toolbar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.tab_strip_bg)
+    draw_line(hdc, area.x, area.y + area.h - 1i32, area.x + area.w, area.y + area.h - 1i32, 1i32, colors.border)
+
+    let buttons = compute_toolbar_buttons(area, ui.app.media.replay_armed, ui.app.shell.mic_kill_switch_active)
+    let is_dark = ui_is_dark(ui)
+    for i in 0u64..buttons.len() {
+        let btn = buttons[i]
+        let is_on = (btn.action_id == ACTION_TOGGLE_INK && ui.app.canvas.ink_mode)
+            || (btn.action_id == ACTION_TOGGLE_DICTATION && ui.app.shell.dictation_active)
+            || (btn.action_id == ACTION_TOGGLE_REPLAY && ui.app.media.replay_armed)
+            || (btn.action_id == ACTION_TOGGLE_RECORDING && ui.app.media.recording_active)
+            || (btn.action_id == ACTION_MIC_KILL_SWITCH && ui.app.shell.mic_kill_switch_active)
+
+        let bg = if is_on {
+            if btn.action_id == ACTION_MIC_KILL_SWITCH || btn.action_id == ACTION_TOGGLE_RECORDING {
+                colors.stripe_err
+            } else {
+                colors.accent
+            }
+        } else {
+            colors.card_bg
+        }
+        let border = if is_on { bg } else { colors.border }
+        let txt_col = if is_on {
+            if is_dark { 0x00140E0Au32 } else { 0x00FFFFFFu32 }
+        } else {
+            colors.card_text
+        }
+        fill_round_box(hdc, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, 6i32, bg, border)
+        draw_text_rect(hdc, cache.font_small, btn.label, btn.rect.x + 2i32, btn.rect.y, btn.rect.w - 4i32, btn.rect.h, txt_col, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    }
+}
+
+priv fn render_sidebar(hdc: u64, cache: GdiRenderCache, mut ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    ui.sidebar_item_rects.clear()
+    if area.w <= 0i32 || area.h <= 0i32 {
+        ui.sidebar_new_rect = empty_rect()
+        return
+    }
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.sidebar_bg)
+    draw_line(hdc, area.x + area.w - 1i32, area.y, area.x + area.w - 1i32, area.y + area.h, 1i32, colors.border)
+
+    // Header: "NOTES" + "+ New" button
+    draw_text_rect(hdc, cache.font_bold, "NOTES", area.x + 12i32, area.y + 10i32, 100i32, 24i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    let new_r = ChromeRect { x: area.x + area.w - 72i32, y: area.y + 9i32, w: 60i32, h: 24i32 }
+    fill_round_box(hdc, new_r.x, new_r.y, new_r.w, new_r.h, 5i32, colors.accent, colors.accent)
+    let new_txt_col = if ui_is_dark(ui) { 0x00140E0Au32 } else { 0x00FFFFFFu32 }
+    draw_text_rect(hdc, cache.font_small, "+ New", new_r.x, new_r.y, new_r.w, new_r.h, new_txt_col, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.sidebar_new_rect = new_r
+
+    let y = area.y + 44i32
+    // Open Tabs section
+    draw_text_rect(hdc, cache.font_small, "OPEN TABS", area.x + 12i32, y, area.w - 24i32, 18i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    y = y + 22i32
+
+    for i in 0u64..ui.app.tabs.len() {
+        if y + 26i32 > area.y + area.h {
+            break
+        }
+        let tab = ui.app.tabs[i]
+        let is_active = i == ui.app.active_tab
+        let r = ChromeRect { x: area.x + 8i32, y: y, w: area.w - 16i32, h: 26i32 }
+        if is_active {
+            fill_round_box(hdc, r.x, r.y, r.w, r.h, 5i32, colors.tab_active_bg, colors.accent)
+        }
+        let lbl = format_tab_label(tab.title, tab.dirty)
+        draw_text_rect(hdc, cache.font_ui, lbl, r.x + 8i32, r.y, r.w - 16i32, r.h, if is_active { colors.text } else { colors.muted }, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        ui.sidebar_item_rects.push(SidebarHitRect {
+            label: lbl,
+            path: tab.path.clone(),
+            is_open_tab: true,
+            tab_index: i,
+            rect: r,
+        })
+        y = y + 30i32
+    }
+
+    // Saved Vault Notes section
+    y = y + 10i32
+    if y + 22i32 < area.y + area.h {
+        draw_text_rect(hdc, cache.font_small, "VAULT (.vitae)", area.x + 12i32, y, area.w - 24i32, 18i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+        y = y + 22i32
+        if ui.app.sidebar.notes.len() == 0u64 {
+            draw_text_rect(hdc, cache.font_small, "(Press Ctrl+S to save)", area.x + 12i32, y, area.w - 24i32, 20i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+        } else {
+            for ni in 0u64..ui.app.sidebar.notes.len() {
+                if y + 26i32 > area.y + area.h {
+                    break
+                }
+                let p = ui.app.sidebar.notes[ni]
+                let r = ChromeRect { x: area.x + 8i32, y: y, w: area.w - 16i32, h: 24i32 }
+                fill_round_box(hdc, r.x, r.y, r.w, r.h, 4i32, colors.card_bg, colors.border)
+                draw_text_rect(hdc, cache.font_small, p, r.x + 8i32, r.y, r.w - 16i32, r.h, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+                ui.sidebar_item_rects.push(SidebarHitRect {
+                    label: p.clone(),
+                    path: p.clone(),
+                    is_open_tab: false,
+                    tab_index: 0u64,
+                    rect: r,
+                })
+                y = y + 28i32
+            }
+        }
+    }
+}
+
+priv fn render_find_bar(hdc: u64, cache: GdiRenderCache, mut ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    if !ui.app.find.open || area.h <= 0i32 {
+        ui.find_input_rect = empty_rect()
+        ui.find_replace_rect = empty_rect()
+        ui.find_next_rect = empty_rect()
+        ui.find_replace_btn_rect = empty_rect()
+        ui.find_close_rect = empty_rect()
+        return
+    }
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.find_bar_bg)
+    draw_line(hdc, area.x, area.y + area.h - 1i32, area.x + area.w, area.y + area.h - 1i32, 1i32, colors.border)
+
+    let x = area.x + 10i32
+    let by = area.y + 6i32
+    let bh = area.h - 12i32
+
+    // Query input box
+    let q_r = ChromeRect { x: x, y: by, w: 200i32, h: bh }
+    fill_round_box(hdc, q_r.x, q_r.y, q_r.w, q_r.h, 4i32, colors.bg, if ui.find_focused { colors.accent } else { colors.border })
+    let q_lbl = if ui.app.find.query == "" { "Find..." } else { ui.app.find.query.clone() }
+    draw_text_rect(hdc, cache.font_ui, q_lbl, q_r.x + 8i32, q_r.y, q_r.w - 16i32, q_r.h, if ui.app.find.query == "" { colors.muted } else { colors.text }, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.find_input_rect = q_r
+    x = x + q_r.w + 8i32
+
+    // Replace input box
+    let rep_r = ChromeRect { x: x, y: by, w: 180i32, h: bh }
+    fill_round_box(hdc, rep_r.x, rep_r.y, rep_r.w, rep_r.h, 4i32, colors.bg, if ui.replace_focused { colors.accent } else { colors.border })
+    let rep_lbl = if ui.app.find.replacement == "" { "Replace..." } else { ui.app.find.replacement.clone() }
+    draw_text_rect(hdc, cache.font_ui, rep_lbl, rep_r.x + 8i32, rep_r.y, rep_r.w - 16i32, rep_r.h, if ui.app.find.replacement == "" { colors.muted } else { colors.text }, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.find_replace_rect = rep_r
+    x = x + rep_r.w + 10i32
+
+    // Match count badge
+    let badge = if ui.app.find.match_count == 0u64 {
+        "0 matches"
+    } else {
+        "${ui.app.find.active_match + 1u64}/${ui.app.find.match_count} matches"
+    }
+    draw_text_rect(hdc, cache.font_small, badge, x, by, 100i32, bh, colors.accent, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    x = x + 104i32
+
+    // Next button
+    let next_r = ChromeRect { x: x, y: by, w: 56i32, h: bh }
+    fill_round_box(hdc, next_r.x, next_r.y, next_r.w, next_r.h, 4i32, colors.card_bg, colors.border)
+    draw_text_rect(hdc, cache.font_small, "Next", next_r.x, next_r.y, next_r.w, next_r.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.find_next_rect = next_r
+    x = x + next_r.w + 6i32
+
+    // Replace button
+    let rbtn_r = ChromeRect { x: x, y: by, w: 72i32, h: bh }
+    fill_round_box(hdc, rbtn_r.x, rbtn_r.y, rbtn_r.w, rbtn_r.h, 4i32, colors.card_bg, colors.border)
+    draw_text_rect(hdc, cache.font_small, "Replace", rbtn_r.x, rbtn_r.y, rbtn_r.w, rbtn_r.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.find_replace_btn_rect = rbtn_r
+    x = x + rbtn_r.w + 6i32
+
+    // Close button
+    let close_r = ChromeRect { x: x, y: by, w: 56i32, h: bh }
+    fill_round_box(hdc, close_r.x, close_r.y, close_r.w, close_r.h, 4i32, colors.card_bg, colors.border)
+    draw_text_rect(hdc, cache.font_small, "Close", close_r.x, close_r.y, close_r.w, close_r.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    ui.find_close_rect = close_r
+}
+
+priv fn render_flowchart_block(
+    hdc: u64,
+    cache: GdiRenderCache,
+    mut ui: RuntimeUiState,
+    fc_cache_idx: u64,
+    origin_x: i32,
+    origin_y: i32,
+    avail_w: i32,
+    colors: ChromeColors,
+) -> i32 needs { BnGdiWin32 } {
+    if fc_cache_idx >= ui.flowchart_layouts.len() {
+        return 0i32
+    }
+    let is_dark = ui_is_dark(ui)
+    ui.flowchart_layouts[fc_cache_idx].origin_x = origin_x
+    ui.flowchart_layouts[fc_cache_idx].origin_y = origin_y
+    let layout = ui.flowchart_layouts[fc_cache_idx].layout
+    let box_w = if avail_w > 200i32 { avail_w } else { 200i32 }
+    let box_h = if layout.canvas_h.to_i32() > 160i32 { layout.canvas_h.to_i32() + 20i32 } else { 180i32 }
+
+    // Outer flowchart card container
+    fill_round_box(hdc, origin_x, origin_y, box_w, box_h, 10i32, colors.find_bar_bg, colors.border)
+
+    // 1. Orthogonal edges + arrows + YES/NO badges
+    for ei in 0u64..layout.edges.len() {
+        let edge = layout.edges[ei]
+        let pts = edge.points
+        if pts.len() >= 2u64 {
+            for pi in 0u64..(pts.len() - 1u64) {
+                let x1 = origin_x + pts[pi].x.to_i32()
+                let y1 = origin_y + pts[pi].y.to_i32()
+                let x2 = origin_x + pts[pi + 1u64].x.to_i32()
+                let y2 = origin_y + pts[pi + 1u64].y.to_i32()
+                draw_line(hdc, x1, y1, x2, y2, 2i32, colors.arrow_color)
+            }
+            // Arrowhead at end
+            let last = pts[pts.len() - 1u64]
+            let lx = origin_x + last.x.to_i32()
+            let ly = origin_y + last.y.to_i32()
+            draw_line(hdc, lx - 7i32, ly - 4i32, lx, ly, 2i32, colors.arrow_color)
+            draw_line(hdc, lx - 7i32, ly + 4i32, lx, ly, 2i32, colors.arrow_color)
+        }
+        if edge.has_badge && edge.label != "" {
+            let bx = origin_x + edge.badge_rect.x.to_i32()
+            let by = origin_y + edge.badge_rect.y.to_i32()
+            let bw = if edge.badge_rect.w.to_i32() > 28i32 { edge.badge_rect.w.to_i32() } else { 34i32 }
+            let bh = if edge.badge_rect.h.to_i32() > 16i32 { edge.badge_rect.h.to_i32() } else { 18i32 }
+            let bcol = if edge.label == "YES" { colors.stripe_ok } else { colors.stripe_err }
+            fill_round_box(hdc, bx, by, bw, bh, 8i32, bcol, bcol)
+            draw_text_rect(hdc, cache.font_small, edge.label, bx, by, bw, bh, 0x00FFFFFFu32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+        }
+    }
+
+    // 2. Nodes (Pills, Colored Type-Stripe Cards, Rotated Diamonds)
+    for ni in 0u64..layout.nodes.len() {
+        let node = layout.nodes[ni]
+        let nx = origin_x + node.rect.x.to_i32()
+        let ny = origin_y + node.rect.y.to_i32()
+        let nw = node.rect.w.to_i32()
+        let nh = node.rect.h.to_i32()
+        let stripe_col = stripe_color_for_kind(node.kind, is_dark)
+        let is_sel = ui.dropdown_open && ui.dropdown_node_id == node.id
+        let border_col = if is_sel { colors.accent } else { stripe_col }
+
+        match node.shape {
+            .Pill => {
+                fill_round_box(hdc, nx, ny, nw, nh, nh, colors.card_bg, border_col)
+                fill_solid(hdc, nx + 10i32, ny + 4i32, 6i32, nh - 8i32, stripe_col)
+                draw_text_rect(hdc, cache.font_bold, node.title, nx + 20i32, ny, nw - 26i32, nh, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+            }
+            .Diamond => {
+                draw_diamond(hdc, nx, ny, nw, nh, colors.card_bg, border_col)
+                draw_text_rect(hdc, cache.font_small, node.title, nx + 12i32, ny + 4i32, nw - 24i32, nh - 8i32, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+            }
+            .Card => {
+                fill_round_box(hdc, nx, ny, nw, nh, 8i32, colors.card_bg, border_col)
+                fill_solid(hdc, nx + 1i32, ny + 2i32, 6i32, nh - 4i32, stripe_col)
+                draw_text_rect(hdc, cache.font_bold, node.title, nx + 12i32, ny + 2i32, nw - 18i32, nh - 4i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+            }
+        }
+    }
+
+    // 3. Pinned Bottom Color Key Legend
+    for ci in 0u64..layout.legend_chips.len() {
+        let chip = layout.legend_chips[ci]
+        let sx = origin_x + chip.swatch_rect.x.to_i32()
+        let sy = origin_y + chip.swatch_rect.y.to_i32()
+        let sw = if chip.swatch_rect.w.to_i32() > 8i32 { chip.swatch_rect.w.to_i32() } else { 10i32 }
+        let sh = if chip.swatch_rect.h.to_i32() > 8i32 { chip.swatch_rect.h.to_i32() } else { 10i32 }
+        let scol = stripe_color_for_kind(chip.kind, is_dark)
+        fill_solid(hdc, sx, sy, sw, sh, scol)
+        let lx = origin_x + chip.rect.x.to_i32() + sw + 6i32
+        let ly = origin_y + chip.rect.y.to_i32()
+        draw_text_rect(hdc, cache.font_small, chip.label, lx, ly, chip.rect.w.to_i32(), chip.rect.h.to_i32(), colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+
+    box_h
+}
+
+priv fn render_editor_viewport(hdc: u64, cache: GdiRenderCache, mut ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.bg)
+
+    let clip = BnGdiWin32.CreateRectRgn(area.x, area.y, area.x + area.w, area.y + area.h)
+    let _ = BnGdiWin32.SelectClipRgn(hdc, clip)
+
+    // Line-number gutter
+    let gutter_x = area.x
+    fill_solid(hdc, gutter_x, area.y, EDITOR_GUTTER_WIDTH, area.h, colors.sidebar_bg)
+    draw_line(hdc, gutter_x + EDITOR_GUTTER_WIDTH - 1i32, area.y, gutter_x + EDITOR_GUTTER_WIDTH - 1i32, area.y + area.h, 1i32, colors.border)
+
+    let text_x = area.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X
+    let text_w = if area.w > EDITOR_GUTTER_WIDTH + EDITOR_PAD_X * 2i32 { area.w - EDITOR_GUTTER_WIDTH - EDITOR_PAD_X * 2i32 } else { 100i32 }
+    let y = area.y + EDITOR_PAD_Y - ui.scroll_y
+
+    if ui_has_active_tab(ui) {
+        let idx = ui.app.active_tab
+        let doc = ui.app.tabs[idx].doc
+        let full_text = vitae_doc.pt_to_str(doc.active_text)
+        let lines = split_text_lines_render(full_text)
+
+        // Render text lines + line numbers + search highlight + 2px accent caret
+        for li in 0u64..lines.len() {
+            let line_y = y + (li.to_i32() * EDITOR_LINE_HEIGHT)
+            if line_y + EDITOR_LINE_HEIGHT >= area.y && line_y <= area.y + area.h {
+                let ln_str = "${li + 1u64}"
+                draw_text_rect(hdc, cache.font_small, ln_str, gutter_x + 4i32, line_y, EDITOR_GUTTER_WIDTH - 12i32, EDITOR_LINE_HEIGHT, colors.muted, BN_DT_RIGHT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+                let line_txt = lines[li]
+                // Highlight active search query occurrence if Find is open
+                if ui.app.find.open && ui.app.find.query != "" {
+                    let opts = vitae_doc.FindOptions {
+                        case_sensitive: ui.app.find.case_sensitive,
+                        whole_word: ui.app.find.whole_word,
+                    }
+                    let hits = vitae_doc.find_all_in_str(line_txt, ui.app.find.query, opts)
+                    for hi in 0u64..hits.len() {
+                        let (bs, be) = hits[hi]
+                        let hx = text_x + (bs.to_i32() * EDITOR_CHAR_WIDTH)
+                        let hlen = if be > bs { be - bs } else { 1u64 }
+                        let hw = hlen.to_i32() * EDITOR_CHAR_WIDTH
+                        fill_solid(hdc, hx, line_y + 2i32, if hw > 6i32 { hw } else { 6i32 }, EDITOR_LINE_HEIGHT - 4i32, colors.stripe_warn)
+                    }
+                }
+
+                draw_text_rect(hdc, cache.font_mono, line_txt, text_x, line_y, text_w, EDITOR_LINE_HEIGHT, colors.text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+                // Draw crisp 2px accent caret bar on active line
+                if li == ui.caret_line {
+                    let cx = text_x + (ui.caret_col.to_i32() * EDITOR_CHAR_WIDTH)
+                    fill_solid(hdc, cx, line_y + 2i32, 2i32, EDITOR_LINE_HEIGHT - 4i32, colors.accent)
+                }
+            }
+        }
+
+        let cur_y = y + (lines.len().to_i32() * EDITOR_LINE_HEIGHT) + 14i32
+
+        // Render Rich Inline Blocks below text
+        let fc_cursor: u64 = 0u64
+        for bi in 0u64..doc.blocks.len() {
+            match doc.blocks[bi] {
+                .Text(_) => {}
+                .Image(img) => {
+                    let card_h = 160i32
+                    let card_w = if text_w > 460i32 { 460i32 } else { text_w }
+                    fill_round_box(hdc, text_x, cur_y, card_w, card_h, 8i32, colors.card_bg, colors.border)
+                    fill_solid(hdc, text_x + 1i32, cur_y + 2i32, 5i32, card_h - 4i32, colors.stripe_info)
+                    draw_text_rect(hdc, cache.font_bold, "Image: ${img.caption}", text_x + 14i32, cur_y + 8i32, card_w - 24i32, 22i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+                    draw_text_rect(hdc, cache.font_small, img.asset_sha256, text_x + 14i32, cur_y + 30i32, card_w - 24i32, 18i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+                    let thumb_x = text_x + 14i32
+                    let thumb_y = cur_y + 52i32
+                    let thumb_w = card_w - 28i32
+                    let thumb_h = 96i32
+                    if ui.cached_thumb_w > 0i32 && ui.cached_thumb_h > 0i32 && ui.cached_thumb_bgra.len() > 0u64 {
+                        draw_bgra_thumbnail(hdc, thumb_x, thumb_y, thumb_w, thumb_h, ui.cached_thumb_w, ui.cached_thumb_h, ui.cached_thumb_bgra.view_of())
+                    } else {
+                        fill_round_box(hdc, thumb_x, thumb_y, thumb_w, thumb_h, 6i32, colors.bg, colors.border)
+                        draw_text_rect(hdc, cache.font_small, "Screenshot Preview (${img.width}x${img.height})", thumb_x, thumb_y, thumb_w, thumb_h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                    }
+                    cur_y = cur_y + card_h + 14i32
+                }
+                .TranslationPair(tp) => {
+                    let card_h = 132i32
+                    let card_w = if text_w > 640i32 { 640i32 } else { text_w }
+                    fill_round_box(hdc, text_x, cur_y, card_w, card_h, 8i32, colors.card_bg, colors.border)
+                    fill_solid(hdc, text_x + 1i32, cur_y + 2i32, 5i32, card_h - 4i32, colors.stripe_ok)
+                    // Top language pill
+                    fill_round_box(hdc, text_x + 14i32, cur_y + 8i32, 110i32, 20i32, 8i32, colors.accent, colors.accent)
+                    draw_text_rect(hdc, cache.font_small, "${tp.source_lang} -> ${tp.target_lang}", text_x + 14i32, cur_y + 8i32, 110i32, 20i32, 0x00140E0Au32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                    // Side-by-side columns
+                    let col_w = (card_w - 36i32) / 2i32
+                    draw_text_rect(hdc, cache.font_ui, tp.source_text, text_x + 14i32, cur_y + 34i32, col_w, 60i32, colors.muted, BN_DT_LEFT | BN_DT_WORDBREAK)
+                    draw_line(hdc, text_x + 18i32 + col_w, cur_y + 34i32, text_x + 18i32 + col_w, cur_y + 94i32, 1i32, colors.border)
+                    draw_text_rect(hdc, cache.font_ui, tp.target_text, text_x + 24i32 + col_w, cur_y + 34i32, col_w, 60i32, colors.card_text, BN_DT_LEFT | BN_DT_WORDBREAK)
+                    // Action pills
+                    draw_text_rect(hdc, cache.font_small, "[Replay]   [Stop]   [Copy]", text_x + 14i32, cur_y + 102i32, card_w - 28i32, 20i32, colors.accent, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                    cur_y = cur_y + card_h + 14i32
+                }
+                .Flowchart(_) => {
+                    let fh = render_flowchart_block(hdc, cache, mut ui, fc_cursor, text_x, cur_y, text_w, colors)
+                    fc_cursor = fc_cursor + 1u64
+                    cur_y = cur_y + fh + 14i32
+                }
+                .VideoClip(vid) => {
+                    let card_h = 74i32
+                    let card_w = if text_w > 460i32 { 460i32 } else { text_w }
+                    fill_round_box(hdc, text_x, cur_y, card_w, card_h, 8i32, colors.card_bg, colors.border)
+                    fill_solid(hdc, text_x + 1i32, cur_y + 2i32, 5i32, card_h - 4i32, colors.stripe_err)
+                    let secs = vid.duration_ms / 1000u64
+                    draw_text_rect(hdc, cache.font_bold, "Video Clip (${secs}s) — ${vid.asset_sha256}", text_x + 14i32, cur_y + 10i32, card_w - 90i32, 24i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+                    fill_round_box(hdc, text_x + card_w - 72i32, cur_y + 20i32, 58i32, 28i32, 6i32, colors.accent, colors.accent)
+                    draw_text_rect(hdc, cache.font_small, "Play", text_x + card_w - 72i32, cur_y + 20i32, 58i32, 28i32, 0x00140E0Au32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+                    cur_y = cur_y + card_h + 14i32
+                }
+                .Drawing(_) => {}
+            }
+        }
+        ui.content_total_h = (cur_y + ui.scroll_y) - area.y + 80i32
+    }
+
+    // Render Freehand Ink Strokes (committed + active drag stroke)
+    for si in 0u64..ui.app.ink_strokes.len() {
+        let s = ui.app.ink_strokes[si]
+        let col = hex_to_colorref(s.color_hex, colors.accent)
+        let w = if s.width.to_i32() > 1i32 { s.width.to_i32() } else { 2i32 }
+        if s.points.len() >= 2u64 {
+            for pi in 0u64..(s.points.len() - 1u64) {
+                let x1 = s.points[pi].x.to_i32()
+                let y1 = s.points[pi].y.to_i32() - ui.scroll_y
+                let x2 = s.points[pi + 1u64].x.to_i32()
+                let y2 = s.points[pi + 1u64].y.to_i32() - ui.scroll_y
+                draw_line(hdc, x1, y1, x2, y2, w, col)
+            }
+        }
+    }
+    match ui.active_stroke {
+        .Some(s) => {
+            let col = hex_to_colorref(s.color_hex, colors.accent)
+            let w = if s.width.to_i32() > 1i32 { s.width.to_i32() } else { 2i32 }
+            if s.points.len() >= 2u64 {
+                for pi in 0u64..(s.points.len() - 1u64) {
+                    let x1 = s.points[pi].x.to_i32()
+                    let y1 = s.points[pi].y.to_i32() - ui.scroll_y
+                    let x2 = s.points[pi + 1u64].x.to_i32()
+                    let y2 = s.points[pi + 1u64].y.to_i32() - ui.scroll_y
+                    draw_line(hdc, x1, y1, x2, y2, w, col)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // Anchored Flowchart Node Dropdown Card
+    if ui.dropdown_open && ui.dropdown_rect.w > 0i32 {
+        let dr = ui.dropdown_rect
+        fill_round_box(hdc, dr.x, dr.y, dr.w, dr.h, 8i32, colors.card_bg, colors.accent)
+        draw_text_rect(hdc, cache.font_bold, ui.dropdown_node_title, dr.x + 10i32, dr.y + 8i32, dr.w - 20i32, 20i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        draw_text_rect(hdc, cache.font_small, ui.dropdown_node_notes, dr.x + 10i32, dr.y + 28i32, dr.w - 20i32, 20i32, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        for li in 0u64..ui.dropdown_links.len() {
+            let lk = ui.dropdown_links[li]
+            fill_round_box(hdc, lk.rect.x, lk.rect.y, lk.rect.w, lk.rect.h, 4i32, colors.bg, colors.border)
+            draw_text_rect(hdc, cache.font_small, lk.label, lk.rect.x + 6i32, lk.rect.y, lk.rect.w - 12i32, lk.rect.h, colors.accent, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        }
+    }
+
+    // Clear clip region and delete temporary HRGN
+    let _ = BnGdiWin32.SelectClipRgn(hdc, 0u64)
+    if clip != 0u64 {
+        let _ = BnGdiWin32.DeleteObject(clip)
+    }
+}
+
+priv fn render_status_bar(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, area: ChromeRect, colors: ChromeColors) needs { BnGdiWin32 } {
+    fill_solid(hdc, area.x, area.y, area.w, area.h, colors.status_bar_bg)
+    draw_line(hdc, area.x, area.y, area.x + area.w, area.y, 1i32, colors.border)
+
+    let is_dark = ui_is_dark(ui)
+    let theme_lbl = if is_dark { "Night" } else { "Day" }
+    let mode_lbl = if ui_has_active_tab(ui) && ui.app.tabs[ui.app.active_tab].is_vitae { "Vitae" } else { "Plain" }
+    let enc_lbl = if ui_has_active_tab(ui) { ui.app.tabs[ui.app.active_tab].encoding.clone() } else { "UTF-8" }
+    let eol_lbl = if ui_has_active_tab(ui) { ui.app.tabs[ui.app.active_tab].line_ending_label.clone() } else { "LF" }
+    let ink_tag = if ui.app.canvas.ink_mode { " | INK ON" } else { "" }
+    let ln = ui.caret_line + 1u64
+    let col = ui.caret_col + 1u64
+    let badge = "${mode_lbl}  |  Ln ${ln}, Col ${col}  |  ${enc_lbl}  |  ${eol_lbl}  |  ${theme_lbl}${ink_tag}  |  ${ui.app.mic_status}  |  ${ui.app.status_message}"
+    draw_text_rect(hdc, cache.font_small, badge, area.x + 12i32, area.y, area.w - 24i32, area.h, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+}
+
+priv fn render_edge_pill_and_toast(hdc: u64, cache: GdiRenderCache, ui: RuntimeUiState, layout: ChromeLayout, colors: ChromeColors) needs { BnGdiWin32 } {
+    // Only paint the 6px right-edge live pill when Mic/Dictation/Replay/Recording is active.
+    let live = ui.app.shell.dictation_active || ui.app.media.replay_armed || ui.app.media.recording_active
+    if live {
+        let pill_col = if ui.app.media.recording_active { colors.stripe_err } else if ui.app.shell.dictation_active { colors.stripe_ok } else { colors.accent }
+        fill_solid(hdc, layout.edge_pill.x, layout.edge_pill.y, layout.edge_pill.w, layout.edge_pill.h, pill_col)
+    }
+
+    // Corner Toast
+    if ui.toast_visible && layout.toast.w > 40i32 && layout.toast.h > 30i32 {
+        let tr = layout.toast
+        fill_round_box(hdc, tr.x, tr.y, tr.w, tr.h, 8i32, colors.card_bg, colors.accent)
+        fill_solid(hdc, tr.x + 1i32, tr.y + 4i32, 4i32, tr.h - 8i32, colors.accent)
+        draw_text_rect(hdc, cache.font_bold, ui.toast_title, tr.x + 14i32, tr.y + 8i32, tr.w - 24i32, 22i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        draw_text_rect(hdc, cache.font_small, ui.toast_body, tr.x + 14i32, tr.y + 32i32, tr.w - 24i32, 32i32, colors.muted, BN_DT_LEFT | BN_DT_WORDBREAK)
+    }
+}
+
+// ---- Master Double-Buffered Frame Render ----
+pub fn gdi_render_frame(hwnd: u64, mut cache: GdiRenderCache, mut ui: RuntimeUiState) needs { BnGdiWin32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let rc = BnRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    let _ = BnGdiWin32.GetClientRect(hwnd, mut rc)
+    let w = if rc.right > rc.left { rc.right - rc.left } else { ui.client_w }
+    let h = if rc.bottom > rc.top { rc.bottom - rc.top } else { ui.client_h }
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    ui.client_w = w
+    ui.client_h = h
+
+    gdi_ensure_fonts(mut cache)
+    if !gdi_ensure_backbuffer(hwnd, mut cache, w, h) {
+        return
+    }
+
+    let hdc = cache.mem_dc
+    let is_dark = ui_is_dark(ui)
+    let colors = chrome_colors_for_theme(is_dark)
+    let layout = compute_chrome_layout(w, h, ui.app.sidebar.visible, ui.app.find.open)
+
+    // 1. Background
+    fill_solid(hdc, 0i32, 0i32, w, h, colors.bg)
+    // 2. Tab Strip
+    render_tab_strip(hdc, cache, mut ui, layout.tab_strip, colors)
+    // 3. Toolbar (12 buttons)
+    render_toolbar(hdc, cache, ui, layout.toolbar, colors)
+    // 4. Collapsible Sidebar
+    render_sidebar(hdc, cache, mut ui, layout.sidebar, colors)
+    // 5. Find & Replace Bar
+    render_find_bar(hdc, cache, mut ui, layout.find_bar, colors)
+    // 6. Editor Viewport + Line Numbers + Caret + Rich Blocks + Freehand Ink + Dropdown
+    render_editor_viewport(hdc, cache, mut ui, layout.editor_area, colors)
+    // 7. Status Bar
+    render_status_bar(hdc, cache, ui, layout.status_bar, colors)
+    // 8. Live Edge Pill & Corner Toast
+    render_edge_pill_and_toast(hdc, cache, ui, layout, colors)
+}

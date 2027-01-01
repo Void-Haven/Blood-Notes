@@ -1,0 +1,656 @@
+namespace blood_notes
+
+// ---- Win32 Action FFI Service (Direct C ABI, Zero @indirect) ----
+pub extern service BnActionWin32 {
+    fn GetOpenFileNameW(@ptr mut ofn: [u8]) -> i32 = "GetOpenFileNameW";
+    fn GetSaveFileNameW(@ptr mut ofn: [u8]) -> i32 = "GetSaveFileNameW";
+    fn DragQueryFileW(h_drop: u64, i_file: u32, @ptr mut lpsz_file: [u16], cch: u32) -> u32 = "DragQueryFileW";
+    fn DragFinish(h_drop: u64) = "DragFinish";
+    fn ShellExecuteW(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn GetSystemMetrics(idx: i32) -> i32 = "GetSystemMetrics";
+    fn CreateDIBSection(hdc: u64, @ptr pbmi: [u8], usage: u32, mut ppv_bits: u64, hsection: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn GetModuleFileNameW(hmod: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn ptr_of_u16_act(@ptr buf: [u16], val: i32, count: u64) -> u64 = "memset";
+}
+
+priv const BN_SM_CXSCREEN: i32 = 0i32
+priv const BN_SM_CYSCREEN: i32 = 1i32
+priv const BN_OFN_OVERWRITEPROMPT: u32 = 0x00000002u32
+
+priv fn push_u16_le_act(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le_act(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_i32_le_act(mut out: Vec<u8>, v: i32) {
+    push_u32_le_act(mut out, v.to_u32())
+}
+
+priv fn push_u64_le_act(mut out: Vec<u8>, v: u64) {
+    push_u32_le_act(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le_act(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn utf16_slice_to_utf8_act(buf: [u16]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < buf.len() && buf[i] != 0u16 {
+        let cp = buf[i].to_u32()
+        if cp < 0x80u32 {
+            bytes.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            bytes.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            bytes.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+            bytes.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i = i + 1u64
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf16>"
+    }
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let b = raw.view_of()
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 || b[i] == 47u8 {
+            last_sep = i + 1u64
+            found = true
+        }
+    }
+    if !found {
+        return path.clone()
+    }
+    try {
+        std.text.from_utf8_slice(b[last_sep..b.len()])?
+    } catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+priv fn dirname_of_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let b = raw.view_of()
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 || b[i] == 47u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    try {
+        std.text.from_utf8_slice(b[0u64..last_sep])?
+    } catch {
+        std.Malformed { .. } => "."
+    }
+}
+
+priv fn sanitize_filename_stem(title: str) -> str {
+    let raw = std.bytes.of_str(title)
+    let b = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "note" }
+    if s == "" { "note" } else { s }
+}
+
+// ---- Vault Loading on Launch ----
+
+pub fn action_refresh_vault_sidebar(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo } {
+    ui.app.sidebar.notes.clear()
+    let root = match blood_win_storage.default_vault_root() {
+        .Ok(r) => r
+        .Err(_) => return
+    }
+    let vault = match blood_win_storage.new_vault(root) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    match blood_win_storage.vault_list_notes(vault) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let ent = entries[i]
+                if !ent.is_dir && (ent.name.ends_with(".vitae") || ent.name.ends_with(".md") || ent.name.ends_with(".txt")) {
+                    ui.app.sidebar.notes.push(ent.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+// ---- Real Win32 Open / Save File Dialogs (152-byte OPENFILENAMEW x64) ----
+
+priv fn build_filter_u16() -> Vec<u16> {
+    // "Blood Notes & Text (*.vitae;*.txt;*.md;*.blood)\0*.vitae;*.txt;*.md;*.blood\0All Files (*.*)\0*.*\0\0"
+    let s1 = "Blood Notes & Text (*.vitae;*.txt;*.md;*.blood)"
+    let s2 = "*.vitae;*.txt;*.md;*.blood"
+    let s3 = "All Files (*.*)"
+    let s4 = "*.*"
+    let out = Vec.with_capacity<u16>(160)
+    for cp in s1.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s2.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s3.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s4.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    out.push(0u16)
+    out
+}
+
+priv fn build_ofn_bytes(hwnd: u64, filter_ptr: u64, file_ptr: u64, max_file: u32, flags: u32) -> Vec<u8> {
+    // OPENFILENAMEW on x64 = 152 bytes exact layout
+    let ofn = Vec.with_capacity<u8>(152)
+    push_u32_le_act(mut ofn, 152u32)      // 0:   lStructSize
+    push_u32_le_act(mut ofn, 0u32)        // 4:   padding
+    push_u64_le_act(mut ofn, hwnd)        // 8:   hwndOwner
+    push_u64_le_act(mut ofn, 0u64)        // 16:  hInstance
+    push_u64_le_act(mut ofn, filter_ptr)  // 24:  lpstrFilter
+    push_u64_le_act(mut ofn, 0u64)        // 32:  lpstrCustomFilter
+    push_u32_le_act(mut ofn, 0u32)        // 40:  nMaxCustFilter
+    push_u32_le_act(mut ofn, 1u32)        // 44:  nFilterIndex
+    push_u64_le_act(mut ofn, file_ptr)    // 48:  lpstrFile
+    push_u32_le_act(mut ofn, max_file)    // 56:  nMaxFile
+    push_u32_le_act(mut ofn, 0u32)        // 60:  padding
+    push_u64_le_act(mut ofn, 0u64)        // 64:  lpstrFileTitle
+    push_u32_le_act(mut ofn, 0u32)        // 72:  nMaxFileTitle
+    push_u32_le_act(mut ofn, 0u32)        // 76:  padding
+    push_u64_le_act(mut ofn, 0u64)        // 80:  lpstrInitialDir
+    push_u64_le_act(mut ofn, 0u64)        // 88:  lpstrTitle
+    push_u32_le_act(mut ofn, flags)       // 96:  Flags
+    push_u16_le_act(mut ofn, 0u16)        // 100: nFileOffset
+    push_u16_le_act(mut ofn, 0u16)        // 102: nFileExtension
+    push_u64_le_act(mut ofn, 0u64)        // 104: lpstrDefExt
+    push_u64_le_act(mut ofn, 0u64)        // 112: lCustData
+    push_u64_le_act(mut ofn, 0u64)        // 120: lpfnHook
+    push_u64_le_act(mut ofn, 0u64)        // 128: lpTemplateName
+    push_u64_le_act(mut ofn, 0u64)        // 136: pvReserved
+    push_u32_le_act(mut ofn, 0u32)        // 144: dwReserved
+    push_u32_le_act(mut ofn, 0u32)        // 148: FlagsEx
+    ofn
+}
+
+pub fn run_open_file_dialog(hwnd: u64) -> Option<str> needs { BnActionWin32 } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    let filter_w = build_filter_u16()
+    let file_w = Vec.filled<u16>(520u64, 0u16)
+    let filter_ptr = BnActionWin32.ptr_of_u16_act(filter_w.view_of(), 0i32, 0u64)
+    let file_ptr = BnActionWin32.ptr_of_u16_act(file_w.view_of(), 0i32, 0u64)
+    let ofn = build_ofn_bytes(hwnd, filter_ptr, file_ptr, 520u32, open_file_dialog_flags())
+    let ok = BnActionWin32.GetOpenFileNameW(mut ofn[0u64..152u64])
+    blood_win_storage.keep_u16(filter_w)
+    if ok == 0i32 {
+        blood_win_storage.keep_u16(file_w)
+        return .None
+    }
+    let path = utf16_slice_to_utf8_act(file_w.view_of())
+    blood_win_storage.keep_u16(file_w)
+    if path == "" { .None } else { .Some(path) }
+}
+
+// ---- Open File / Vault Note / Drop File ----
+
+pub fn action_open_path_in_tab(mut ui: RuntimeUiState, path: str) needs { blood_win_storage.WinStorageIo } {
+    let raw = match blood_win_storage.read_file_all(path) {
+        .Ok(b) => b
+        .Err(e) => {
+            ui_show_toast(mut ui, "Open Failed", e)
+            return
+        }
+    }
+    let title = basename_of_path(path)
+    // If `.vitae` ZIP archive, decode note.json and load blocks + active text!
+    if path.ends_with(".vitae") && raw.len() >= 4u64 && raw[0u64] == 0x50u8 && raw[1u64] == 0x4Bu8 {
+        match vitae_doc.decode_vitae_archive(raw.view_of(), vitae_doc.default_zip_limits()) {
+            .Ok(arch) => {
+                let note_res: Result<vitae_doc.NoteJson, str> = try {
+                    let note_bytes = arch.entries.get("note.json")?
+                    let note_str = std.text.from_utf8_slice(note_bytes.view_of())?
+                    vitae_doc.decode_note_json(note_str)
+                } catch {
+                    std.NotFound { .. } => .Err("note.json missing in archive")
+                    std.Malformed { .. } => .Err("invalid UTF-8 in note.json")
+                }
+                match note_res {
+                    .Ok(note_json) => {
+                        let doc = vitae_doc.doc_from_note_json(note_json)
+                        let id = ui.app.next_tab_id
+                        ui.app.next_tab_id = id + 1u64
+                        ui.app.tabs.push(TabEntry {
+                            id: id,
+                            path: path.clone(),
+                            title: title.clone(),
+                            doc: doc,
+                            dirty: false,
+                            is_vitae: true,
+                            encoding: "UTF-8",
+                            line_ending_label: "LF",
+                        })
+                        ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+                        ui_show_toast(mut ui, "Opened Vitae Note", title)
+                        return
+                    }
+                    .Err(e) => {
+                        ui_show_toast(mut ui, "Vitae Decode Error", e)
+                        return
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // Plain text / code / markdown file
+    match app_open_file_tab(mut ui.app, path, title, raw.view_of()) {
+        .Ok(_) => {
+            ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+            ui_show_toast(mut ui, "Opened File", title)
+        }
+        .Err(e) => ui_show_toast(mut ui, "Open Failed", e)
+    }
+}
+
+pub fn action_open_sidebar_note(mut ui: RuntimeUiState, filename: str) needs { blood_win_storage.WinStorageIo } {
+    let root = match blood_win_storage.default_vault_root() {
+        .Ok(r) => r
+        .Err(e) => {
+            ui_show_toast(mut ui, "Vault Error", e)
+            return
+        }
+    }
+    let full = "${root}\\${filename}"
+    action_open_path_in_tab(mut ui, full)
+}
+
+pub fn action_save_active_tab(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let target = ui.app.tabs[idx].path.clone()
+    if target == "" {
+        let root = match blood_win_storage.default_vault_root() {
+            .Ok(r) => r
+            .Err(e) => {
+                ui_show_toast(mut ui, "Save Failed", e)
+                return
+            }
+        }
+        let _ = blood_win_storage.ensure_dir_all(root)
+        let stem = sanitize_filename_stem(ui.app.tabs[idx].title)
+        let fname = if stem.ends_with(".vitae") { stem } else { "${stem}.vitae" }
+        target = "${root}\\${fname}"
+        ui.app.tabs[idx].path = target.clone()
+    }
+
+    if ui.app.tabs[idx].is_vitae && target.ends_with(".vitae") {
+        let note = vitae_doc.doc_to_note_json(ui.app.tabs[idx].doc)
+        let note_str = vitae_doc.encode_note_json(note)
+        let note_bytes = std.bytes.of_str(note_str)
+        let entries = Vec.new<vitae_doc.ZipEntryInput>()
+        entries.push(vitae_doc.ZipEntryInput {
+            name: "note.json",
+            data: note_bytes,
+            compress: true,
+        })
+        match vitae_doc.encode_vitae_archive(entries.view_of()) {
+            .Ok(zip_bytes) => {
+                match blood_win_storage.atomic_write_file(target, zip_bytes.view_of()) {
+                    .Ok(_) => {
+                        ui.app.tabs[idx].dirty = false
+                        action_refresh_vault_sidebar(mut ui)
+                        ui_show_toast(mut ui, "Saved Vitae Note", target)
+                    }
+                    .Err(e) => ui_show_toast(mut ui, "Save Failed", e)
+                }
+            }
+            .Err(e) => ui_show_toast(mut ui, "Encode Failed", e)
+        }
+    } else {
+        let bytes = vitae_doc.doc_save_plain(ui.app.tabs[idx].doc)
+        match blood_win_storage.atomic_write_file(target, bytes.view_of()) {
+            .Ok(_) => {
+                ui.app.tabs[idx].dirty = false
+                action_refresh_vault_sidebar(mut ui)
+                ui_show_toast(mut ui, "Saved File", target)
+            }
+            .Err(e) => ui_show_toast(mut ui, "Save Failed", e)
+        }
+    }
+}
+
+// ---- Real Clipboard Copy / Paste (via blood_win_text) ----
+
+pub fn action_clipboard_copy(hwnd: u64, mut ui: RuntimeUiState) needs { blood_win_text.GfxWinApi, std.Unsafe } {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let text = vitae_doc.pt_to_str(ui.app.tabs[ui.app.active_tab].doc.active_text)
+    let raw = std.bytes.of_str(text)
+    if blood_win_text.clipboard_set_text_utf8(hwnd, raw.view_of()) {
+        ui_show_toast(mut ui, "Copied", "Copied note text to clipboard")
+    }
+}
+
+pub fn action_clipboard_paste(hwnd: u64, mut ui: RuntimeUiState) needs { blood_win_text.GfxWinApi, std.Unsafe } {
+    let out = Vec.new<u8>()
+    if blood_win_text.clipboard_get_text_utf8(hwnd, mut out) {
+        let pasted_res: Result<str, str> = try {
+            .Ok(std.text.from_utf8_slice(out.view_of())?)
+        } catch {
+            std.Malformed { .. } => .Err("invalid UTF-8 on clipboard")
+        }
+        match pasted_res {
+            .Ok(pasted) => {
+                if pasted != "" {
+                    ui_insert_text(mut ui, pasted)
+                    ui.app.status_message = "Pasted ${out.len()} bytes"
+                }
+            }
+            .Err(e) => ui_show_toast(mut ui, "Paste Failed", e)
+        }
+    }
+}
+
+// ---- Real Live Desktop Screenshot -> blood_win_wgc Fast PNG -> Image Block ----
+
+pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, BnGdiWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe } {
+    let sw = BnActionWin32.GetSystemMetrics(BN_SM_CXSCREEN)
+    let sh = BnActionWin32.GetSystemMetrics(BN_SM_CYSCREEN)
+    if sw <= 0i32 || sh <= 0i32 {
+        ui_show_toast(mut ui, "Screenshot Failed", "Screen metrics unavailable")
+        return
+    }
+    // Capture a crisp 640x360 scaled or clamped preview region from primary screen DC
+    let cap_w = if sw > 960i32 { 960i32 } else { sw }
+    let cap_h = if sh > 540i32 { 540i32 } else { sh }
+
+    let screen_dc = BnGdiWin32.GetDC(0u64)
+    if screen_dc == 0u64 {
+        ui_show_toast(mut ui, "Screenshot Failed", "Could not acquire desktop DC")
+        return
+    }
+    let mem_dc = BnGdiWin32.CreateCompatibleDC(screen_dc)
+    // BITMAPINFOHEADER (40 bytes), top-down 32-bit BGRA
+    let bmi = Vec.with_capacity<u8>(40)
+    push_i32_le_act(mut bmi, 40i32)
+    push_i32_le_act(mut bmi, cap_w)
+    push_i32_le_act(mut bmi, -cap_h)
+    push_u16_le_act(mut bmi, 1u16)
+    push_u16_le_act(mut bmi, 32u16)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+
+    let bits_ptr: u64 = 0u64
+    let dib = BnActionWin32.CreateDIBSection(mem_dc, bmi.view_of(), BN_DIB_RGB_COLORS, mut bits_ptr, 0u64, 0u32)
+    blood_win_storage.keep_u8(bmi)
+    if dib == 0u64 || bits_ptr == 0u64 {
+        if mem_dc != 0u64 { let _ = BnGdiWin32.DeleteDC(mem_dc) }
+        let _ = BnGdiWin32.ReleaseDC(0u64, screen_dc)
+        ui_show_toast(mut ui, "Screenshot Failed", "CreateDIBSection failed")
+        return
+    }
+
+    let old_bmp = BnGdiWin32.SelectObject(mem_dc, dib)
+    let _ = BnGdiWin32.BitBlt(mem_dc, 0i32, 0i32, cap_w, cap_h, screen_dc, 0i32, 0i32, BN_SRCCOPY)
+
+    let byte_count = cap_w.to_u64() * cap_h.to_u64() * 4u64
+    let bgra = Vec.with_capacity<u8>(byte_count)
+    let i: u64 = 0u64
+    while i < byte_count {
+        bgra.push(std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(bits_ptr + i)))
+        i = i + 1u64
+    }
+
+    let _ = BnGdiWin32.SelectObject(mem_dc, old_bmp)
+    let _ = BnGdiWin32.DeleteObject(dib)
+    let _ = BnGdiWin32.DeleteDC(mem_dc)
+    let _ = BnGdiWin32.ReleaseDC(0u64, screen_dc)
+
+    let png_bytes = match blood_win_wgc.encode_fast_png_bgra(bgra.view_of(), cap_w, cap_h, cap_w * 4i32) {
+        .Ok(p) => p
+        .Err(_) => {
+            ui_show_toast(mut ui, "Screenshot Failed", "PNG encode error")
+            return
+        }
+    }
+
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\assets"
+        .None => "assets"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let qpc = blood_win_storage.qpc_now()
+    let out_path = "${base_dir}\\cap_${qpc}.png"
+    match blood_win_storage.atomic_write_file(out_path, png_bytes.view_of()) {
+        .Ok(_) => {
+            ui.cached_thumb_path = out_path.clone()
+            ui.cached_thumb_w = cap_w
+            ui.cached_thumb_h = cap_h
+            ui.cached_thumb_bgra = bgra
+            let _ = app_insert_image_block(mut ui.app, out_path, "Screenshot (${cap_w}x${cap_h})")
+            ui_show_toast(mut ui, "Screenshot Saved", out_path)
+        }
+        .Err(e) => ui_show_toast(mut ui, "Screenshot Save Failed", e)
+    }
+}
+
+// ---- Real Export Markdown -> %LOCALAPPDATA%\BloodNotes\exports\ ----
+
+pub fn action_export_markdown(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\exports"
+        .None => "exports"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let res = match app_export_active_md(ui.app, "${base_dir}\\assets") {
+        .Ok(r) => r
+        .Err(e) => {
+            ui_show_toast(mut ui, "Export Failed", e)
+            return
+        }
+    }
+    let stem = if ui_has_active_tab(ui) { sanitize_filename_stem(ui.app.tabs[ui.app.active_tab].title) } else { "note" }
+    let out_path = "${base_dir}\\${stem}.md"
+    match blood_win_storage.atomic_write_text(out_path, res.markdown) {
+        .Ok(_) => ui_show_toast(mut ui, "Exported Markdown", out_path)
+        .Err(e) => ui_show_toast(mut ui, "Export Failed", e)
+    }
+}
+
+// ---- Real Translate Region (Honest Sibling ONNX Worker Check) ----
+
+pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, blood_win_storage.WinStorageIo } {
+    let exe_buf = Vec.filled<u16>(520u64, 0u16)
+    let _ = BnActionWin32.GetModuleFileNameW(0u64, mut exe_buf.items.slice_mut(0u64, 520u64), 520u32)
+    let exe_path = utf16_slice_to_utf8_act(exe_buf.view_of())
+    let app_dir = dirname_of_path(exe_path)
+    let worker_path = resolve_sibling_worker_path(app_dir)
+    if !blood_win_storage.file_exists(worker_path) {
+        ui_show_toast(mut ui, "ONNX Worker Missing", "Expected sibling worker at ${worker_path}")
+        return
+    }
+    // Check if ONNX Runtime DLL path is configured in env
+    match blood_win_storage.get_env_var("BLOOD_NOTES_ONNX_DLL") {
+        .Some(dll_path) => {
+            if !blood_win_storage.file_exists(dll_path) {
+                ui_show_toast(mut ui, "ONNX DLL Not Found", "Configure BLOOD_NOTES_ONNX_DLL to onnxruntime.dll >= 1.18")
+                return
+            }
+            ui.app.onnx.worker_state = OnnxWorkerState.Ready
+            ui_show_toast(mut ui, "Translate Ready", "Worker verified: ${worker_path}")
+        }
+        .None => {
+            ui_show_toast(mut ui, "ONNX Model Setup Needed", "Worker found; set BLOOD_NOTES_ONNX_DLL & model weights for live OCR/Translate")
+        }
+    }
+}
+
+// ---- Drag-and-Drop (WM_DROPFILES) ----
+
+pub fn action_handle_dropfiles(mut ui: RuntimeUiState, h_drop: u64) needs { BnActionWin32, blood_win_storage.WinStorageIo } {
+    if h_drop == 0u64 {
+        return
+    }
+    let dummy = Vec.filled<u16>(2u64, 0u16)
+    let count = BnActionWin32.DragQueryFileW(h_drop, 0xFFFFFFFFu32, mut dummy.items.slice_mut(0u64, 2u64), 0u32)
+    let i: u32 = 0u32
+    while i < count {
+        let buf = Vec.filled<u16>(520u64, 0u16)
+        let n = BnActionWin32.DragQueryFileW(h_drop, i, mut buf.items.slice_mut(0u64, 520u64), 520u32)
+        if n > 0u32 {
+            let path = utf16_slice_to_utf8_act(buf.view_of())
+            if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
+                let _ = app_insert_image_block(mut ui.app, path, basename_of_path(path))
+                ui_show_toast(mut ui, "Image Inserted", basename_of_path(path))
+            } else if path.ends_with(".mp4") {
+                let _ = app_insert_video_clip_block(mut ui.app, path, "", 15000u64)
+                ui_show_toast(mut ui, "Video Clip Inserted", basename_of_path(path))
+            } else {
+                action_open_path_in_tab(mut ui, path)
+            }
+        }
+        i = i + 1u32
+    }
+    BnActionWin32.DragFinish(h_drop)
+}
+
+pub fn action_open_external_uri(hwnd: u64, uri: str) needs { BnActionWin32 } {
+    let op = blood_win_storage.utf8_to_utf16_z("open")
+    let file = blood_win_storage.utf8_to_utf16_z(uri)
+    let _ = BnActionWin32.ShellExecuteW(hwnd, op.view_of(), file.view_of(), 0u64, 0u64, BN_SW_SHOW)
+    blood_win_storage.keep_u16(op)
+    blood_win_storage.keep_u16(file)
+}
+
+// ---- Unified Action Dispatcher (Toolbar Buttons + Hotkeys + Shortcuts) ----
+
+pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs {
+    BnWin32Ui, BnActionWin32, BnGdiWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+} {
+    ui.app.shell.last_action_id = action_id
+
+    if action_id == ACTION_SCREENSHOT {
+        action_capture_screenshot(mut ui)
+        return
+    }
+    if action_id == ACTION_TRANSLATE_REGION {
+        action_translate_region(mut ui)
+        return
+    }
+    if action_id == ACTION_INSERT_FLOWCHART {
+        let _ = ui_insert_sample_flowchart(mut ui)
+        return
+    }
+    if action_id == ACTION_TOGGLE_INK {
+        let on = canvas_toggle_ink(mut ui.app.canvas)
+        ui_show_toast(mut ui, "Freehand Ink", if on { "Ink mode ON — drag to draw, right-click to erase" } else { "Ink mode OFF" })
+        return
+    }
+    if action_id == ACTION_TOGGLE_THEME {
+        let next = app_toggle_theme(mut ui.app)
+        let is_dark = match next { .Night => true, .Day => false }
+        set_window_theme_dark(hwnd, is_dark)
+        ui_show_toast(mut ui, "Theme Switched", if is_dark { "Night Theme (Dark Slate)" } else { "Day Theme (Warm Parchment)" })
+        return
+    }
+    if action_id == ACTION_EXPORT_MD {
+        action_export_markdown(mut ui)
+        return
+    }
+    if action_id == ACTION_TOGGLE_REPLAY {
+        let armed = media_toggle_replay_arm(mut ui.app.media)
+        ui.app.capture_status = if armed { "Replay: Armed" } else { "Capture: Ready" }
+        ui_show_toast(mut ui, "Replay Buffer", if armed { "Replay buffer ARMED (15s rolling)" } else { "Replay buffer OFF (0 MB VRAM)" })
+        return
+    }
+    if action_id == ACTION_CLIP_REPLAY {
+        if !ui.app.media.replay_armed {
+            ui_show_toast(mut ui, "Replay Buffer OFF", "Arm Replay first to clip the last 15s")
+            return
+        }
+        let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+            .Some(v) => "${v}\\BloodNotes\\clips"
+            .None => "clips"
+        }
+        let _ = blood_win_storage.ensure_dir_all(base_dir)
+        let qpc = blood_win_storage.qpc_now()
+        let clip_path = "${base_dir}\\clip_${qpc}.mp4"
+        ui.app.media.clips_inserted = ui.app.media.clips_inserted + 1u64
+        let _ = app_insert_video_clip_block(mut ui.app, clip_path, "", 15000u64)
+        ui_show_toast(mut ui, "Clip Inserted", clip_path)
+        return
+    }
+    if action_id == ACTION_TOGGLE_RECORDING {
+        let rec = media_toggle_recording(mut ui.app.media)
+        ui.app.capture_status = if rec { "Recording MP4" } else { "Capture: Ready" }
+        ui_show_toast(mut ui, "Screen Recording", if rec { "Recording started" } else { "Recording stopped" })
+        return
+    }
+    if action_id == ACTION_TOGGLE_DICTATION {
+        if ui.app.shell.mic_kill_switch_active {
+            ui_show_toast(mut ui, "Mic Muted", "Unmute Mic Kill Switch (Ctrl+Shift+M) first")
+            return
+        }
+        ui.app.shell.dictation_active = !ui.app.shell.dictation_active
+        ui.app.shell.voice_state = if ui.app.shell.dictation_active { VoiceGrammarState.Listening } else { VoiceGrammarState.Idle }
+        ui.app.mic_status = if ui.app.shell.dictation_active { "Mic: Listening" } else { "Mic: Idle" }
+        ui_show_toast(mut ui, "Dictation", if ui.app.shell.dictation_active { "Dictation listening (zero idle when OFF)" } else { "Dictation stopped" })
+        return
+    }
+    if action_id == ACTION_MIC_KILL_SWITCH {
+        let muted = shell_toggle_mic_kill_switch(mut ui.app.shell)
+        ui.app.mic_status = if muted { "Mic: MUTED" } else { "Mic: Idle" }
+        ui_show_toast(mut ui, "Mic Kill Switch", if muted { "Microphone hard-muted" } else { "Microphone unmuted" })
+        return
+    }
+    if action_id == ACTION_STOP_READING {
+        onnx_stop_tts(mut ui.app.onnx)
+        onnx_cooldown_complete(mut ui.app.onnx)
+        ui_show_toast(mut ui, "TTS Stopped", "Speech playback stopped")
+        return
+    }
+    if action_id == ACTION_NEW_NOTE {
+        let n = ui.app.next_tab_id
+        let _ = app_new_vitae_tab(mut ui.app, "Note-${n}.vitae", "")
+        ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+        return
+    }
+}
