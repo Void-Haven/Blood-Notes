@@ -203,3 +203,30 @@ test "flowchart_dropdown_and_keyboard_shortcuts" {
     assert(map_keyboard_shortcut(BN_VK_V, true, false) == BN_ACTION_PASTE)
     assert(map_keyboard_shortcut(BN_VK_Z, true, false) == BN_ACTION_UNDO)
 }
+
+test "e2e_full_cli_and_helpers" {
+    let args = Vec.new<str>()
+    args.push("blood-notes.exe")
+    assert(!cli_has_e2e_full(args.view_of()))
+    args.push("--e2e-full")
+    assert(cli_has_e2e_full(args.view_of()))
+
+    let samples = Vec.new<u64>()
+    samples.push(500u64)
+    samples.push(100u64)
+    samples.push(300u64)
+    samples.push(200u64)
+    samples.push(400u64)
+    assert(e2e_compute_p95_us(samples.view_of()) == 500u64)
+    let empty = Vec.new<u64>()
+    assert(e2e_compute_p95_us(empty.view_of()) == 0u64)
+
+    let line = e2e_flow_result_line(3u64, "translation", true, "ok")
+    assert(line.starts_with("[E2E 3/9] PASS translation: ok"))
+
+    let state = app_state_new()
+    let _ = app_new_vitae_tab(mut state, "SnapTest", "hello")
+    let _ = app_insert_image_block(mut state, "a.png", "cap")
+    let snap = e2e_state_snapshot(state)
+    assert(snap.starts_with("title=SnapTest|blocks=2|"))
+}

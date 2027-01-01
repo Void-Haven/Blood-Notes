@@ -288,3 +288,180 @@ pub fn measure_process(
         samples_taken: count,
     })
 }
+
+pub fn soak_process(
+    pid: u32,
+    process_name: str,
+    soak_minutes: u32,
+    soak_interval_ms: u32,
+) -> Result<blood_bench.format.SoakReport, str> needs {
+    BenchWin32,
+    blood_bench.nvml.NvmlWin32,
+    blood_bench.nvml.NvmlIndirect,
+} {
+    if pid == 0u32 {
+        return .Err("invalid pid: 0")
+    }
+    if soak_minutes == 0u32 {
+        return .Err("soak_minutes must be at least 1")
+    }
+
+    let h = BenchWin32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0i32, pid)
+    if h == 0u64 {
+        h = BenchWin32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    }
+    if h == 0u64 {
+        return .Err("OpenProcess failed")
+    }
+    defer { let _ = BenchWin32.CloseHandle(h) }
+
+    let logical_cores = get_logical_cores()
+    let duration_ms: u64 = soak_minutes.to_u64() * 60000u64
+    let step_ms: u32 = if soak_interval_ms == 0u32 { 1000u32 } else { soak_interval_ms }
+
+    let mem_buf = Vec.filled<u8>(PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64(), 0u8)
+    let handle_buf = Vec.filled<u8>(4u64, 0u8)
+
+    let t0_proc = match read_proc_times_100ns(h) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let t0_wall = BenchWin32.GetTickCount64()
+    let prev_proc = t0_proc
+    let prev_wall = t0_wall
+
+    // Initial baseline sample
+    write_u32_le(
+        mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+        0u64,
+        PROCESS_MEMORY_COUNTERS_EX_SIZE,
+    )
+    let start_ws: u64 = 0u64
+    let start_priv: u64 = 0u64
+    if BenchWin32.GetProcessMemoryInfo(
+        h,
+        mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+        PROCESS_MEMORY_COUNTERS_EX_SIZE,
+    ) != 0i32 {
+        start_ws = read_u64_le(mem_buf.view_of(), 16u64)
+        start_priv = read_u64_le(mem_buf.view_of(), 72u64)
+    }
+
+    let start_handles: u32 = 0u32
+    if BenchWin32.GetProcessHandleCount(h, mut handle_buf.items.slice_mut(0u64, 4u64)) != 0i32 {
+        start_handles = read_u32_le(handle_buf.view_of(), 0u64)
+    }
+    let start_gdi = BenchWin32.GetGuiResources(h, GR_GDIOBJECTS)
+    let start_user = BenchWin32.GetGuiResources(h, GR_USEROBJECTS)
+    let start_threads = count_threads_for_pid(pid)
+
+    let gpu0 = blood_bench.nvml.query_gpu_for_pid(pid)
+    let gpu_available = gpu0.available
+    let gpu_name = gpu0.name
+    let start_vram_dedicated = gpu0.pid_vram_bytes
+    let start_vram_shared: u64 = 0u64
+
+    let end_ws = start_ws
+    let end_priv = start_priv
+    let peak_priv = start_priv
+    let end_handles = start_handles
+    let end_gdi = start_gdi
+    let end_user = start_user
+    let end_threads = start_threads
+    let peak_cpu_total_x100: u64 = 0u64
+    let samples_taken: u32 = 1u32
+
+    while true {
+        let now_wall = BenchWin32.GetTickCount64()
+        let elapsed = if now_wall >= t0_wall { now_wall - t0_wall } else { 0u64 }
+        if elapsed >= duration_ms {
+            break
+        }
+        let remaining = duration_ms - elapsed
+        let sleep_ms: u32 = if remaining < step_ms.to_u64() { remaining.to_u32() } else { step_ms }
+        if sleep_ms > 0u32 {
+            BenchWin32.Sleep(sleep_ms)
+        }
+
+        write_u32_le(
+            mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+            0u64,
+            PROCESS_MEMORY_COUNTERS_EX_SIZE,
+        )
+        if BenchWin32.GetProcessMemoryInfo(
+            h,
+            mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+            PROCESS_MEMORY_COUNTERS_EX_SIZE,
+        ) != 0i32 {
+            end_ws = read_u64_le(mem_buf.view_of(), 16u64)
+            end_priv = read_u64_le(mem_buf.view_of(), 72u64)
+            if end_priv > peak_priv {
+                peak_priv = end_priv
+            }
+        }
+
+        if BenchWin32.GetProcessHandleCount(h, mut handle_buf.items.slice_mut(0u64, 4u64)) != 0i32 {
+            end_handles = read_u32_le(handle_buf.view_of(), 0u64)
+        }
+        end_gdi = BenchWin32.GetGuiResources(h, GR_GDIOBJECTS)
+        end_user = BenchWin32.GetGuiResources(h, GR_USEROBJECTS)
+        end_threads = count_threads_for_pid(pid)
+
+        let cur_proc = match read_proc_times_100ns(h) {
+            .Some(v) => v
+            .None => prev_proc
+        }
+        let cur_wall = BenchWin32.GetTickCount64()
+        let d_proc = if cur_proc >= prev_proc { cur_proc - prev_proc } else { 0u64 }
+        let d_wall = if cur_wall >= prev_wall { cur_wall - prev_wall } else { 0u64 }
+        let (interval_cpu_total_x100, _) = blood_bench.format.calc_cpu_pct_x100(d_proc, d_wall, logical_cores)
+        if interval_cpu_total_x100 > peak_cpu_total_x100 {
+            peak_cpu_total_x100 = interval_cpu_total_x100
+        }
+        prev_proc = cur_proc
+        prev_wall = cur_wall
+        samples_taken += 1u32
+    }
+
+    let t1_proc = match read_proc_times_100ns(h) {
+        .Some(v) => v
+        .None => prev_proc
+    }
+    let t1_wall = BenchWin32.GetTickCount64()
+    let total_elapsed = if t1_wall >= t0_wall { t1_wall - t0_wall } else { 0u64 }
+    let total_proc = if t1_proc >= t0_proc { t1_proc - t0_proc } else { 0u64 }
+    let (avg_cpu_total_x100, _) = blood_bench.format.calc_cpu_pct_x100(total_proc, total_elapsed, logical_cores)
+
+    let gpu1 = blood_bench.nvml.query_gpu_for_pid(pid)
+    let end_vram_dedicated = gpu1.pid_vram_bytes
+    let end_vram_shared: u64 = 0u64
+
+    .Ok(blood_bench.format.SoakReport {
+        pid: pid,
+        process_name: process_name.clone(),
+        elapsed_ms: total_elapsed,
+        samples_taken: samples_taken,
+        logical_cores: logical_cores,
+        start_private_bytes: start_priv,
+        end_private_bytes: end_priv,
+        peak_private_bytes: peak_priv,
+        start_ws_bytes: start_ws,
+        end_ws_bytes: end_ws,
+        start_handles: start_handles,
+        end_handles: end_handles,
+        start_gdi: start_gdi,
+        end_gdi: end_gdi,
+        start_user: start_user,
+        end_user: end_user,
+        start_threads: start_threads,
+        end_threads: end_threads,
+        start_vram_dedicated_bytes: start_vram_dedicated,
+        end_vram_dedicated_bytes: end_vram_dedicated,
+        start_vram_shared_bytes: start_vram_shared,
+        end_vram_shared_bytes: end_vram_shared,
+        avg_cpu_total_pct_x100: avg_cpu_total_x100,
+        peak_cpu_total_pct_x100: peak_cpu_total_x100,
+        gpu_available: gpu_available,
+        gpu_name: gpu_name,
+    })
+}
