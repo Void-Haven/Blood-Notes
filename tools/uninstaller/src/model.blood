@@ -1,0 +1,364 @@
+/// Core data models, normalization, deduplication, sorting, filtering, and JSON serialization.
+namespace blood_uninstaller
+
+@derive(Copy)
+pub enum AppSource {
+    Reg64,
+    Reg32,
+    Hkcu,
+    Msi,
+    AppX,
+}
+
+pub fn app_source_label(src: AppSource) -> str {
+    match src {
+        .Reg64 => "Reg64",
+        .Reg32 => "Reg32",
+        .Hkcu => "HKCU",
+        .Msi => "MSI",
+        .AppX => "AppX",
+    }
+}
+
+pub fn app_source_rank(src: AppSource) -> u32 {
+    match src {
+        .Reg64 => 1u32,
+        .Reg32 => 2u32,
+        .Hkcu => 3u32,
+        .Msi => 4u32,
+        .AppX => 5u32,
+    }
+}
+
+pub struct InstalledApp {
+    pub id: str
+    pub display_name: str
+    pub display_version: str
+    pub publisher: str
+    pub install_location: str
+    pub uninstall_string: str
+    pub quiet_uninstall_string: str
+    pub registry_key_path: str
+    pub product_code: str
+    pub package_full_name: str
+    pub install_date: str
+    pub estimated_size_kb: u64
+    pub windows_installer: bool
+    pub system_component: bool
+    pub requires_elevation: bool
+    pub source: AppSource
+}
+
+@derive(Copy)
+pub enum LeftoverKind {
+    Directory,
+    File,
+    RegistryKey,
+}
+
+pub fn leftover_kind_label(kind: LeftoverKind) -> str {
+    match kind {
+        .Directory => "Directory",
+        .File => "File",
+        .RegistryKey => "RegistryKey",
+    }
+}
+
+pub struct LeftoverItem {
+    pub kind: LeftoverKind
+    pub path: str
+    pub size_bytes: u64
+    pub requires_elevation: bool
+    pub selected: bool
+    pub blocked_reason: str
+}
+
+pub struct BackupReceipt {
+    pub ok: bool
+    pub registry_path: str
+    pub backup_file_path: str
+    pub bytes_written: u64
+    pub error_message: str
+}
+
+pub struct UninstallResult {
+    pub ok: bool
+    pub elevated: bool
+    pub exit_code: i32
+    pub message: str
+}
+
+@derive(Copy)
+pub struct InventoryCounts {
+    pub total: u64
+    pub reg64: u64
+    pub reg32: u64
+    pub hkcu: u64
+    pub msi: u64
+    pub appx: u64
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn str_contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    ascii_lower(haystack).contains(ascii_lower(needle))
+}
+
+pub fn dedup_key_for_app(app: InstalledApp) -> str {
+    let name_l = ascii_lower(app.display_name.trim())
+    let ver_l = ascii_lower(app.display_version.trim())
+    if !app.product_code.is_empty() {
+        return "msi:${ascii_lower(app.product_code.trim())}"
+    }
+    if !app.package_full_name.is_empty() {
+        return "appx:${ascii_lower(app.package_full_name.trim())}"
+    }
+    "${name_l}|${ver_l}|${app_source_label(app.source)}"
+}
+
+/// Deduplicate and normalize discovered applications using `std.SecureMap` (HashDoS-safe).
+pub fn deduplicate_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp> needs { std.sys.Random } {
+    let seen = std.SecureMap.new<str, u64>() catch { std.sys.IoError { .. } => return apps.clone() }
+    let out = Vec.with_capacity<InstalledApp>(apps.len())
+    for i in 0u64..apps.len() {
+        let app = apps[i].clone()
+        let name = app.display_name.trim()
+        if name.is_empty() {
+            continue
+        }
+        let key = dedup_key_for_app(app)
+        if seen.contains(key.clone()) {
+            continue
+        }
+        seen.insert(move key, out.len())
+        out.push(move app)
+    }
+    out
+}
+
+pub fn compute_counts(apps: Vec<InstalledApp>) -> InventoryCounts {
+    let c = InventoryCounts {
+        total: apps.len(),
+        reg64: 0u64,
+        reg32: 0u64,
+        hkcu: 0u64,
+        msi: 0u64,
+        appx: 0u64,
+    }
+    for i in 0u64..apps.len() {
+        match apps[i].source {
+            .Reg64 => { c.reg64 += 1u64 },
+            .Reg32 => { c.reg32 += 1u64 },
+            .Hkcu => { c.hkcu += 1u64 },
+            .Msi => { c.msi += 1u64 },
+            .AppX => { c.appx += 1u64 },
+        }
+    }
+    c
+}
+
+pub fn filter_apps(apps: Vec<InstalledApp>, query: str, include_system: bool) -> Vec<InstalledApp> {
+    let q = query.trim()
+    let out = Vec.new<InstalledApp>()
+    for i in 0u64..apps.len() {
+        let app = apps[i].clone()
+        if !include_system && app.system_component {
+            continue
+        }
+        if !q.is_empty() {
+            let m_name = str_contains_ci(app.display_name, q)
+            let m_pub = str_contains_ci(app.publisher, q)
+            let m_src = str_contains_ci(app_source_label(app.source), q)
+            if !m_name && !m_pub && !m_src {
+                continue
+            }
+        }
+        out.push(move app)
+    }
+    out
+}
+
+@derive(Copy)
+pub enum SortColumn {
+    Name,
+    Version,
+    Publisher,
+    Source,
+    Size,
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let al = ascii_lower(a)
+    let bl = ascii_lower(b)
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn sort_apps(mut apps: Vec<InstalledApp>, col: SortColumn, ascending: bool) {
+    apps.sort_by { a, b =>
+        let ord = match col {
+            .Name => cmp_str_ci(a.display_name, b.display_name),
+            .Version => cmp_str_ci(a.display_version, b.display_version),
+            .Publisher => cmp_str_ci(a.publisher, b.publisher),
+            .Source => {
+                let ra = app_source_rank(a.source)
+                let rb = app_source_rank(b.source)
+                if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater } else { Ordering.Equal }
+            },
+            .Size => {
+                if a.estimated_size_kb < b.estimated_size_kb {
+                    Ordering.Less
+                } else if a.estimated_size_kb > b.estimated_size_kb {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            },
+        }
+        if ascending {
+            ord
+        } else {
+            match ord {
+                .Less => .Greater,
+                .Greater => .Less,
+                .Equal => .Equal,
+            }
+        }
+    }
+}
+
+pub fn format_size_kb(kb: u64) -> str {
+    if kb == 0u64 {
+        return "-"
+    }
+    if kb < 1024u64 {
+        return "${kb} KB"
+    }
+    let mb_x10 = (kb * 10u64) / 1024u64
+    let whole = mb_x10 / 10u64
+    let frac = mb_x10 % 10u64
+    if whole >= 1024u64 {
+        let gb_x10 = (kb * 10u64) / (1024u64 * 1024u64)
+        let g_whole = gb_x10 / 10u64
+        let g_frac = gb_x10 % 10u64
+        return "${g_whole}.${g_frac} GB"
+    }
+    "${whole}.${frac} MB"
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hex = std.bytes.of_str("0123456789abcdef")
+            out.push_byte(hex[((b >> 4) & 0x0Fu8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8) // '"'
+}
+
+pub fn serialize_inventory_json(apps: Vec<InstalledApp>) -> str {
+    let counts = compute_counts(apps)
+    let out = std.bytes.Bytes.with_capacity(apps.len() * 256u64 + 256u64)
+    out.push_str("{\n")
+    out.push_str("  \"tool\": \"blood-uninstaller\",\n")
+    out.push_str("  \"version\": \"0.1.0\",\n")
+    out.push_str("  \"counts\": {\n")
+    out.push_str("    \"total\": ")
+    out.push_u64(counts.total)
+    out.push_str(",\n    \"reg64\": ")
+    out.push_u64(counts.reg64)
+    out.push_str(",\n    \"reg32\": ")
+    out.push_u64(counts.reg32)
+    out.push_str(",\n    \"hkcu\": ")
+    out.push_u64(counts.hkcu)
+    out.push_str(",\n    \"msi\": ")
+    out.push_u64(counts.msi)
+    out.push_str(",\n    \"appx\": ")
+    out.push_u64(counts.appx)
+    out.push_str("\n  },\n")
+    out.push_str("  \"apps\": [\n")
+    for i in 0u64..apps.len() {
+        let a = apps[i].clone()
+        out.push_str("    {\n")
+        out.push_str("      \"id\": ")
+        push_json_escaped(mut out, a.id)
+        out.push_str(",\n      \"display_name\": ")
+        push_json_escaped(mut out, a.display_name)
+        out.push_str(",\n      \"display_version\": ")
+        push_json_escaped(mut out, a.display_version)
+        out.push_str(",\n      \"publisher\": ")
+        push_json_escaped(mut out, a.publisher)
+        out.push_str(",\n      \"source\": ")
+        push_json_escaped(mut out, app_source_label(a.source))
+        out.push_str(",\n      \"install_location\": ")
+        push_json_escaped(mut out, a.install_location)
+        out.push_str(",\n      \"uninstall_string\": ")
+        push_json_escaped(mut out, a.uninstall_string)
+        out.push_str(",\n      \"quiet_uninstall_string\": ")
+        push_json_escaped(mut out, a.quiet_uninstall_string)
+        out.push_str(",\n      \"registry_key_path\": ")
+        push_json_escaped(mut out, a.registry_key_path)
+        out.push_str(",\n      \"product_code\": ")
+        push_json_escaped(mut out, a.product_code)
+        out.push_str(",\n      \"package_full_name\": ")
+        push_json_escaped(mut out, a.package_full_name)
+        out.push_str(",\n      \"install_date\": ")
+        push_json_escaped(mut out, a.install_date)
+        out.push_str(",\n      \"estimated_size_kb\": ")
+        out.push_u64(a.estimated_size_kb)
+        out.push_str(",\n      \"windows_installer\": ")
+        out.push_str(if a.windows_installer { "true" } else { "false" })
+        out.push_str(",\n      \"system_component\": ")
+        out.push_str(if a.system_component { "true" } else { "false" })
+        out.push_str(",\n      \"requires_elevation\": ")
+        out.push_str(if a.requires_elevation { "true" } else { "false" })
+        out.push_str("\n    }")
+        if i + 1u64 < apps.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    out.push_str("  ]\n}\n")
+    out.to_str() ?? "{}"
+}

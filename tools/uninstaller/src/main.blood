@@ -1,0 +1,100 @@
+/// CLI entry point (`--json`, `--help`, `--version`, `--backup-dir <dir>`) and GUI launcher.
+namespace blood_uninstaller
+
+pub struct CliOptions {
+    pub show_help: bool
+    pub show_version: bool
+    pub json_mode: bool
+    pub backup_dir: str
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliOptions {
+    let opts = CliOptions {
+        show_help: false,
+        show_version: false,
+        json_mode: false,
+        backup_dir: "",
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+        } else if a == "--version" || a == "-V" {
+            opts.show_version = true
+        } else if a == "--json" {
+            opts.json_mode = true
+        } else if a == "--backup-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            opts.backup_dir = args[i].clone()
+        }
+        i += 1u64
+    }
+    opts
+}
+
+pub fn help_text() -> str {
+    "blood-uninstaller 0.1.0 — Standalone Pure-Blood Windows Uninstaller\n\nUSAGE:\n  blood-uninstaller [OPTIONS]\n\nOPTIONS:\n  --json               Emit read-only JSON inventory of installed apps (Reg64/Reg32/HKCU/MSI/AppX) and exit 0\n  --backup-dir <DIR>   Override directory for automatic fail-closed .reg backups\n  -V, --version        Print version and exit 0\n  -h, --help           Print this help message and exit 0\n"
+}
+
+pub fn collect_all_installed_apps() -> Vec<InstalledApp> needs {
+    std.Unsafe,
+    std.sys.Random,
+    UninstWinApi,
+    UninstMsiApi,
+    WinRtApi,
+    ComVtbl,
+    AppXWinRtVtbl,
+} {
+    let combined = Vec.new<InstalledApp>()
+    let reg_apps = discover_registry_apps()
+    for i in 0u64..reg_apps.len() {
+        combined.push(reg_apps[i].clone())
+    }
+    let msi_apps = discover_msi_apps()
+    for i in 0u64..msi_apps.len() {
+        combined.push(msi_apps[i].clone())
+    }
+    let appx_apps = discover_appx_apps()
+    for i in 0u64..appx_apps.len() {
+        combined.push(appx_apps[i].clone())
+    }
+    let deduped = deduplicate_apps(combined)
+    sort_apps(mut deduped, .Name, true)
+    deduped
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+    provide {
+        std.sys.Host,
+        Win32Ui,
+        WinRtApi,
+        ComVtbl,
+        RecycleBinWin,
+        UninstWinApi,
+        UninstMsiApi,
+        AppXWinRtVtbl,
+        UiWndProcSym,
+        UiMsgBoxApi,
+    } {
+        let args = std.os.args()
+        let opts = parse_cli_args(args)
+        if opts.show_help {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(help_text()).view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if opts.show_version {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str("blood-uninstaller 0.1.0\n").view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if opts.json_mode {
+            let apps = collect_all_installed_apps()
+            let json = serialize_inventory_json(apps)
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(json).view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        run_gui(opts.backup_dir)
+    }
+    }
+}

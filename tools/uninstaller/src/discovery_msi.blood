@@ -1,0 +1,162 @@
+/// Windows Installer (MSI) product discovery and removal via Msi.dll.
+namespace blood_uninstaller
+
+priv fn alloc_msi_u16(len: u64) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(len)
+    for _ in 0u64..len {
+        v.push(0u16)
+    }
+    v
+}
+
+priv fn query_msi_property(product_code_w: [u16], context: u32, prop_name: str) -> str needs { UninstMsiApi } {
+    let prop_w = to_utf16_z(prop_name)
+    let val_buf = alloc_msi_u16(512u64)
+    let val_len: u32 = 511u32
+    let rc = UninstMsiApi.MsiGetProductInfoExW(
+        product_code_w,
+        0u64,
+        context,
+        prop_w.view_of(),
+        mut val_buf.view_of_mut(),
+        mut val_len,
+    )
+    if rc == ERROR_MORE_DATA.to_u32() && val_len > 0u32 && val_len <= 65536u32 {
+        let retry_cap = val_len + 2u32
+        let big = alloc_msi_u16(retry_cap.to_u64())
+        val_len = retry_cap - 1u32
+        rc = UninstMsiApi.MsiGetProductInfoExW(
+            product_code_w,
+            0u64,
+            context,
+            prop_w.view_of(),
+            mut big.view_of_mut(),
+            mut val_len,
+        )
+        keep_u16(prop_w)
+        if rc != ERROR_SUCCESS.to_u32() {
+            keep_u16(big)
+            return ""
+        }
+        let s = utf16_slice_to_utf8(big.view_of(), val_len.to_u64())
+        keep_u16(big)
+        return s.trim()
+    }
+    keep_u16(prop_w)
+    if rc != ERROR_SUCCESS.to_u32() {
+        keep_u16(val_buf)
+        return ""
+    }
+    let s = utf16_slice_to_utf8(val_buf.view_of(), val_len.to_u64())
+    keep_u16(val_buf)
+    s.trim()
+}
+
+/// Discover installed MSI products across all install contexts.
+pub fn discover_msi_apps() -> Vec<InstalledApp> needs { UninstMsiApi } {
+    let out = Vec.new<InstalledApp>()
+    let code_buf = alloc_msi_u16(64u64)
+    let idx: u32 = 0u32
+
+    while idx < 20000u32 {
+        let installed_ctx: u32 = 0u32
+        let rc = UninstMsiApi.MsiEnumProductsExW(
+            0u64,
+            0u64,
+            MSIINSTALLCONTEXT_ALL,
+            idx,
+            mut code_buf.view_of_mut(),
+            mut installed_ctx,
+            0u64,
+            0u64,
+        )
+        idx += 1u32
+        if rc == ERROR_NO_MORE_ITEMS.to_u32() {
+            break
+        }
+        if rc != ERROR_SUCCESS.to_u32() {
+            break
+        }
+
+        let product_code = utf16_slice_to_utf8(code_buf.view_of(), 40u64)
+        if product_code.is_empty() {
+            continue
+        }
+
+        let display_name = query_msi_property(code_buf.view_of(), installed_ctx, "InstalledProductName")
+        if display_name.is_empty() {
+            continue
+        }
+        let display_version = query_msi_property(code_buf.view_of(), installed_ctx, "VersionString")
+        let publisher = query_msi_property(code_buf.view_of(), installed_ctx, "Publisher")
+        let install_location = query_msi_property(code_buf.view_of(), installed_ctx, "InstallLocation")
+        let install_date = query_msi_property(code_buf.view_of(), installed_ctx, "InstallDate")
+        let requires_elevation = (installed_ctx & MSIINSTALLCONTEXT_MACHINE) != 0u32
+
+        let id = "msi:${product_code}"
+        let uninstall_string = "MsiExec.exe /X${product_code}"
+        let quiet_uninstall_string = "MsiExec.exe /X${product_code} /qn REBOOT=ReallySuppress"
+
+        out.push(InstalledApp {
+            id: move id,
+            display_name: move display_name,
+            display_version: move display_version,
+            publisher: move publisher,
+            install_location: move install_location,
+            uninstall_string: move uninstall_string,
+            quiet_uninstall_string: move quiet_uninstall_string,
+            registry_key_path: "",
+            product_code: move product_code,
+            package_full_name: "",
+            install_date: move install_date,
+            estimated_size_kb: 0u64,
+            windows_installer: true,
+            system_component: false,
+            requires_elevation: requires_elevation,
+            source: .Msi,
+        })
+    }
+
+    keep_u16(code_buf)
+    out
+}
+
+/// Uninstall an MSI product by product code using `MsiConfigureProductExW`.
+pub fn uninstall_msi_product(product_code: str, quiet: bool) -> UninstallResult needs { UninstMsiApi } {
+    let trimmed = product_code.trim()
+    if trimmed.is_empty() {
+        return UninstallResult {
+            ok: false,
+            elevated: false,
+            exit_code: -1i32,
+            message: "MSI product code is empty.",
+        }
+    }
+
+    let code_w = to_utf16_z(trimmed)
+    let cmd_line = if quiet { "REBOOT=ReallySuppress /qn" } else { "" }
+    let cmd_w = to_utf16_z(cmd_line)
+
+    let rc = UninstMsiApi.MsiConfigureProductExW(
+        code_w.view_of(),
+        INSTALLLEVEL_DEFAULT,
+        INSTALLSTATE_ABSENT,
+        cmd_w.view_of(),
+    )
+
+    keep_u16(code_w)
+    keep_u16(cmd_w)
+
+    let ok = rc == ERROR_SUCCESS.to_u32()
+    let message = if ok {
+        "MSI uninstall succeeded for ${trimmed}."
+    } else {
+        "MsiConfigureProductExW failed for ${trimmed} with error code ${rc}."
+    }
+    UninstallResult {
+        ok: ok,
+        elevated: false,
+        exit_code: rc.to_i32(),
+        message: move message,
+    }
+}

@@ -1,0 +1,190 @@
+/// Comprehensive unit & behavioral tests for Blood Uninstaller.
+/// STRICTLY uses throwaway temp directories and synthetic/disposable fixtures.
+/// NEVER uninstalls or mutates any real installed program or system registry key.
+namespace blood_uninstaller
+
+priv fn make_sample_app(name: str, ver: str, pub_name: str, src: AppSource, size_kb: u64, sys: bool) -> InstalledApp {
+    InstalledApp {
+        id: "test:${name}",
+        display_name: name.clone(),
+        display_version: ver.clone(),
+        publisher: pub_name.clone(),
+        install_location: "",
+        uninstall_string: "",
+        quiet_uninstall_string: "",
+        registry_key_path: "",
+        product_code: "",
+        package_full_name: "",
+        install_date: "20261231",
+        estimated_size_kb: size_kb,
+        windows_installer: false,
+        system_component: sys,
+        requires_elevation: false,
+        source: src,
+    }
+}
+
+test "dedup and counts secure map" {
+    provide { std.sys.Host } {
+    let apps = Vec.new<InstalledApp>()
+    apps.push(make_sample_app("Alpha App", "1.0.0", "Acme", .Reg64, 2048u64, false))
+    apps.push(make_sample_app("Alpha App", "1.0.0", "Acme", .Reg64, 2048u64, false)) // duplicate
+    apps.push(make_sample_app("Beta Tool", "2.1.0", "Contoso", .Reg32, 512u64, false))
+    apps.push(make_sample_app("User Utility", "0.9", "Indie", .Hkcu, 128u64, false))
+    apps.push(make_sample_app("   ", "1.0", "Empty", .Hkcu, 0u64, false)) // blank name filtered
+
+    let msi = make_sample_app("Gamma MSI", "3.0", "Acme", .Msi, 4096u64, false)
+    msi.product_code = "{11111111-2222-3333-4444-555555555555}"
+    apps.push(msi.clone())
+    apps.push(msi) // duplicate MSI product code
+
+    let appx = make_sample_app("Delta Store", "4.0", "StorePub", .AppX, 1024u64, false)
+    appx.package_full_name = "Delta.Store_4.0_x64__abc"
+    apps.push(appx)
+
+    let deduped = deduplicate_apps(apps)
+    assert(deduped.len() == 5u64)
+    let counts = compute_counts(deduped)
+    assert(counts.total == 5u64)
+    assert(counts.reg64 == 1u64)
+    assert(counts.reg32 == 1u64)
+    assert(counts.hkcu == 1u64)
+    assert(counts.msi == 1u64)
+    assert(counts.appx == 1u64)
+
+    let json = serialize_inventory_json(deduped)
+    assert(json.contains("\"tool\": \"blood-uninstaller\""))
+    assert(json.contains("\"total\": 5"))
+    assert(json.contains("\"display_name\": \"Alpha App\""))
+    assert(json.contains("\"source\": \"AppX\""))
+    }
+}
+
+test "filter and sort apps" {
+    let apps = Vec.new<InstalledApp>()
+    apps.push(make_sample_app("Zeta", "1.0", "Acme", .Reg64, 100u64, false))
+    apps.push(make_sample_app("Alpha", "2.0", "BetaCorp", .Hkcu, 5000u64, false))
+    apps.push(make_sample_app("HiddenSys", "1.0", "OS", .Reg64, 999u64, true))
+
+    let visible = filter_apps(apps, "", false)
+    assert(visible.len() == 2u64)
+    sort_apps(mut visible, .Name, true)
+    assert(visible[0].display_name == "Alpha")
+    assert(visible[1].display_name == "Zeta")
+
+    sort_apps(mut visible, .Size, false)
+    assert(visible[0].display_name == "Alpha")
+    assert(visible[1].display_name == "Zeta")
+
+    let matched = filter_apps(apps, "betacorp", false)
+    assert(matched.len() == 1u64)
+    assert(matched[0].display_name == "Alpha")
+}
+
+test "hard safety path deny list" {
+    // OS & shared roots MUST be blocked
+    assert(check_path_deny_list("C:\\").is_some())
+    assert(check_path_deny_list("C:\\Windows").is_some())
+    assert(check_path_deny_list("C:\\Windows\\System32").is_some())
+    assert(check_path_deny_list("C:\\Windows\\SysWOW64\\cmd.exe").is_some())
+    assert(check_path_deny_list("C:\\Program Files").is_some())
+    assert(check_path_deny_list("C:\\Program Files (x86)").is_some())
+    assert(check_path_deny_list("C:\\ProgramData").is_some())
+    assert(check_path_deny_list("C:\\Users").is_some())
+    assert(check_path_deny_list("C:\\Users\\TestUser").is_some())
+    assert(check_path_deny_list("C:\\Users\\TestUser\\AppData").is_some())
+    assert(check_path_deny_list("C:\\Users\\TestUser\\AppData\\Local").is_some())
+    assert(check_path_deny_list("C:\\Users\\TestUser\\AppData\\Roaming").is_some())
+    assert(check_path_deny_list("C:\\Users\\TestUser\\AppData\\Local\\Temp").is_some())
+
+    // Traversal, UNC, relative, wildcard MUST be blocked
+    assert(check_path_deny_list("C:\\Program Files\\MyApp\\..\\Windows").is_some())
+    assert(check_path_deny_list("\\\\server\\share\\app").is_some())
+    assert(check_path_deny_list("relative\\path").is_some())
+    assert(check_path_deny_list("C:\\Temp\\foo*").is_some())
+
+    // Scoped app-specific subdir MUST be allowed
+    assert(check_path_deny_list("C:\\Users\\TestUser\\AppData\\Local\\SyntheticFixtureApp").is_none())
+    assert(check_path_deny_list("C:\\Program Files\\SyntheticFixtureApp").is_none())
+}
+
+test "hard safety registry deny list" {
+    // Root hives & OS subtrees MUST be blocked
+    assert(check_registry_key_deny_list("HKLM").is_some())
+    assert(check_registry_key_deny_list("HKCU").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SYSTEM").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SYSTEM\\CurrentControlSet").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SAM").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SECURITY").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SOFTWARE").is_some())
+    assert(check_registry_key_deny_list("HKCU\\SOFTWARE").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SOFTWARE\\Microsoft\\Windows").is_some())
+    assert(check_registry_key_deny_list("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall").is_some())
+    assert(check_registry_key_deny_list("HKCU\\Software\\Test\\..\\Windows").is_some())
+
+    // App-specific leaf keys MUST be allowed
+    assert(check_registry_key_deny_list("HKCU\\Software\\Acme\\SyntheticFixtureApp").is_none())
+    assert(check_registry_key_deny_list("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SyntheticFixtureApp").is_none())
+}
+
+test "reg v5 formatting and synthetic backup roundtrip" {
+    provide { std.sys.Host, UninstWinApi } {
+        let tmp = std.r#test.TempDir.with_prefix("blood_uninst_bak_")?
+        let backup_dir = tmp.path()
+
+        let vals = Vec.new<(str, u32, Vec<u8>)>()
+        // REG_DWORD = 42
+        let dw = Vec.new<u8>()
+        dw.push(42u8)
+        dw.push(0u8)
+        dw.push(0u8)
+        dw.push(0u8)
+        vals.push(("EstimatedSize", REG_DWORD, move dw))
+
+        // REG_SZ = "SyntheticApp" in UTF-16LE
+        let sz_u16 = to_utf16_z("SyntheticApp")
+        let sz_bytes = Vec.with_capacity<u8>(sz_u16.len() * 2u64)
+        for i in 0u64..sz_u16.len() {
+            let u = sz_u16[i]
+            sz_bytes.push((u & 0xFFu16).to_u8())
+            sz_bytes.push(((u >> 8) & 0xFFu16).to_u8())
+        }
+        vals.push(("DisplayName", REG_SZ, move sz_bytes))
+
+        let receipt = export_synthetic_reg_file(
+            "HKCU\\Software\\Acme\\SyntheticFixtureApp",
+            vals,
+            backup_dir,
+        )
+        let exists = std.sys.Fs.exists(receipt.backup_file_path) catch { std.sys.IoError { .. } => false }
+        let content = std.sys.Fs.read_text(receipt.backup_file_path) catch { std.sys.IoError { .. } => "IO_ERROR", std.Malformed { .. } => "MALFORMED_UTF8" }
+        std.r#test.TempDir.close(move tmp)?
+        assert(receipt.ok)
+        assert(receipt.bytes_written > 0u64)
+        assert(exists)
+        assert(content.starts_with("Windows Registry Editor Version 5.00"))
+        assert(content.contains("[HKEY_CURRENT_USER\\Software\\Acme\\SyntheticFixtureApp]"))
+        assert(content.contains("\"EstimatedSize\"=dword:0000002a"))
+        assert(content.contains("\"DisplayName\"=\"SyntheticApp\""))
+    }
+}
+
+test "split command line and cli args" {
+    let (exe1, arg1) = split_command_line("\"C:\\Program Files\\App\\unins000.exe\" /SILENT /NORESTART")
+    assert(exe1 == "C:\\Program Files\\App\\unins000.exe")
+    assert(arg1 == "/SILENT /NORESTART")
+
+    let (exe2, arg2) = split_command_line("msiexec.exe /X{11111111-2222-3333-4444-555555555555}")
+    assert(exe2 == "msiexec.exe")
+    assert(arg2 == "/X{11111111-2222-3333-4444-555555555555}")
+
+    let args = Vec.new<str>()
+    args.push("--json")
+    args.push("--backup-dir")
+    args.push("C:\\Temp\\bak")
+    let opts = parse_cli_args(args)
+    assert(opts.json_mode)
+    assert(!opts.show_help)
+    assert(!opts.show_version)
+    assert(opts.backup_dir == "C:\\Temp\\bak")
+}

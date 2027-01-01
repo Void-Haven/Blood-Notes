@@ -1,0 +1,415 @@
+/// Clean owner-drawn Win32 UI for Blood Uninstaller using `blood_win_ui_http`.
+/// Hazard Guard #1: WndProc uses `@export` + `@c_symbol` + `CFn.raw()` (never `com_callback_alloc_from_exports`).
+/// Hazard Guard #2: No `@indirect` extern services are used in `@export` callbacks.
+/// Hazard Guard #3 (#7593): Defensive null/bounds checks on all callback inputs.
+namespace blood_uninstaller
+
+priv const ID_SEARCH_EDIT: u64       = 101u64
+priv const ID_APP_LIST: u64          = 102u64
+priv const ID_DETAILS_EDIT: u64      = 103u64
+priv const ID_LEFTOVER_LIST: u64     = 104u64
+priv const ID_BTN_REFRESH: u64       = 201u64
+priv const ID_BTN_UNINSTALL: u64     = 202u64
+priv const ID_BTN_SCAN_LEFT: u64     = 203u64
+priv const ID_BTN_REMOVE_LEFT: u64   = 204u64
+priv const ID_BTN_SORT_NAME: u64     = 205u64
+priv const ID_BTN_SORT_SIZE: u64     = 206u64
+
+priv const LB_ADDSTRING: u32         = 0x0180u32
+priv const LB_RESETCONTENT: u32      = 0x0184u32
+priv const LB_GETCURSEL: u32         = 0x0188u32
+priv const LBS_NOTIFY: u32           = 0x0001u32
+priv const LBN_SELCHANGE: u32        = 1u32
+priv const LBN_DBLCLK: u32           = 2u32
+priv const EN_CHANGE: u32            = 0x0300u32
+priv const MB_YESNO: u32             = 0x00000004u32
+priv const MB_ICONWARNING: u32       = 0x00000030u32
+priv const MB_ICONINFORMATION: u32   = 0x00000040u32
+priv const IDYES: i32                = 6i32
+
+extern service UiWndProcSym {
+    @c_symbol("uninstaller_wnd_proc")
+    fn get_wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+pub extern service UiMsgBoxApi {
+    fn MessageBoxW(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], utype: u32) -> i32 = "MessageBoxW"
+}
+
+@export("uninstaller_wnd_proc")
+pub fn uninstaller_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { Win32Ui, std.Unsafe } {
+    if hwnd == 0u64 {
+        return 0i64
+    }
+    if msg == WM_DESTROY {
+        Win32Ui.PostQuitMessage(0i32)
+        return 0i64
+    }
+    if msg == WM_ERASEBKGND {
+        let hdc = wparam
+        if hdc != 0u64 {
+            let rc = RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+            if Win32Ui.GetClientRect(hwnd, mut rc) != 0i32 {
+                let pal = default_dark_palette()
+                let br = Win32Ui.CreateSolidBrush(pal.bg)
+                let _ = Win32Ui.FillRect(hdc, rc, br)
+                let _ = Win32Ui.DeleteObject(br)
+                return 1i64
+            }
+        }
+        return 0i64
+    }
+    if msg == WM_DRAWITEM {
+        if lparam != 0i64 {
+            let dis = std.ffi.Ptr.read<DRAWITEMSTRUCT>(
+                std.ffi.Ptr.from_raw<DRAWITEMSTRUCT>(lparam.to_u64()),
+            )
+            let pal = default_dark_palette()
+            let is_danger = dis.CtlID.to_u64() == ID_BTN_UNINSTALL || dis.CtlID.to_u64() == ID_BTN_REMOVE_LEFT
+            let fill = if is_danger { COL_DANGER } else { pal.btn_fill }
+            let border = if is_danger { COL_DANGER } else { pal.btn_border }
+            draw_solid_button_with_palette(dis, fill, border, pal.text, pal.bg, pal)
+            return 1i64
+        }
+        return 0i64
+    }
+    Win32Ui.DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn format_app_row(app: InstalledApp) -> str {
+    let ver = if app.display_version.is_empty() { "-" } else { app.display_version.clone() }
+    let pub_s = if app.publisher.is_empty() { "-" } else { app.publisher.clone() }
+    let src = app_source_label(app.source)
+    let sz = format_size_kb(app.estimated_size_kb)
+    "${app.display_name}  |  ${ver}  |  ${pub_s}  |  [${src}]  |  ${sz}"
+}
+
+pub fn format_app_details(app: InstalledApp) -> str {
+    let elev = if app.requires_elevation { "Yes (UAC on action)" } else { "No (User scope)" }
+    let sys = if app.system_component { "Yes (Protected)" } else { "No" }
+    "Name: ${app.display_name}\r\nVersion: ${app.display_version}\r\nPublisher: ${app.publisher}\r\nSource: ${app_source_label(app.source)}\r\nSize: ${format_size_kb(app.estimated_size_kb)}\r\nInstall Date: ${app.install_date}\r\nInstall Location: ${app.install_location}\r\nRegistry Key: ${app.registry_key_path}\r\nProduct Code: ${app.product_code}\r\nPackage Full Name: ${app.package_full_name}\r\nUninstall Command: ${app.uninstall_string}\r\nElevation Required: ${elev}\r\nSystem Component: ${sys}"
+}
+
+pub fn format_leftover_row(item: LeftoverItem) -> str {
+    let mark = if item.selected { "[x]" } else { "[ ]" }
+    let kind = leftover_kind_label(item.kind)
+    let elev = if item.requires_elevation { " [Admin]" } else { "" }
+    "${mark} (${kind})${elev} ${item.path}"
+}
+
+priv fn confirm_modal(hwnd: u64, title: str, body: str) -> bool needs { UiMsgBoxApi } {
+    let t = to_utf16_z(title)
+    let b = to_utf16_z(body)
+    let res = UiMsgBoxApi.MessageBoxW(hwnd, b.view_of(), t.view_of(), MB_YESNO | MB_ICONWARNING)
+    keep_u16(t)
+    keep_u16(b)
+    res == IDYES
+}
+
+priv fn info_modal(hwnd: u64, title: str, body: str) needs { UiMsgBoxApi } {
+    let t = to_utf16_z(title)
+    let b = to_utf16_z(body)
+    let _ = UiMsgBoxApi.MessageBoxW(hwnd, b.view_of(), t.view_of(), MB_ICONINFORMATION)
+    keep_u16(t)
+    keep_u16(b)
+}
+
+priv fn populate_listbox(hwnd_lb: u64, rows: Vec<str>) needs { Win32Ui } {
+    let _ = Win32Ui.SendMessageW(hwnd_lb, LB_RESETCONTENT, 0u64, 0i64)
+    for i in 0u64..rows.len() {
+        let w = to_utf16_z(rows[i].clone())
+        let _ = Win32Ui.SendMessageW(
+            hwnd_lb,
+            LB_ADDSTRING,
+            0u64,
+            Win32Ui.slice_addr_u16(w.view_of(), 0i32, 0u64).to_i64(),
+        )
+        keep_u16(w)
+    }
+}
+
+pub fn run_gui(backup_dir_override: str) -> u8 needs {
+    std.Unsafe,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    Win32Ui,
+    WinRtApi,
+    ComVtbl,
+    RecycleBinWin,
+    UninstWinApi,
+    UninstMsiApi,
+    AppXWinRtVtbl,
+    UiWndProcSym,
+    UiMsgBoxApi,
+} {
+    let _ = Win32Ui.SetProcessDpiAwarenessContext(
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    )
+    let hinst = Win32Ui.GetModuleHandleW(0u64)
+    let cls_name = to_utf16_z("BloodUninstallerMainWnd")
+    let wnd_title = to_utf16_z("Blood Uninstaller — Standalone Pure-Blood System Tool")
+    let wc = WNDCLASSEXW {
+        cbSize: 80u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: UiWndProcSym.get_wnd_proc().raw(),
+        cbClsExtra: 0i32,
+        cbWndExtra: 0i32,
+        hInstance: hinst,
+        hIcon: 0u64,
+        hCursor: Win32Ui.LoadCursorW(0u64, 32512u64),
+        hbrBackground: 0u64,
+        lpszMenuName: 0u64,
+        lpszClassName: Win32Ui.slice_addr_u16(cls_name.view_of(), 0i32, 0u64),
+        hIconSm: 0u64,
+    }
+    let _ = Win32Ui.RegisterClassExW(wc)
+
+    let hwnd = Win32Ui.CreateWindowExW(
+        0u32,
+        cls_name.view_of(),
+        wnd_title.view_of(),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        120i32,
+        80i32,
+        1120i32,
+        740i32,
+        0u64,
+        0u64,
+        hinst,
+        0u64,
+    )
+    keep_u16(cls_name)
+    keep_u16(wnd_title)
+    if hwnd == 0u64 {
+        return 1u8
+    }
+    enable_dark_titlebar(hwnd)
+
+    let edit_cls = to_utf16_z("EDIT")
+    let lb_cls = to_utf16_z("LISTBOX")
+    let btn_cls = to_utf16_z("BUTTON")
+    let empty_w = to_utf16_z("")
+    let lbl_refresh = to_utf16_z("Refresh")
+    let lbl_sort_name = to_utf16_z("Sort: Name")
+    let lbl_sort_size = to_utf16_z("Sort: Size")
+    let lbl_uninstall = to_utf16_z("Uninstall")
+    let lbl_scan_left = to_utf16_z("Scan Leftovers")
+    let lbl_rem_left = to_utf16_z("Backup & Remove Checked")
+
+    let child_vis = WS_CHILD | WS_VISIBLE
+    let _hwnd_search = Win32Ui.CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        edit_cls.view_of(),
+        empty_w.view_of(),
+        child_vis | ES_AUTOHSCROLL,
+        16i32, 16i32, 420i32, 30i32,
+        hwnd, ID_SEARCH_EDIT, hinst, 0u64,
+    )
+    let _b_ref = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_refresh.view_of(),
+        child_vis | BS_OWNERDRAW,
+        450i32, 16i32, 100i32, 30i32,
+        hwnd, ID_BTN_REFRESH, hinst, 0u64,
+    )
+    let _b_sn = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_sort_name.view_of(),
+        child_vis | BS_OWNERDRAW,
+        560i32, 16i32, 110i32, 30i32,
+        hwnd, ID_BTN_SORT_NAME, hinst, 0u64,
+    )
+    let _b_ss = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_sort_size.view_of(),
+        child_vis | BS_OWNERDRAW,
+        680i32, 16i32, 110i32, 30i32,
+        hwnd, ID_BTN_SORT_SIZE, hinst, 0u64,
+    )
+    let hwnd_apps = Win32Ui.CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        lb_cls.view_of(),
+        empty_w.view_of(),
+        child_vis | WS_VSCROLL | LBS_NOTIFY,
+        16i32, 58i32, 1070i32, 320i32,
+        hwnd, ID_APP_LIST, hinst, 0u64,
+    )
+    let hwnd_details = Win32Ui.CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        edit_cls.view_of(),
+        empty_w.view_of(),
+        child_vis | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+        16i32, 390i32, 520i32, 230i32,
+        hwnd, ID_DETAILS_EDIT, hinst, 0u64,
+    )
+    let hwnd_leftovers = Win32Ui.CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        lb_cls.view_of(),
+        empty_w.view_of(),
+        child_vis | WS_VSCROLL | LBS_NOTIFY,
+        550i32, 390i32, 536i32, 230i32,
+        hwnd, ID_LEFTOVER_LIST, hinst, 0u64,
+    )
+    let _b_un = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_uninstall.view_of(),
+        child_vis | BS_OWNERDRAW,
+        16i32, 636i32, 140i32, 34i32,
+        hwnd, ID_BTN_UNINSTALL, hinst, 0u64,
+    )
+    let _b_sc = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_scan_left.view_of(),
+        child_vis | BS_OWNERDRAW,
+        170i32, 636i32, 160i32, 34i32,
+        hwnd, ID_BTN_SCAN_LEFT, hinst, 0u64,
+    )
+    let _b_rm = Win32Ui.CreateWindowExW(
+        0u32, btn_cls.view_of(), lbl_rem_left.view_of(),
+        child_vis | BS_OWNERDRAW,
+        550i32, 636i32, 220i32, 34i32,
+        hwnd, ID_BTN_REMOVE_LEFT, hinst, 0u64,
+    )
+
+    keep_u16(edit_cls)
+    keep_u16(lb_cls)
+    keep_u16(btn_cls)
+    keep_u16(empty_w)
+    keep_u16(lbl_refresh)
+    keep_u16(lbl_sort_name)
+    keep_u16(lbl_sort_size)
+    keep_u16(lbl_uninstall)
+    keep_u16(lbl_scan_left)
+    keep_u16(lbl_rem_left)
+
+    // Initial 3-source discovery
+    let all_apps = collect_all_installed_apps()
+    let shown_apps = filter_apps(all_apps, "", false)
+    sort_apps(mut shown_apps, .Name, true)
+    let rows = Vec.with_capacity<str>(shown_apps.len())
+    for i in 0u64..shown_apps.len() {
+        rows.push(format_app_row(shown_apps[i].clone()))
+    }
+    populate_listbox(hwnd_apps, rows)
+
+    let leftovers = Vec.new<LeftoverItem>()
+    let msg = MSG {
+        hwnd: 0u64,
+        message: 0u32,
+        _pad0: 0u32,
+        wParam: 0u64,
+        lParam: 0i64,
+        time: 0u32,
+        pt: POINT { x: 0i32, y: 0i32 },
+        lPrivate: 0u32,
+    }
+    while Win32Ui.GetMessageW(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        if msg.message == WM_COMMAND {
+            let ctl_id = msg.wParam & 0xFFFFu64
+            let code = ((msg.wParam >> 16) & 0xFFFFu64).to_u32()
+            if ctl_id == ID_APP_LIST && code == LBN_SELCHANGE {
+                let sel = Win32Ui.SendMessageW(hwnd_apps, LB_GETCURSEL, 0u64, 0i64)
+                if sel >= 0i64 && sel.to_u64() < shown_apps.len() {
+                    let det = to_utf16_z(format_app_details(shown_apps[sel.to_u64()].clone()))
+                    let _ = Win32Ui.SetWindowTextW(hwnd_details, det.view_of())
+                    keep_u16(det)
+                }
+            } else if ctl_id == ID_BTN_SCAN_LEFT {
+                let sel = Win32Ui.SendMessageW(hwnd_apps, LB_GETCURSEL, 0u64, 0i64)
+                if sel >= 0i64 && sel.to_u64() < shown_apps.len() {
+                    leftovers = scan_leftovers_for_app(shown_apps[sel.to_u64()].clone())
+                    let lrows = Vec.with_capacity<str>(leftovers.len())
+                    for i in 0u64..leftovers.len() {
+                        lrows.push(format_leftover_row(leftovers[i].clone()))
+                    }
+                    populate_listbox(hwnd_leftovers, lrows)
+                }
+            } else if ctl_id == ID_LEFTOVER_LIST && code == LBN_DBLCLK {
+                let lsel = Win32Ui.SendMessageW(hwnd_leftovers, LB_GETCURSEL, 0u64, 0i64)
+                if lsel >= 0i64 && lsel.to_u64() < leftovers.len() {
+                    let idx = lsel.to_u64()
+                    leftovers[idx].selected = !leftovers[idx].selected
+                    let lrows = Vec.with_capacity<str>(leftovers.len())
+                    for i in 0u64..leftovers.len() {
+                        lrows.push(format_leftover_row(leftovers[i].clone()))
+                    }
+                    populate_listbox(hwnd_leftovers, lrows)
+                }
+            } else if ctl_id == ID_BTN_UNINSTALL {
+                let sel = Win32Ui.SendMessageW(hwnd_apps, LB_GETCURSEL, 0u64, 0i64)
+                if sel >= 0i64 && sel.to_u64() < shown_apps.len() {
+                    let target = shown_apps[sel.to_u64()].clone()
+                    if is_protected_system_app(target) {
+                        info_modal(hwnd, "Protected Component", "This system component is protected by the Hard Safety Deny-List.")
+                    } else if confirm_modal(hwnd, "Confirm Uninstall", "Uninstall '${target.display_name}'?") {
+                        let res = launch_uninstall_action(target, false)
+                        info_modal(hwnd, "Uninstall Dispatched", res.message)
+                    }
+                }
+            } else if ctl_id == ID_BTN_REMOVE_LEFT {
+                let checked_count: u64 = 0u64
+                for i in 0u64..leftovers.len() {
+                    if leftovers[i].selected {
+                        checked_count += 1u64
+                    }
+                }
+                if checked_count > 0u64 && confirm_modal(
+                    hwnd,
+                    "Confirm Backup & Remove",
+                    "Remove ${checked_count} checked leftover item(s)?\r\nFiles go to Recycle Bin; registry keys are automatically backed up to .reg first (fail-closed).",
+                ) {
+                    let removed: u64 = 0u64
+                    for i in 0u64..leftovers.len() {
+                        if !leftovers[i].selected {
+                            continue
+                        }
+                        let item = leftovers[i].clone()
+                        match item.kind {
+                            .RegistryKey => {
+                                let rec = remove_registry_key_with_backup(item.path, backup_dir_override)
+                                if rec.ok {
+                                    removed += 1u64
+                                }
+                            },
+                            .Directory => {
+                                if remove_leftover_file_safe(item.path) {
+                                    removed += 1u64
+                                }
+                            },
+                            .File => {
+                                if remove_leftover_file_safe(item.path) {
+                                    removed += 1u64
+                                }
+                            },
+                        }
+                    }
+                    info_modal(hwnd, "Cleanup Complete", "Safely removed ${removed} of ${checked_count} checked item(s).")
+                }
+            } else if ctl_id == ID_BTN_REFRESH {
+                all_apps = collect_all_installed_apps()
+                shown_apps = filter_apps(all_apps, "", false)
+                sort_apps(mut shown_apps, .Name, true)
+                let r2 = Vec.with_capacity<str>(shown_apps.len())
+                for i in 0u64..shown_apps.len() {
+                    r2.push(format_app_row(shown_apps[i].clone()))
+                }
+                populate_listbox(hwnd_apps, r2)
+            } else if ctl_id == ID_BTN_SORT_NAME {
+                sort_apps(mut shown_apps, .Name, true)
+                let r2 = Vec.with_capacity<str>(shown_apps.len())
+                for i in 0u64..shown_apps.len() {
+                    r2.push(format_app_row(shown_apps[i].clone()))
+                }
+                populate_listbox(hwnd_apps, r2)
+            } else if ctl_id == ID_BTN_SORT_SIZE {
+                sort_apps(mut shown_apps, .Size, false)
+                let r2 = Vec.with_capacity<str>(shown_apps.len())
+                for i in 0u64..shown_apps.len() {
+                    r2.push(format_app_row(shown_apps[i].clone()))
+                }
+                populate_listbox(hwnd_apps, r2)
+            }
+        }
+        let _ = Win32Ui.TranslateMessage(msg)
+        let _ = Win32Ui.DispatchMessageW(msg)
+    }
+    0u8
+}

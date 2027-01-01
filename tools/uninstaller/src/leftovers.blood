@@ -1,0 +1,236 @@
+/// App-scoped leftover scanner and fail-closed safe remover.
+/// Files/directories are always routed through `check_path_safe_live` + Recycle Bin.
+/// Registry keys are always checked against `check_registry_key_deny_list` and backed up
+/// to a verified non-empty `.reg` v5.00 file before `RegDeleteTreeW` is ever invoked.
+namespace blood_uninstaller
+
+priv fn is_safe_segment(seg: str) -> bool {
+    let t = seg.trim()
+    if t.is_empty() || t == "." || t == ".." {
+        return false
+    }
+    let raw = std.bytes.of_str(t)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 32u8 || b == 92u8 || b == 47u8 || b == 58u8 || b == 42u8 || b == 63u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_fs_candidate(
+    mut seen: std.SecureMap<str, bool>,
+    mut out: Vec<LeftoverItem>,
+    path: str,
+    requires_elevation: bool,
+) needs { UninstWinApi, std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let key = normalize_win_path_lower(trimmed)
+    if seen.contains(key.clone()) {
+        return
+    }
+    seen.insert(move key, true)
+
+    let exists = try {
+        std.sys.Fs.exists(trimmed)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return
+    }
+
+    // Hard deny-list + live reparse-point check; never emit blocked items.
+    if check_path_safe_live(trimmed) is .Some(_) {
+        return
+    }
+
+    let wpath = to_utf16_z(trimmed)
+    let attr = UninstWinApi.GetFileAttributesW(wpath.view_of())
+    keep_u16(wpath)
+    if attr == INVALID_FILE_ATTRIBUTES {
+        return
+    }
+    let kind = if (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+        LeftoverKind.Directory
+    } else {
+        LeftoverKind.File
+    }
+    out.push(LeftoverItem {
+        kind: kind,
+        path: trimmed.clone(),
+        size_bytes: 0u64,
+        requires_elevation: requires_elevation,
+        selected: true,
+        blocked_reason: "",
+    })
+}
+
+priv fn push_reg_candidate(
+    mut seen: std.SecureMap<str, bool>,
+    mut out: Vec<LeftoverItem>,
+    reg_path: str,
+) needs { UninstWinApi } {
+    let trimmed = reg_path.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let key = normalize_win_path_lower(trimmed)
+    if seen.contains(key.clone()) {
+        return
+    }
+    seen.insert(move key, true)
+
+    // Hard registry deny-list; never emit blocked keys.
+    if check_registry_key_deny_list(trimmed) is .Some(_) {
+        return
+    }
+
+    let (root_hkey, _, subkey) = parse_reg_hive_and_subkey(trimmed)
+    if root_hkey == 0u64 || subkey.is_empty() {
+        return
+    }
+
+    let subkey_w = to_utf16_z(subkey)
+    let hkey: u64 = 0u64
+    let rc = UninstWinApi.RegOpenKeyExW(
+        root_hkey,
+        subkey_w.view_of(),
+        0u32,
+        KEY_READ,
+        mut hkey,
+    )
+    keep_u16(subkey_w)
+    if rc == ERROR_SUCCESS && hkey != 0u64 {
+        let _ = UninstWinApi.RegCloseKey(hkey)
+        let req_elev = (root_hkey == HKEY_LOCAL_MACHINE_U64)
+        out.push(LeftoverItem {
+            kind: LeftoverKind.RegistryKey,
+            path: trimmed.clone(),
+            size_bytes: 0u64,
+            requires_elevation: req_elev,
+            selected: true,
+            blocked_reason: "",
+        })
+    }
+}
+
+pub fn scan_leftovers_for_app(app: InstalledApp) -> Vec<LeftoverItem> needs { UninstWinApi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let out = Vec.new<LeftoverItem>()
+    let seen_fs = std.SecureMap.new<str, bool>() catch { std.sys.IoError { .. } => return out }
+    let seen_reg = std.SecureMap.new<str, bool>() catch { std.sys.IoError { .. } => return out }
+
+    let app_name = app.display_name.trim()
+    let pub_name = app.publisher.trim()
+    let valid_app = is_safe_segment(app_name)
+    let valid_pub = is_safe_segment(pub_name)
+
+    // 1. Explicit install location
+    if !app.install_location.trim().is_empty() {
+        push_fs_candidate(mut seen_fs, mut out, app.install_location, app.requires_elevation)
+    }
+
+    // 2. App-specific subdirectories under %LOCALAPPDATA%, %APPDATA%, %ProgramData%
+    let local_app_data = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+    if !local_app_data.is_empty() {
+        if valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${local_app_data}\\${app_name}", false)
+        }
+        if valid_pub && valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${local_app_data}\\${pub_name}\\${app_name}", false)
+        }
+    }
+
+    let app_data = std.sys.Env.var_non_empty("APPDATA") ?? ""
+    if !app_data.is_empty() {
+        if valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${app_data}\\${app_name}", false)
+        }
+        if valid_pub && valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${app_data}\\${pub_name}\\${app_name}", false)
+        }
+    }
+
+    let program_data = std.sys.Env.var_non_empty("ProgramData") ?? ""
+    if !program_data.is_empty() {
+        if valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${program_data}\\${app_name}", true)
+        }
+        if valid_pub && valid_app {
+            push_fs_candidate(mut seen_fs, mut out, "${program_data}\\${pub_name}\\${app_name}", true)
+        }
+    }
+
+    // 3. Candidate registry keys
+    if !app.registry_key_path.trim().is_empty() {
+        push_reg_candidate(mut seen_reg, mut out, app.registry_key_path)
+    }
+    if valid_pub && valid_app {
+        push_reg_candidate(mut seen_reg, mut out, "HKCU\\Software\\${pub_name}\\${app_name}")
+        push_reg_candidate(mut seen_reg, mut out, "HKLM\\Software\\${pub_name}\\${app_name}")
+    }
+    if valid_app {
+        push_reg_candidate(mut seen_reg, mut out, "HKCU\\Software\\${app_name}")
+        push_reg_candidate(mut seen_reg, mut out, "HKLM\\Software\\${app_name}")
+    }
+
+    out
+}
+
+pub fn remove_leftover_file_safe(path: str) -> bool needs { UninstWinApi, RecycleBinWin } {
+    if check_path_safe_live(path) is .Some(_) {
+        return false
+    }
+    move_to_recycle_bin(path)
+}
+
+pub fn remove_registry_key_with_backup(
+    reg_path: str,
+    backup_dir: str,
+) -> BackupReceipt needs { UninstWinApi, std.sys.Fs, std.sys.Env } {
+    if check_registry_key_deny_list(reg_path) is .Some(reason) {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: "",
+            bytes_written: 0u64,
+            error_message: "Blocked by safety deny-list: ${reason}",
+        }
+    }
+
+    let receipt = export_registry_key_to_reg_file(reg_path, backup_dir)
+    // FAIL-CLOSED: NEVER delete the registry key if backup failed or produced 0 bytes.
+    if !receipt.ok || receipt.bytes_written == 0u64 {
+        return receipt
+    }
+
+    let (root_hkey, _, subkey) = parse_reg_hive_and_subkey(reg_path)
+    if root_hkey == 0u64 || subkey.is_empty() {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: receipt.backup_file_path,
+            bytes_written: receipt.bytes_written,
+            error_message: "Invalid registry path after backup",
+        }
+    }
+
+    let subkey_w = to_utf16_z(subkey)
+    let del_rc = UninstWinApi.RegDeleteTreeW(root_hkey, subkey_w.view_of())
+    keep_u16(subkey_w)
+    if del_rc != ERROR_SUCCESS {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: receipt.backup_file_path,
+            bytes_written: receipt.bytes_written,
+            error_message: "RegDeleteTreeW failed with code ${del_rc}",
+        }
+    }
+
+    receipt
+}

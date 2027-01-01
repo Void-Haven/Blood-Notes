@@ -1,0 +1,485 @@
+/// Windows Registry (.reg v5.00) backup serializer and verified disk exporter.
+/// Always fails closed: backup files are verified non-empty on disk via `std.sys.Fs.exists`
+/// and `std.sys.Fs.read` before reporting success.
+namespace blood_uninstaller
+
+priv const HEX_DIGITS_LOWER: str = "0123456789abcdef"
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hex = std.bytes.of_str(HEX_DIGITS_LOWER)
+    out.push_byte(hex[((b >> 4) & 0x0Fu8).to_u64()])
+    out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+}
+
+priv fn push_hex_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    push_hex_byte(mut out, ((v >> 24) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, ((v >> 16) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, ((v >> 8) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, (v & 0xFFu32).to_u8())
+}
+
+priv fn push_reg_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_hex_list(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0u64..data.len() {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        push_hex_byte(mut out, data[i])
+    }
+}
+
+priv fn str_to_u8_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+pub fn parse_reg_hive_and_subkey(reg_path: str) -> (u64, str, str) {
+    let trimmed = reg_path.trim()
+    let lower = ascii_lower(trimmed)
+    if lower.starts_with("hkey_local_machine\\") {
+        let sub = trimmed[19u64..trimmed.len()].clone()
+        return (HKEY_LOCAL_MACHINE_U64, "HKEY_LOCAL_MACHINE", sub)
+    }
+    if lower.starts_with("hklm\\") {
+        let sub = trimmed[5u64..trimmed.len()].clone()
+        return (HKEY_LOCAL_MACHINE_U64, "HKEY_LOCAL_MACHINE", sub)
+    }
+    if lower.starts_with("hkey_current_user\\") {
+        let sub = trimmed[18u64..trimmed.len()].clone()
+        return (HKEY_CURRENT_USER_U64, "HKEY_CURRENT_USER", sub)
+    }
+    if lower.starts_with("hkcu\\") {
+        let sub = trimmed[5u64..trimmed.len()].clone()
+        return (HKEY_CURRENT_USER_U64, "HKEY_CURRENT_USER", sub)
+    }
+    if lower.starts_with("hkey_classes_root\\") {
+        let sub = trimmed[18u64..trimmed.len()].clone()
+        return (HKEY_CLASSES_ROOT_U64, "HKEY_CLASSES_ROOT", sub)
+    }
+    if lower.starts_with("hkcr\\") {
+        let sub = trimmed[5u64..trimmed.len()].clone()
+        return (HKEY_CLASSES_ROOT_U64, "HKEY_CLASSES_ROOT", sub)
+    }
+    if lower.starts_with("hkey_users\\") {
+        let sub = trimmed[11u64..trimmed.len()].clone()
+        return (HKEY_USERS_U64, "HKEY_USERS", sub)
+    }
+    if lower.starts_with("hku\\") {
+        let sub = trimmed[4u64..trimmed.len()].clone()
+        return (HKEY_USERS_U64, "HKEY_USERS", sub)
+    }
+    (0u64, "", "")
+}
+
+pub fn sanitize_reg_filename(reg_path: str) -> str {
+    let raw = std.bytes.of_str(reg_path.trim())
+    let max_len: u64 = 120u64
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_us = false
+    for i in 0u64..raw.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = raw[i]
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        let is_safe = is_alnum || b == 45u8 || b == 46u8 || b == 95u8
+        if is_safe {
+            out.push_byte(b)
+            prev_us = (b == 95u8)
+        } else if !prev_us && out.len() > 0u64 {
+            out.push_byte(95u8)
+            prev_us = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    let end = s.len()
+    let sb = std.bytes.of_str(s)
+    while end > 0u64 && sb[end - 1u64] == 95u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        "key"
+    } else if end < s.len() {
+        s[0u64..end].clone()
+    } else {
+        s
+    }
+}
+
+pub fn format_reg_v5_header() -> str {
+    "Windows Registry Editor Version 5.00\r\n\r\n"
+}
+
+pub fn format_reg_value_line(name: str, val_type: u32, data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 3u64 + name.len() + 32u64)
+    if name.is_empty() {
+        out.push_str("@=")
+    } else {
+        out.push_byte(34u8) // '"'
+        push_reg_escaped_str(mut out, name)
+        out.push_str("\"=")
+    }
+
+    if val_type == REG_SZ {
+        let s = utf16le_bytes_to_utf8(data)
+        out.push_byte(34u8) // '"'
+        push_reg_escaped_str(mut out, s)
+        out.push_byte(34u8) // '"'
+    } else if val_type == REG_EXPAND_SZ {
+        out.push_str("hex(2):")
+        push_hex_list(mut out, data)
+    } else if val_type == REG_DWORD {
+        let v: u32 = 0u32
+        if data.len() >= 1u64 { v = v | data[0].to_u32() }
+        if data.len() >= 2u64 { v = v | (data[1].to_u32() << 8) }
+        if data.len() >= 3u64 { v = v | (data[2].to_u32() << 16) }
+        if data.len() >= 4u64 { v = v | (data[3].to_u32() << 24) }
+        out.push_str("dword:")
+        push_hex_u32_be(mut out, v)
+    } else if val_type == REG_QWORD {
+        out.push_str("hex(b):")
+        push_hex_list(mut out, data)
+    } else if val_type == REG_BINARY {
+        out.push_str("hex:")
+        push_hex_list(mut out, data)
+    } else if val_type == REG_MULTI_SZ {
+        out.push_str("hex(7):")
+        push_hex_list(mut out, data)
+    } else {
+        out.push_str("hex(")
+        if val_type == 0u32 {
+            out.push_byte(48u8) // '0'
+        } else {
+            let started = false
+            let shift: u32 = 28u32
+            let hex = std.bytes.of_str(HEX_DIGITS_LOWER)
+            while true {
+                let nibble = ((val_type >> shift) & 0x0Fu32).to_u64()
+                if nibble != 0u64 || started || shift == 0u32 {
+                    out.push_byte(hex[nibble])
+                    started = true
+                }
+                if shift == 0u32 {
+                    break
+                }
+                shift -= 4u32
+            }
+        }
+        out.push_str("):")
+        push_hex_list(mut out, data)
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn resolve_backup_dir(override_dir: str) -> str needs { std.sys.Env } {
+    let ov = override_dir.trim()
+    if !ov.is_empty() {
+        return ov.clone()
+    }
+    let local_app_data = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+    if !local_app_data.is_empty() {
+        return "${local_app_data}\\BloodNotes\\tools\\reg_backups"
+    }
+    "reg_backups"
+}
+
+priv fn export_key_recursive(
+    mut out: std.bytes.Bytes,
+    hkey: u64,
+    full_display_path: str,
+    depth: u32,
+) needs { UninstWinApi } {
+    if depth > 16u32 {
+        return
+    }
+    out.push_byte(91u8) // '['
+    out.push_str(full_display_path)
+    out.push_str("]\r\n")
+
+    // Enumerate values
+    let val_index: u32 = 0u32
+    let name_cap: u64 = 16384u64
+    let data_cap: u64 = 65536u64
+    let name_buf = Vec.with_capacity<u16>(name_cap)
+    for _ in 0u64..name_cap {
+        name_buf.push(0u16)
+    }
+    let data_buf = Vec.with_capacity<u8>(data_cap)
+    for _ in 0u64..data_cap {
+        data_buf.push(0u8)
+    }
+
+    while true {
+        let name_len: u32 = (name_cap - 1u64).to_u32()
+        let val_type: u32 = 0u32
+        let data_len: u32 = data_cap.to_u32()
+        let rc = UninstWinApi.RegEnumValueW(
+            hkey,
+            val_index,
+            mut name_buf.items.slice_mut(0u64, name_cap),
+            mut name_len,
+            0u64,
+            mut val_type,
+            mut data_buf.items.slice_mut(0u64, data_cap),
+            mut data_len,
+        )
+        if rc == ERROR_NO_MORE_ITEMS {
+            break
+        }
+        if rc == ERROR_SUCCESS {
+            let vname = utf16_slice_to_utf8(name_buf.view_of(), name_len.to_u64())
+            let dlen = data_len.to_u64()
+            let clamped = if dlen < data_cap { dlen } else { data_cap }
+            let slice = data_buf.view_of()[0u64..clamped]
+            let line = format_reg_value_line(vname, val_type, slice)
+            out.push_str(line)
+            out.push_str("\r\n")
+            val_index += 1u32
+        } else {
+            break
+        }
+    }
+    keep_u16(name_buf)
+    keep_u8(data_buf)
+    out.push_str("\r\n")
+
+    // Enumerate subkeys
+    let sub_names = Vec.new<str>()
+    let sk_cap: u64 = 512u64
+    let sk_buf = Vec.with_capacity<u16>(sk_cap)
+    for _ in 0u64..sk_cap {
+        sk_buf.push(0u16)
+    }
+    let sk_index: u32 = 0u32
+    while true {
+        let sk_len: u32 = (sk_cap - 1u64).to_u32()
+        let rc = UninstWinApi.RegEnumKeyExW(
+            hkey,
+            sk_index,
+            mut sk_buf.items.slice_mut(0u64, sk_cap),
+            mut sk_len,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+        )
+        if rc == ERROR_NO_MORE_ITEMS {
+            break
+        }
+        if rc == ERROR_SUCCESS {
+            let sname = utf16_slice_to_utf8(sk_buf.view_of(), sk_len.to_u64())
+            if !sname.is_empty() {
+                sub_names.push(sname)
+            }
+            sk_index += 1u32
+        } else {
+            break
+        }
+    }
+    keep_u16(sk_buf)
+
+    for i in 0u64..sub_names.len() {
+        let sname = sub_names[i].clone()
+        let sname_w = to_utf16_z(sname)
+        let child_hkey: u64 = 0u64
+        let open_rc = UninstWinApi.RegOpenKeyExW(
+            hkey,
+            sname_w.view_of(),
+            0u32,
+            KEY_READ,
+            mut child_hkey,
+        )
+        keep_u16(sname_w)
+        if open_rc == ERROR_SUCCESS && child_hkey != 0u64 {
+            let child_display = "${full_display_path}\\${sname}"
+            export_key_recursive(mut out, child_hkey, child_display, depth + 1u32)
+            let _ = UninstWinApi.RegCloseKey(child_hkey)
+        }
+    }
+}
+
+priv fn write_and_verify_reg_file(
+    reg_path: str,
+    content: str,
+    backup_dir: str,
+) -> BackupReceipt needs { UninstWinApi, std.sys.Fs, std.sys.Env } {
+    let dir = resolve_backup_dir(backup_dir)
+    let mkdir_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mkdir_ok {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: "",
+            bytes_written: 0u64,
+            error_message: "Failed to create backup directory: ${dir}",
+        }
+    }
+
+    let safe_name = sanitize_reg_filename(reg_path)
+    let tick = UninstWinApi.GetTickCount64()
+    let file_path = "${dir}\\${safe_name}_${tick}.reg"
+    let payload = str_to_u8_vec(content)
+    let expected_len = payload.len()
+    if expected_len == 0u64 {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: file_path,
+            bytes_written: 0u64,
+            error_message: "Refusing to write empty .reg backup payload",
+        }
+    }
+
+    let write_ok = try {
+        std.sys.Fs.write(file_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: file_path,
+            bytes_written: 0u64,
+            error_message: "Failed to write .reg backup file",
+        }
+    }
+
+    // Fail-closed disk verification: confirm file exists and is non-empty on disk.
+    let exists_ok = try {
+        std.sys.Fs.exists(file_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists_ok {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: file_path,
+            bytes_written: 0u64,
+            error_message: "Backup verification failed: file does not exist after write",
+        }
+    }
+
+    let read_back = try {
+        std.sys.Fs.read(file_path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    let verified_len = read_back.len()
+    if verified_len == 0u64 {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: file_path,
+            bytes_written: 0u64,
+            error_message: "Backup verification failed: file on disk is empty",
+        }
+    }
+
+    BackupReceipt {
+        ok: true,
+        registry_path: reg_path.clone(),
+        backup_file_path: file_path,
+        bytes_written: verified_len,
+        error_message: "",
+    }
+}
+
+pub fn export_registry_key_to_reg_file(
+    reg_path: str,
+    backup_dir: str,
+) -> BackupReceipt needs { UninstWinApi, std.sys.Fs, std.sys.Env } {
+    let (root_hkey, hive_name, subkey) = parse_reg_hive_and_subkey(reg_path)
+    if root_hkey == 0u64 || subkey.is_empty() {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: "",
+            bytes_written: 0u64,
+            error_message: "Invalid or root registry key path",
+        }
+    }
+
+    let subkey_w = to_utf16_z(subkey)
+    let hkey: u64 = 0u64
+    let open_rc = UninstWinApi.RegOpenKeyExW(
+        root_hkey,
+        subkey_w.view_of(),
+        0u32,
+        KEY_READ,
+        mut hkey,
+    )
+    keep_u16(subkey_w)
+    if open_rc != ERROR_SUCCESS || hkey == 0u64 {
+        return BackupReceipt {
+            ok: false,
+            registry_path: reg_path.clone(),
+            backup_file_path: "",
+            bytes_written: 0u64,
+            error_message: "RegOpenKeyExW failed with code ${open_rc}",
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str(format_reg_v5_header())
+    let display = "${hive_name}\\${subkey}"
+    export_key_recursive(mut out, hkey, display, 0u32)
+    let _ = UninstWinApi.RegCloseKey(hkey)
+
+    let content = out.to_str() ?? ""
+    write_and_verify_reg_file(reg_path, content, backup_dir)
+}
+
+priv fn export_synthetic_reg_file(
+    reg_path: str,
+    values: Vec<(str, u32, Vec<u8>)>,
+    backup_dir: str,
+) -> BackupReceipt needs { UninstWinApi, std.sys.Fs, std.sys.Env } {
+    let (_, hive_name, subkey) = parse_reg_hive_and_subkey(reg_path)
+    let display = if !hive_name.is_empty() && !subkey.is_empty() {
+        "${hive_name}\\${subkey}"
+    } else {
+        reg_path.trim().clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str(format_reg_v5_header())
+    out.push_byte(91u8) // '['
+    out.push_str(display)
+    out.push_str("]\r\n")
+    for i in 0u64..values.len() {
+        let (name, val_type, data) = values[i].clone()
+        let line = format_reg_value_line(name, val_type, data.view_of())
+        out.push_str(line)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    let content = out.to_str() ?? ""
+    write_and_verify_reg_file(reg_path, content, backup_dir)
+}

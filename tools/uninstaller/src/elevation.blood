@@ -1,0 +1,120 @@
+/// Command-line splitter and elevation-aware uninstall dispatcher.
+/// Uses `ShellExecuteW` with `"runas"` ONLY when `app.requires_elevation` is `true`,
+/// and `"open"` otherwise.
+namespace blood_uninstaller
+
+pub fn split_command_line(cmd: str) -> (str, str) {
+    let trimmed = cmd.trim()
+    let raw = std.bytes.of_str(trimmed)
+    let n = raw.len()
+    if n == 0u64 {
+        return ("", "")
+    }
+
+    if raw[0] == 34u8 {
+        // Quoted executable path: "..." <args>
+        let close: u64 = 1u64
+        while close < n && raw[close] != 34u8 {
+            close += 1u64
+        }
+        let exe = trimmed[1u64..close].clone()
+        let args = if close + 1u64 < n {
+            trimmed[(close + 1u64)..n].trim().clone()
+        } else {
+            ""
+        }
+        return (exe, args)
+    }
+
+    // Unquoted executable path: split at first space or tab
+    let i: u64 = 0u64
+    while i < n && raw[i] != 32u8 && raw[i] != 9u8 {
+        i += 1u64
+    }
+    let exe = trimmed[0u64..i].clone()
+    let args = if i < n {
+        trimmed[i..n].trim().clone()
+    } else {
+        ""
+    }
+    (exe, args)
+}
+
+priv fn shell_execute_uninstall(
+    verb: str,
+    file: str,
+    params: str,
+    elevated: bool,
+) -> UninstallResult needs { UninstWinApi } {
+    let verb_w = to_utf16_z(verb)
+    let file_w = to_utf16_z(file)
+    let params_w = to_utf16_z(params)
+    let empty_w = to_utf16_z("")
+
+    let rc = UninstWinApi.ShellExecuteW(
+        0u64,
+        verb_w.view_of(),
+        file_w.view_of(),
+        params_w.view_of(),
+        empty_w.view_of(),
+        SW_SHOWNORMAL,
+    )
+    keep_u16(verb_w)
+    keep_u16(file_w)
+    keep_u16(params_w)
+    keep_u16(empty_w)
+
+    if rc > 32u64 {
+        UninstallResult {
+            ok: true,
+            elevated: elevated,
+            exit_code: 0i32,
+            message: "Launched uninstaller via ShellExecuteW (${verb}): ${file}",
+        }
+    } else {
+        UninstallResult {
+            ok: false,
+            elevated: elevated,
+            exit_code: rc.to_i32(),
+            message: "ShellExecuteW (${verb}) failed with code ${rc} for ${file}",
+        }
+    }
+}
+
+pub fn launch_uninstall_action(
+    app: InstalledApp,
+    prefer_quiet: bool,
+) -> UninstallResult needs { UninstWinApi, UninstMsiApi } {
+    // MSI products: direct API when un-elevated, ShellExecuteW("runas", "msiexec.exe", ...) when elevated.
+    if app.source is .Msi && !app.product_code.trim().is_empty() {
+        let code = app.product_code.trim().clone()
+        if !app.requires_elevation {
+            return uninstall_msi_product(code, prefer_quiet)
+        }
+        let params = if prefer_quiet {
+            "/x ${code} /qn"
+        } else {
+            "/x ${code}"
+        }
+        return shell_execute_uninstall("runas", "msiexec.exe", params, true)
+    }
+
+    let raw_cmd = if prefer_quiet && !app.quiet_uninstall_string.trim().is_empty() {
+        app.quiet_uninstall_string.clone()
+    } else {
+        app.uninstall_string.clone()
+    }
+
+    let (exe, args) = split_command_line(raw_cmd)
+    if exe.is_empty() {
+        return UninstallResult {
+            ok: false,
+            elevated: false,
+            exit_code: -1i32,
+            message: "No uninstall command available for ${app.display_name}",
+        }
+    }
+
+    let verb = if app.requires_elevation { "runas" } else { "open" }
+    shell_execute_uninstall(verb, exe, args, app.requires_elevation)
+}
