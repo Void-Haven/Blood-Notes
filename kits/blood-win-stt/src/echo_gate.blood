@@ -1,0 +1,90 @@
+/// Kokoro <-> Mic Echo Gate state machine.
+///
+/// Prevents TTS playback from leaking into dictation while strictly preserving
+/// "stop reading" barge-in and the global microphone kill-switch.
+namespace blood_win_stt
+
+pub const ECHO_GATE_COOLDOWN_MS: u64 = 350u64
+
+@derive(Copy, Eq)
+pub enum EchoGateState {
+    TtsIdle,
+    TtsPlaying,
+    TtsCooldown350Ms,
+}
+
+pub enum EchoGateDecision {
+    Empty,
+    AllowCommand(VoiceCommand),
+    AllowDictation(str),
+    SuppressedByTts,
+    SuppressedByKillSwitch,
+}
+
+@derive(Copy)
+pub struct EchoGate {
+    pub state: EchoGateState
+    pub tts_end_ms: u64
+    pub mic_kill_switch: bool
+}
+
+pub fn EchoGate.new() -> EchoGate {
+    EchoGate {
+        state: EchoGateState.TtsIdle,
+        tts_end_ms: 0u64,
+        mic_kill_switch: false,
+    }
+}
+
+pub fn on_tts_start(mut g: EchoGate) {
+    g.state = EchoGateState.TtsPlaying
+}
+
+pub fn on_tts_end(mut g: EchoGate, now_ms: u64) {
+    g.state = EchoGateState.TtsCooldown350Ms
+    g.tts_end_ms = now_ms
+}
+
+pub fn poll_cooldown(mut g: EchoGate, now_ms: u64) -> EchoGateState {
+    if g.state == EchoGateState.TtsCooldown350Ms {
+        if now_ms >= g.tts_end_ms + ECHO_GATE_COOLDOWN_MS {
+            g.state = EchoGateState.TtsIdle
+        }
+    }
+    g.state
+}
+
+pub fn set_mic_kill_switch(mut g: EchoGate, killed: bool) {
+    g.mic_kill_switch = killed
+}
+
+pub fn is_mic_killed(g: EchoGate) -> bool {
+    g.mic_kill_switch
+}
+
+pub fn current_state(mut g: EchoGate, now_ms: u64) -> EchoGateState {
+    poll_cooldown(mut g, now_ms)
+}
+
+pub fn gate_utterance(mut g: EchoGate, route: UtteranceRoute, now_ms: u64) -> EchoGateDecision {
+    if g.mic_kill_switch {
+        return EchoGateDecision.SuppressedByKillSwitch
+    }
+
+    let st = poll_cooldown(mut g, now_ms)
+    if st == EchoGateState.TtsPlaying || st == EchoGateState.TtsCooldown350Ms {
+        match route {
+            UtteranceRoute.Command(VoiceCommand.StopReading) => {
+                EchoGateDecision.AllowCommand(VoiceCommand.StopReading)
+            },
+            UtteranceRoute.Empty => EchoGateDecision.Empty,
+            _ => EchoGateDecision.SuppressedByTts,
+        }
+    } else {
+        match route {
+            UtteranceRoute.Command(cmd) => EchoGateDecision.AllowCommand(cmd),
+            UtteranceRoute.Dictation(text) => EchoGateDecision.AllowDictation(text.clone()),
+            UtteranceRoute.Empty => EchoGateDecision.Empty,
+        }
+    }
+}

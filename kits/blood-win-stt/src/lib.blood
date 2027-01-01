@@ -1,0 +1,19 @@
+namespace blood_win_stt
+
+// Pure Blood 0.0.26 Speech-to-Text, Voice Command & Echo Gate Kit.
+//
+// Modules in this namespace:
+// - wasapi_ring.blood: Event-driven WASAPI shared-mode capture (zero Sleep polling),
+//                      resampler to 16 kHz mono PCM16, and fixed 64 KB lock-free ring buffer.
+// - vad.blood:         Local energy + zero-crossing / GMM VAD with ~300ms pre-roll
+//                      and ~600ms hangover state machine.
+// - sapi_cmd.blood:    Offline SAPI5 Command & Control COM vtable bindings (@indirect)
+//                      and 9-command classifier that consumes commands before dictation.
+// - echo_gate.blood:   Kokoro <-> Mic Echo Gate (TTS_IDLE -> TTS_PLAYING -> TTS_COOLDOWN_350MS)
+//                      preserving "stop reading" barge-in and global mic kill-switch.
+// - bnox_client.blood: Frozen BNOX v1 wire protocol codec + lazy ONNX STT pipe client
+//                      with 60s idle auto-close.
+// - deepgram.blood:    Opt-in Deepgram streaming client over blood_win_websocket with
+//                      DPAPI key protection, wipe_bytes, and std.SecureMap JSON parsing.
+// - dictation.blood:   Offline SAPI5 dictation fallback and pluggable DictationRouter.
+// - stt_tests.blood:   100% offline synthetic-audio integration test suite.

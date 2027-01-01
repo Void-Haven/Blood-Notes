@@ -1,0 +1,492 @@
+namespace blood_win_stt
+
+// Frozen BNOX v1 Wire Protocol & Lazy ONNX STT Pipe Client.
+//
+// Frame layout (little-endian, 16-byte header + payload):
+//   [0..4]   magic:       u32 = 0x424E4F58 ("BNOX")
+//   [4..6]   version:     u16 = 1
+//   [6..8]   code:        u16 (opcode on request, status on response)
+//   [8..12]  req_id:      u32
+//   [12..16] payload_len: u32
+
+pub const BNOX_MAGIC: u32 = 0x424E4F58u32
+pub const BNOX_VERSION: u16 = 1u16
+pub const BNOX_HEADER_BYTES: u64 = 16u64
+
+pub const BNOX_OP_PING: u16 = 1u16
+pub const BNOX_OP_OCR_BGRA: u16 = 2u16
+pub const BNOX_OP_TTS_SPEAK: u16 = 3u16
+pub const BNOX_OP_STT_PCM16: u16 = 4u16
+pub const BNOX_OP_SHUTDOWN: u16 = 5u16
+
+pub const BNOX_STATUS_OK: u16 = 0u16
+pub const BNOX_STATUS_BAD_REQUEST: u16 = 1u16
+pub const BNOX_STATUS_MODEL_MISSING: u16 = 2u16
+pub const BNOX_STATUS_RUNTIME_ERROR: u16 = 3u16
+
+pub const BNOX_IDLE_CLOSE_MS: u64 = 60000u64
+
+@derive(Copy, Eq)
+pub struct BnoxHeader {
+    pub magic: u32
+    pub version: u16
+    pub code: u16
+    pub req_id: u32
+    pub payload_len: u32
+}
+
+pub struct SttTranscript {
+    pub text: str
+    pub is_final: bool
+    pub confidence: f64
+}
+
+@derive(Copy)
+pub enum BnoxError {
+    InvalidFrame
+    BadMagic
+    UnsupportedVersion
+    TruncatedPayload
+    WorkerError(u16)
+    InvalidJson
+    PipeIoFailed
+    NotConnected
+}
+
+extern service BnoxPipeWin {
+    fn create_file_w(
+        name_utf16_ptr: u64,
+        desired_access: u32,
+        share_mode: u32,
+        security_attrs: u64,
+        creation_disposition: u32,
+        flags_and_attrs: u32,
+        template_file: u64
+    ) -> i64 = "CreateFileW";
+
+    fn read_file(
+        handle: i64,
+        buf_ptr: u64,
+        bytes_to_read: u32,
+        mut bytes_read_out: u32,
+        overlapped: u64
+    ) -> i32 = "ReadFile";
+
+    fn write_file(
+        handle: i64,
+        buf_ptr: u64,
+        bytes_to_write: u32,
+        mut bytes_written_out: u32,
+        overlapped: u64
+    ) -> i32 = "WriteFile";
+
+    fn close_handle(handle: i64) -> i32 = "CloseHandle";
+}
+
+pub fn bytes_to_str_lossy(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        b.push_byte(raw[i])
+        i = i + 1u64
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+}
+
+const GENERIC_READ_WRITE: u32 = 0xC0000000u32
+const OPEN_EXISTING: u32 = 3u32
+const INVALID_HANDLE_VAL: i64 = -1i64
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn read_u16_le(buf: [u8], offset: u64) -> u16 {
+    let b0 = buf[offset].to_u16()
+    let b1 = buf[offset + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+fn read_u32_le(buf: [u8], offset: u64) -> u32 {
+    let b0 = buf[offset].to_u32()
+    let b1 = buf[offset + 1u64].to_u32()
+    let b2 = buf[offset + 2u64].to_u32()
+    let b3 = buf[offset + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn encode_bnox_frame(code: u16, req_id: u32, payload: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u32_le(mut out, BNOX_MAGIC)
+    push_u16_le(mut out, BNOX_VERSION)
+    push_u16_le(mut out, code)
+    push_u32_le(mut out, req_id)
+    push_u32_le(mut out, payload.len().to_u32())
+    let i: u64 = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    move out
+}
+
+pub fn encode_stt_request(req_id: u32, sample_rate_hz: u32, pcm16_le: [u8]) -> Vec<u8> {
+    let payload = Vec.new<u8>()
+    push_u32_le(mut payload, sample_rate_hz)
+    let i: u64 = 0u64
+    while i < pcm16_le.len() {
+        payload.push(pcm16_le[i])
+        i = i + 1u64
+    }
+    encode_bnox_frame(BNOX_OP_STT_PCM16, req_id, payload.view_of())
+}
+
+pub fn decode_bnox_header(frame: [u8]) -> Result<BnoxHeader, BnoxError> {
+    if frame.len() < BNOX_HEADER_BYTES {
+        return .Err(.InvalidFrame)
+    }
+    let magic = read_u32_le(frame, 0u64)
+    if magic != BNOX_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let version = read_u16_le(frame, 4u64)
+    if version != BNOX_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let code = read_u16_le(frame, 6u64)
+    let req_id = read_u32_le(frame, 8u64)
+    let payload_len = read_u32_le(frame, 12u64)
+    .Ok(BnoxHeader {
+        magic: magic,
+        version: version,
+        code: code,
+        req_id: req_id,
+        payload_len: payload_len,
+    })
+}
+
+fn json_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn skip_json_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && json_is_ws(bytes[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+fn parse_json_string_at(bytes: [u8], start: u64) -> Option<(str, u64)> {
+    if start >= bytes.len() || bytes[start] != 34u8 {
+        return .None
+    }
+    let i = start + 1u64
+    let out = Vec.new<u8>()
+    while i < bytes.len() {
+        let ch = bytes[i]
+        if ch == 92u8 {
+            if i + 1u64 >= bytes.len() {
+                return .None
+            }
+            let esc = bytes[i + 1u64]
+            if esc == 34u8 {
+                out.push(34u8)
+            } else if esc == 92u8 {
+                out.push(92u8)
+            } else if esc == 47u8 {
+                out.push(47u8)
+            } else if esc == 110u8 {
+                out.push(10u8)
+            } else if esc == 114u8 {
+                out.push(13u8)
+            } else if esc == 116u8 {
+                out.push(9u8)
+            } else {
+                out.push(esc)
+            }
+            i = i + 2u64
+        } else if ch == 34u8 {
+            let s = bytes_to_str_lossy(out.view_of())
+            return .Some((move s, i + 1u64))
+        } else {
+            out.push(ch)
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+fn parse_json_scalar_at(bytes: [u8], start: u64) -> (str, u64) {
+    let i = start
+    let out = Vec.new<u8>()
+    while i < bytes.len() {
+        let ch = bytes[i]
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || json_is_ws(ch) {
+            break
+        }
+        out.push(ch)
+        i = i + 1u64
+    }
+    let s = bytes_to_str_lossy(out.view_of())
+    (move s, i)
+}
+
+pub fn new_stt_secure_map() -> std.SecureMap<str, str> {
+    let key_bytes: [u8; 16] = [
+        0x42u8, 0x4Eu8, 0x4Fu8, 0x58u8,
+        0x53u8, 0x54u8, 0x54u8, 0x30u8,
+        0x31u8, 0x32u8, 0x33u8, 0x34u8,
+        0x35u8, 0x36u8, 0x37u8, 0x38u8,
+    ]
+    std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+pub fn parse_json_fields_secure(raw_json: str) -> Result<std.SecureMap<str, str>, BnoxError> {
+    let bytes = std.bytes.of_str(raw_json)
+    let fields = new_stt_secure_map()
+    let i: u64 = 0u64
+    let found_brace = false
+    while i < bytes.len() {
+        if bytes[i] == 123u8 {
+            found_brace = true
+            i = i + 1u64
+            break
+        }
+        if !json_is_ws(bytes[i]) {
+            return .Err(.InvalidJson)
+        }
+        i = i + 1u64
+    }
+    if !found_brace {
+        return .Err(.InvalidJson)
+    }
+
+    while i < bytes.len() {
+        i = skip_json_ws(bytes, i)
+        if i >= bytes.len() {
+            break
+        }
+        if bytes[i] == 125u8 {
+            return .Ok(move fields)
+        }
+        if bytes[i] == 44u8 {
+            i = i + 1u64
+            continue
+        }
+        match parse_json_string_at(bytes, i) {
+            .Some((key, after_key)) => {
+                let pos = skip_json_ws(bytes, after_key)
+                if pos >= bytes.len() || bytes[pos] != 58u8 {
+                    return .Err(.InvalidJson)
+                }
+                pos = skip_json_ws(bytes, pos + 1u64)
+                if pos >= bytes.len() {
+                    return .Err(.InvalidJson)
+                }
+                if bytes[pos] == 34u8 {
+                    match parse_json_string_at(bytes, pos) {
+                        .Some((val, after_val)) => {
+                            fields.insert(move key, move val)
+                            i = after_val
+                        }
+                        .None => {
+                            return .Err(.InvalidJson)
+                        }
+                    }
+                } else {
+                    let (val, after_val) = parse_json_scalar_at(bytes, pos)
+                    fields.insert(move key, move val)
+                    i = after_val
+                }
+            }
+            .None => {
+                return .Err(.InvalidJson)
+            }
+        }
+    }
+    .Err(.InvalidJson)
+}
+
+pub fn parse_f64_simple(s: str) -> f64 {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0u64 {
+        return 0.0f64
+    }
+    let i: u64 = 0u64
+    let neg = false
+    if bytes[0u64] == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    let int_part: f64 = 0.0f64
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        int_part = int_part * 10.0f64 + (bytes[i] - 48u8).to_f64()
+        i = i + 1u64
+    }
+    let frac_part: f64 = 0.0f64
+    let div: f64 = 1.0f64
+    if i < bytes.len() && bytes[i] == 46u8 {
+        i = i + 1u64
+        while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            frac_part = frac_part * 10.0f64 + (bytes[i] - 48u8).to_f64()
+            div = div * 10.0f64
+            i = i + 1u64
+        }
+    }
+    let val = int_part + frac_part / div
+    if neg {
+        return 0.0f64 - val
+    }
+    val
+}
+
+pub fn parse_bool_simple(s: str) -> bool {
+    s == "true"
+}
+
+pub fn decode_stt_response(frame: [u8]) -> Result<SttTranscript, BnoxError> {
+    let hdr = decode_bnox_header(frame)?
+    let expected_len = BNOX_HEADER_BYTES + hdr.payload_len.to_u64()
+    if frame.len() < expected_len {
+        return .Err(.TruncatedPayload)
+    }
+    if hdr.code != BNOX_STATUS_OK {
+        return .Err(.WorkerError(hdr.code))
+    }
+    let payload = Vec.new<u8>()
+    let i: u64 = BNOX_HEADER_BYTES
+    while i < expected_len {
+        payload.push(frame[i])
+        i = i + 1u64
+    }
+    let raw_json = bytes_to_str_lossy(payload.view_of())
+    let fields = parse_json_fields_secure(raw_json)?
+    let text = try {
+        fields.get("text")?.clone()
+    } catch {
+        _ => return .Err(.InvalidJson)
+    }
+    let is_final = try {
+        parse_bool_simple(fields.get("is_final")?)
+    } catch {
+        std.NotFound { .. } => false
+    }
+    let confidence = try {
+        parse_f64_simple(fields.get("confidence")?)
+    } catch {
+        std.NotFound { .. } => 0.0f64
+    }
+    .Ok(SttTranscript {
+        text: move text,
+        is_final: is_final,
+        confidence: confidence,
+    })
+}
+
+@derive(Copy)
+pub struct BnoxSttClient {
+    pub pipe_handle: i64
+    pub connected: bool
+    pub last_activity_ms: u64
+    pub next_req_id: u32
+}
+
+pub fn BnoxSttClient.new() -> BnoxSttClient {
+    BnoxSttClient {
+        pipe_handle: INVALID_HANDLE_VAL,
+        connected: false,
+        last_activity_ms: 0u64,
+        next_req_id: 1u32,
+    }
+}
+
+pub fn BnoxSttClient.mark_activity(mut c: BnoxSttClient, now_ms: u64) {
+    c.last_activity_ms = now_ms
+}
+
+pub fn BnoxSttClient.should_idle_close(c: BnoxSttClient, now_ms: u64) -> bool {
+    if !c.connected {
+        return false
+    }
+    if now_ms < c.last_activity_ms {
+        return false
+    }
+    (now_ms - c.last_activity_ms) >= BNOX_IDLE_CLOSE_MS
+}
+
+pub fn BnoxSttClient.close(mut c: BnoxSttClient) needs { BnoxPipeWin } {
+    if c.pipe_handle != INVALID_HANDLE_VAL && c.pipe_handle != 0i64 {
+        let _ = BnoxPipeWin.close_handle(c.pipe_handle)
+    }
+    c.pipe_handle = INVALID_HANDLE_VAL
+    c.connected = false
+}
+
+pub fn BnoxSttClient.poll_idle_close(mut c: BnoxSttClient, now_ms: u64) -> bool needs { BnoxPipeWin } {
+    if !c.should_idle_close(now_ms) {
+        return false
+    }
+    c.close()
+    true
+}
+
+pub fn BnoxSttClient.connect_pipe(mut c: BnoxSttClient, pipe_name_utf16_ptr: u64, now_ms: u64) -> Result<(), BnoxError> needs { BnoxPipeWin } {
+    if pipe_name_utf16_ptr == 0u64 {
+        return .Err(.PipeIoFailed)
+    }
+    let h = BnoxPipeWin.create_file_w(
+        pipe_name_utf16_ptr,
+        GENERIC_READ_WRITE,
+        0u32,
+        0u64,
+        OPEN_EXISTING,
+        0u32,
+        0u64
+    )
+    if h == INVALID_HANDLE_VAL || h == 0i64 {
+        return .Err(.PipeIoFailed)
+    }
+    c.pipe_handle = h
+    c.connected = true
+    c.last_activity_ms = now_ms
+    .Ok(())
+}
+
+pub fn BnoxSttClient.send_frame(mut c: BnoxSttClient, buf_ptr: u64, len: u32, now_ms: u64) -> Result<u32, BnoxError> needs { BnoxPipeWin } {
+    if !c.connected || c.pipe_handle == INVALID_HANDLE_VAL {
+        return .Err(.NotConnected)
+    }
+    let written: u32 = 0u32
+    let ok = BnoxPipeWin.write_file(c.pipe_handle, buf_ptr, len, mut written, 0u64)
+    if ok == 0i32 {
+        return .Err(.PipeIoFailed)
+    }
+    c.last_activity_ms = now_ms
+    .Ok(written)
+}
+
+pub fn BnoxSttClient.read_chunk(mut c: BnoxSttClient, buf_ptr: u64, max_len: u32, now_ms: u64) -> Result<u32, BnoxError> needs { BnoxPipeWin } {
+    if !c.connected || c.pipe_handle == INVALID_HANDLE_VAL {
+        return .Err(.NotConnected)
+    }
+    let read_count: u32 = 0u32
+    let ok = BnoxPipeWin.read_file(c.pipe_handle, buf_ptr, max_len, mut read_count, 0u64)
+    if ok == 0i32 {
+        return .Err(.PipeIoFailed)
+    }
+    c.last_activity_ms = now_ms
+    .Ok(read_count)
+}

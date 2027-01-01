@@ -1,0 +1,247 @@
+namespace blood_win_stt
+
+// Local Voice Activity Detection (VAD) on 16 kHz mono PCM16 frames.
+// Uses mean-abs/RMS energy + zero-crossing rate + a 2-component GMM
+// (speech vs noise Gaussian log-likelihood ratio) with ~300ms pre-roll
+// and ~600ms hangover state machine.
+
+pub const VAD_FRAME_SAMPLES: u64 = 320u64
+pub const VAD_PRE_ROLL_FRAMES: u64 = 15u64
+pub const VAD_HANGOVER_FRAMES: u64 = 30u64
+
+pub const VAD_DEFAULT_NOISE_FLOOR: f64 = 180.0
+const VAD_PRE_ROLL_MAX_SAMPLES: u64 = 4800u64
+const VAD_SPEECH_MEAN_OFFSET: f64 = 1800.0
+const VAD_NOISE_SIGMA: f64 = 420.0
+const VAD_SPEECH_SIGMA: f64 = 1600.0
+
+@derive(Copy, Eq)
+pub enum VadState {
+    Idle,
+    SpeechActive,
+    Hangover,
+}
+
+pub enum VadEvent {
+    Silence,
+    SpeechOnset(Vec<i16>),
+    SpeechContinue(Vec<i16>),
+    SpeechOffset,
+}
+
+fn abs_i16_f64(sample: i16) -> f64 {
+    let v = sample.to_f64()
+    if v < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
+fn compute_frame_energy(pcm16: [i16]) -> f64 {
+    let n = pcm16.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sum_abs: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        sum_abs = sum_abs + abs_i16_f64(pcm16[i])
+        i = i + 1u64
+    }
+    sum_abs / (n.to_f64())
+}
+
+fn compute_zero_crossing_rate(pcm16: [i16]) -> f64 {
+    let n = pcm16.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let crossings: u64 = 0u64
+    let prev_neg = pcm16[0] < 0i16
+    let i: u64 = 1u64
+    while i < n {
+        let cur_neg = pcm16[i] < 0i16
+        if cur_neg != prev_neg {
+            crossings = crossings + 1u64
+        }
+        prev_neg = cur_neg
+        i = i + 1u64
+    }
+    (crossings.to_f64()) / ((n - 1u64).to_f64())
+}
+
+// 2-component Gaussian log-likelihood ratio (ignoring shared constant terms):
+// LLR = -(x - mu_s)^2 / (2 * sigma_s^2) + (x - mu_n)^2 / (2 * sigma_n^2)
+fn gmm_speech_llr(energy: f64, noise_floor: f64) -> f64 {
+    let mu_n = if noise_floor > 20.0 { noise_floor } else { 20.0 }
+    let mu_s = mu_n + VAD_SPEECH_MEAN_OFFSET
+    let dn = energy - mu_n
+    let ds = energy - mu_s
+    let var_n = 2.0 * VAD_NOISE_SIGMA * VAD_NOISE_SIGMA
+    let var_s = 2.0 * VAD_SPEECH_SIGMA * VAD_SPEECH_SIGMA
+    ((dn * dn) / var_n) - ((ds * ds) / var_s)
+}
+
+// Returns true if the 16 kHz mono PCM16 frame contains speech based on
+// mean-abs energy, zero-crossing rate, and 2-component GMM log-likelihood.
+pub fn frame_is_speech(pcm16: [i16], noise_floor: f64) -> bool {
+    if pcm16.len() == 0u64 {
+        return false
+    }
+    let energy = compute_frame_energy(pcm16)
+    let floor = if noise_floor > 20.0 { noise_floor } else { 20.0 }
+    if energy < floor * 2.2 {
+        return false
+    }
+    let zcr = compute_zero_crossing_rate(pcm16)
+    // Reject pure DC / ultra-low hum and extreme wideband hiss unless energy is high.
+    let zcr_plausible = zcr >= 0.005 && zcr <= 0.48
+    let llr = gmm_speech_llr(energy, floor)
+    if zcr_plausible && llr > 0.0 {
+        true
+    } else {
+        energy >= floor * 5.0
+    }
+}
+
+pub struct LocalVad {
+    current_state: VadState,
+    noise_floor: f64,
+    pre_roll: Vec<i16>,
+    hangover_remaining: u64,
+}
+
+pub fn LocalVad.new() -> LocalVad {
+    LocalVad {
+        current_state: VadState.Idle,
+        noise_floor: VAD_DEFAULT_NOISE_FLOOR,
+        pre_roll: Vec.with_capacity(VAD_PRE_ROLL_MAX_SAMPLES),
+        hangover_remaining: 0u64,
+    }
+}
+
+pub fn LocalVad.state(vad: LocalVad) -> VadState {
+    vad.current_state
+}
+
+pub fn LocalVad.pre_roll_len_samples(vad: LocalVad) -> u64 {
+    vad.pre_roll.len()
+}
+
+pub fn LocalVad.hangover_remaining_frames(vad: LocalVad) -> u64 {
+    vad.hangover_remaining
+}
+
+pub fn LocalVad.reset(mut vad: LocalVad) {
+    vad.current_state = VadState.Idle
+    vad.noise_floor = VAD_DEFAULT_NOISE_FLOOR
+    vad.pre_roll.clear()
+    vad.hangover_remaining = 0u64
+}
+
+fn push_pre_roll(mut vad: LocalVad, frame: [i16]) {
+    let i: u64 = 0u64
+    let n = frame.len()
+    while i < n {
+        vad.pre_roll.push(frame[i])
+        i = i + 1u64
+    }
+    let cur_len = vad.pre_roll.len()
+    if cur_len > VAD_PRE_ROLL_MAX_SAMPLES {
+        let excess = cur_len - VAD_PRE_ROLL_MAX_SAMPLES
+        let keep = VAD_PRE_ROLL_MAX_SAMPLES
+        let trimmed: Vec<i16> = Vec.with_capacity(keep)
+        let j: u64 = 0u64
+        while j < keep {
+            trimmed.push(vad.pre_roll[excess + j])
+            j = j + 1u64
+        }
+        vad.pre_roll = trimmed
+    }
+}
+
+fn drain_pre_roll_with_frame(mut vad: LocalVad, frame: [i16]) -> Vec<i16> {
+    let total = vad.pre_roll.len() + frame.len()
+    let out: Vec<i16> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    let pre_len = vad.pre_roll.len()
+    while i < pre_len {
+        out.push(vad.pre_roll[i])
+        i = i + 1u64
+    }
+    vad.pre_roll.clear()
+    let j: u64 = 0u64
+    let fn_len = frame.len()
+    while j < fn_len {
+        out.push(frame[j])
+        j = j + 1u64
+    }
+    out
+}
+
+fn copy_frame(frame: [i16]) -> Vec<i16> {
+    let n = frame.len()
+    let out: Vec<i16> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(frame[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn LocalVad.process_frame(mut vad: LocalVad, frame: [i16]) -> VadEvent {
+    let is_speech = frame_is_speech(frame, vad.noise_floor)
+    match vad.current_state {
+        VadState.Idle => {
+            if is_speech {
+                let onset_audio = drain_pre_roll_with_frame(mut vad, frame)
+                vad.current_state = VadState.SpeechActive
+                vad.hangover_remaining = VAD_HANGOVER_FRAMES
+                VadEvent.SpeechOnset(onset_audio)
+            } else {
+                let energy = compute_frame_energy(frame)
+                if energy > 0.0 && energy < vad.noise_floor * 2.0 {
+                    vad.noise_floor = vad.noise_floor * 0.95 + energy * 0.05
+                }
+                push_pre_roll(mut vad, frame)
+                VadEvent.Silence
+            }
+        }
+        VadState.SpeechActive => {
+            if is_speech {
+                vad.hangover_remaining = VAD_HANGOVER_FRAMES
+                VadEvent.SpeechContinue(copy_frame(frame))
+            } else {
+                vad.current_state = VadState.Hangover
+                if vad.hangover_remaining > 0u64 {
+                    vad.hangover_remaining = vad.hangover_remaining - 1u64
+                }
+                if vad.hangover_remaining == 0u64 {
+                    vad.current_state = VadState.Idle
+                    VadEvent.SpeechOffset
+                } else {
+                    VadEvent.SpeechContinue(copy_frame(frame))
+                }
+            }
+        }
+        VadState.Hangover => {
+            if is_speech {
+                vad.current_state = VadState.SpeechActive
+                vad.hangover_remaining = VAD_HANGOVER_FRAMES
+                VadEvent.SpeechContinue(copy_frame(frame))
+            } else {
+                if vad.hangover_remaining > 0u64 {
+                    vad.hangover_remaining = vad.hangover_remaining - 1u64
+                }
+                if vad.hangover_remaining == 0u64 {
+                    vad.current_state = VadState.Idle
+                    VadEvent.SpeechOffset
+                } else {
+                    VadEvent.SpeechContinue(copy_frame(frame))
+                }
+            }
+        }
+    }
+}
