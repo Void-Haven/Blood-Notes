@@ -432,7 +432,7 @@ priv fn run_self_test_e2e(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32W
     if exit_code == 0u32 { 0u8 } else { 4u8 }
 }
 
-priv fn run_pipe_server(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Random } {
+priv fn run_pipe_server(move cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Random } {
     let h_in = Kernel32Io.GetStdHandle(STD_INPUT_HANDLE)
     let h_out = Kernel32Io.GetStdHandle(STD_OUTPUT_HANDLE)
     if h_in == 0u64 || h_in == INVALID_HANDLE_VALUE || h_out == 0u64 || h_out == INVALID_HANDLE_VALUE {
@@ -499,7 +499,7 @@ pub fn main() -> u8 {
             if self_test {
                 run_self_test_e2e(cfg)
             } else {
-                run_pipe_server(cfg)
+                run_pipe_server(move cfg)
             }
         }
     }

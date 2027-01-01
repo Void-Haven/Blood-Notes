@@ -3,7 +3,7 @@ Package {
     version: "0.1.0",
     entry: "blood_onnx_worker.main",
     deps: [
-        Dep { name: "blood_win_onnx" },
+        Dep { name: "blood_win_onnx", allow_ffi: true },
     ],
     ffi: Ffi {
         symbols: [
