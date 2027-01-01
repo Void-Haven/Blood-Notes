@@ -1,0 +1,424 @@
+namespace blood_win_media
+
+// ============================================================================
+// Offline Unit Tests for blood-win-media (Pure Blood 0.0.26)
+//
+// Covers:
+//   1. Lazy capture state transitions, default-OFF replay, idle invariants,
+//      2-surface NV12 pool ping-pong.
+//   2. DXGI_ERROR_ACCESS_LOST / DXGI_ERROR_DEVICE_REMOVED exponential backoff
+//      (50, 100, 200, 400, 800, 1000, 1000 ms) and reset on recovery.
+//   3. 24 MB H.264 ring byte-cap eviction, oversize drop, armed gating,
+//      Annex-B 3-byte & 4-byte start code SPS/PPS/IDR parsing, IDR snapshot.
+//   4. 3.5 MB audio ring byte-cap eviction, loopback+mic PCM16 saturation
+//      mixing, LE byte roundtrip, PTS window slicing, WASAPI lifecycle.
+//   5. Zero-re-encode MP4 remux (ftyp/moov/mdat + avcC + AVCC framing).
+//   6. Fragmented MP4 (ftyp/moov/mvex + 3 moof/mdat fragments) with simulated
+//      mid-fragment crash truncation.
+// ============================================================================
+
+fn make_bytes_filled(len: u64, val: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        out.push(val)
+    }
+    out
+}
+
+fn make_annex_b_sps() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)
+    out.push(0x67u8) // NALU type 7 (SPS)
+    out.push(0x42u8) // baseline profile
+    out.push(0x00u8) // compat
+    out.push(0x1Fu8) // level 3.1
+    out
+}
+
+fn make_annex_b_pps() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)    // 3-byte start code
+    out.push(0x68u8) // NALU type 8 (PPS)
+    out.push(0xCEu8)
+    out.push(0x38u8)
+    out.push(0x80u8)
+    out
+}
+
+fn make_annex_b_idr(payload_len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(5u64 + payload_len)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)
+    out.push(0x65u8) // NALU type 5 (IDR)
+    for i in 0u64..payload_len {
+        out.push((i & 0xFFu64).to_u8())
+    }
+    out
+}
+
+fn make_annex_b_pframe(payload_len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64 + payload_len)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)    // 3-byte start code
+    out.push(0x41u8) // NALU type 1 (non-IDR slice)
+    for i in 0u64..payload_len {
+        out.push(((i + 17u64) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+fn contains_fourcc(data: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if data.len() < 4u64 {
+        return false
+    }
+    let limit = data.len() - 3u64
+    for i in 0u64..limit {
+        if data[i] == b0 && data[i + 1u64] == b1 && data[i + 2u64] == b2 && data[i + 3u64] == b3 {
+            return true
+        }
+    }
+    false
+}
+
+fn slice_vec_u8(data: Vec<u8>, len: u64) -> Vec<u8> {
+    let n = if len > data.len() { data.len() } else { len }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(data[i])
+    }
+    out
+}
+
+// ---- 1. Lazy Capture State Machine & NV12 Pool Ping-Pong ----
+
+test "capture_lazy_lifecycle_and_idle_invariants" {
+    let cfg = capture_config_default()
+    let eng = capture_engine_new(cfg)
+
+    assert (eng.state) == (CAPTURE_UNLOADED)
+    assert(!eng.replay_armed)
+    assert (eng.live_com_refs) == (0u64)
+    assert (eng.vram_bytes) == (0u64)
+    assert(!capture_simulate_frame(mut eng))
+
+    // Cannot jump directly from Unloaded to Active
+    assert(!capture_transition(mut eng, CAPTURE_ACTIVE))
+    assert (eng.state) == (CAPTURE_UNLOADED)
+
+    // Unloaded -> Starting -> Active
+    assert(capture_transition(mut eng, CAPTURE_STARTING))
+    assert (eng.state) == (CAPTURE_STARTING)
+    assert (eng.live_com_refs) == (0u64)
+    assert (eng.vram_bytes) == (0u64)
+
+    assert(capture_transition(mut eng, CAPTURE_ACTIVE))
+    assert (eng.state) == (CAPTURE_ACTIVE)
+    assert(eng.live_com_refs > 0u64)
+    assert(eng.vram_bytes > 0u64)
+
+    // Replay arming toggle
+    capture_arm_replay(mut eng, true)
+    assert(eng.replay_armed)
+    capture_arm_replay(mut eng, false)
+    assert(!eng.replay_armed)
+
+    // 2-surface NV12 pool ping-pong
+    assert(capture_simulate_frame(mut eng))
+    assert (eng.nv12_read_idx) == (0u64)
+    assert (eng.nv12_write_idx) == (1u64)
+    assert (eng.frames_captured) == (1u64)
+
+    assert(capture_simulate_frame(mut eng))
+    assert (eng.nv12_read_idx) == (1u64)
+    assert (eng.nv12_write_idx) == (0u64)
+    assert (eng.frames_captured) == (2u64)
+
+    assert(capture_simulate_frame(mut eng))
+    assert (eng.nv12_read_idx) == (0u64)
+    assert (eng.nv12_write_idx) == (1u64)
+    assert (eng.frames_captured) == (3u64)
+
+    // Active -> Draining -> Unloaded releases all COM refs & VRAM
+    assert(capture_transition(mut eng, CAPTURE_DRAINING))
+    assert (eng.state) == (CAPTURE_DRAINING)
+    assert(capture_transition(mut eng, CAPTURE_UNLOADED))
+    assert (eng.state) == (CAPTURE_UNLOADED)
+    assert (eng.live_com_refs) == (0u64)
+    assert (eng.vram_bytes) == (0u64)
+    assert (eng.nv12_write_idx) == (0u64)
+    assert (eng.nv12_read_idx) == (0u64)
+}
+
+// ---- 2. DXGI Error Classification & Exponential Backoff ----
+
+test "dxgi_error_backoff_schedule_and_reset" {
+    assert(capture_is_device_error(DXGI_ERROR_ACCESS_LOST))
+    assert(capture_is_device_error(DXGI_ERROR_DEVICE_REMOVED))
+    assert(capture_is_device_error(DXGI_ERROR_DEVICE_RESET))
+    assert(!capture_is_device_error(0i32))
+
+    let b = backoff_new(BACKOFF_BASE_MS, BACKOFF_MAX_MS)
+    assert (backoff_next_delay_ms(mut b)) == (50u32)
+    assert (backoff_next_delay_ms(mut b)) == (100u32)
+    assert (backoff_next_delay_ms(mut b)) == (200u32)
+    assert (backoff_next_delay_ms(mut b)) == (400u32)
+    assert (backoff_next_delay_ms(mut b)) == (800u32)
+    assert (backoff_next_delay_ms(mut b)) == (1000u32)
+    assert (backoff_next_delay_ms(mut b)) == (1000u32)
+    assert (b.attempts) == (7u32)
+
+    backoff_reset(mut b)
+    assert (b.attempts) == (0u32)
+    assert (backoff_next_delay_ms(mut b)) == (50u32)
+}
+
+// ---- 3. 24 MB H.264 Ring, Annex-B Parsing & IDR Snapshot ----
+
+test "annex_b_parsing_3_and_4_byte_start_codes" {
+    let sps = make_annex_b_sps()
+    let pps = make_annex_b_pps()
+    let idr = make_annex_b_idr(16u64)
+
+    let stream = Vec.new<u8>()
+    for i in 0u64..sps.len() { stream.push(sps[i]) }
+    for i in 0u64..pps.len() { stream.push(pps[i]) }
+    for i in 0u64..idr.len() { stream.push(idr[i]) }
+
+    let nalus = parse_annex_b_nalus(stream)
+    assert (nalus.len()) == (3u64)
+    assert (nalus[0u64].start_code_len) == (4u64)
+    assert (nalus[0u64].nalu_type) == (7u8)
+    assert (nalus[1u64].start_code_len) == (3u64)
+    assert (nalus[1u64].nalu_type) == (8u8)
+    assert (nalus[2u64].start_code_len) == (4u64)
+    assert (nalus[2u64].nalu_type) == (5u8)
+
+    assert(annex_b_has_idr(stream))
+    assert(!annex_b_has_idr(make_annex_b_pframe(12u64)))
+
+    let extracted_sps = extract_nalu_by_type(stream, 7u8)
+    assert (extracted_sps.len()) == (4u64)
+    assert (extracted_sps[0u64]) == (0x67u8)
+
+    let extracted_pps = extract_nalu_by_type(stream, 8u8)
+    assert (extracted_pps.len()) == (4u64)
+    assert (extracted_pps[0u64]) == (0x68u8)
+}
+
+test "h264_ring_armed_gating_eviction_and_oversize" {
+    let ring = h264_ring_new(H264_RING_CAP_BYTES)
+    assert(!ring.armed)
+    assert (ring.cap_bytes) == (25165824u64)
+
+    // Unarmed push is ignored
+    assert(!h264_ring_push(mut ring, make_annex_b_idr(64u64), 0i64, 0i64, 333333i64))
+    assert (ring.pushed_packets) == (0u64)
+
+    h264_ring_set_armed(mut ring, true)
+
+    // Oversize drop (> 24 MB)
+    assert(!h264_ring_push(mut ring, make_bytes_filled(H264_RING_CAP_BYTES + 1u64, 0xAAu8), 0i64, 0i64, 333333i64))
+    assert (ring.dropped_oversize) == (1u64)
+    assert (ring.total_bytes) == (0u64)
+
+    // Eviction with smaller cap for fast deterministic test
+    let small = h264_ring_new(100u64)
+    h264_ring_set_armed(mut small, true)
+    assert(h264_ring_push(mut small, make_annex_b_pframe(36u64), 100i64, 100i64, 333333i64)) // 40 B
+    assert(h264_ring_push(mut small, make_annex_b_pframe(36u64), 200i64, 200i64, 333333i64)) // 40 B -> 80 B
+    assert(h264_ring_push(mut small, make_annex_b_pframe(36u64), 300i64, 300i64, 333333i64)) // 40 B -> evicts first
+    assert (small.evicted_packets) == (1u64)
+    assert (small.total_bytes) == (80u64)
+    assert(small.total_bytes <= small.cap_bytes)
+
+    h264_ring_clear(mut small)
+    assert (small.total_bytes) == (0u64)
+    assert (small.packets.len()) == (0u64)
+}
+
+test "h264_ring_snapshot_cuts_at_idr_boundary" {
+    let ring = h264_ring_new(H264_RING_CAP_BYTES)
+    h264_ring_set_armed(mut ring, true)
+
+    // Leading P-frame before first IDR must be excluded from snapshot
+    assert(h264_ring_push(mut ring, make_annex_b_pframe(10u64), 0i64, 0i64, 333333i64))
+
+    // SPS + PPS + IDR
+    let sps = make_annex_b_sps()
+    let pps = make_annex_b_pps()
+    let idr = make_annex_b_idr(20u64)
+    let key_pkt = Vec.new<u8>()
+    for i in 0u64..sps.len() { key_pkt.push(sps[i]) }
+    for i in 0u64..pps.len() { key_pkt.push(pps[i]) }
+    for i in 0u64..idr.len() { key_pkt.push(idr[i]) }
+    assert(h264_ring_push(mut ring, key_pkt, 333333i64, 333333i64, 333333i64))
+
+    // Trailing P-frame included
+    assert(h264_ring_push(mut ring, make_annex_b_pframe(10u64), 666666i64, 666666i64, 333333i64))
+
+    let snap = h264_ring_snapshot_from_idr(ring)
+    assert(snap.has_idr)
+    assert (snap.packets.len()) == (2u64)
+    assert(snap.packets[0u64].is_idr)
+    assert(snap.sps.len() > 0u64)
+    assert(snap.pps.len() > 0u64)
+}
+
+// ---- 4. 3.5 MB Audio Ring, PCM16 Mixing, LE Roundtrip & PTS Slicing ----
+
+test "pcm16_saturation_mixing_and_le_roundtrip" {
+    // Positive clamp
+    assert mix_pcm16_sample(30000i16, 10000i16) == 32767i16
+    // Negative clamp
+    assert mix_pcm16_sample(-30000i16, -10000i16) == -32768i16
+    // Normal sum
+    assert mix_pcm16_sample(1200i16, -200i16) == 1000i16
+
+    let a = Vec.new<i16>()
+    a.push(30000i16)
+    a.push(-30000i16)
+    a.push(500i16)
+    let b = Vec.new<i16>()
+    b.push(5000i16)
+    b.push(-5000i16)
+    b.push(-1000i16)
+
+    let mixed = mix_pcm16_buffers(a, b)
+    assert (mixed.len()) == (3u64)
+    assert (mixed[0u64]) == (32767i16)
+    assert (mixed[1u64]) == (-32768i16)
+    assert (mixed[2u64]) == (-500i16)
+
+    let bytes = pcm16_to_bytes_le(mixed)
+    assert (bytes.len()) == (6u64)
+    let decoded = bytes_le_to_pcm16(bytes)
+    assert (decoded.len()) == (3u64)
+    assert (decoded[0u64]) == (32767i16)
+    assert (decoded[1u64]) == (-32768i16)
+    assert (decoded[2u64]) == (-500i16)
+}
+
+test "audio_ring_cap_eviction_and_pts_slice" {
+    let ring = audio_ring_new(AUDIO_RING_CAP_BYTES)
+    assert (ring.cap_bytes) == (3670016u64)
+    assert(!ring.armed)
+    assert(!audio_ring_push(mut ring, make_bytes_filled(16u64, 1u8), 0i64, 1000i64, 48000u32, 2u16))
+
+    audio_ring_set_armed(mut ring, true)
+    assert(!audio_ring_push(mut ring, make_bytes_filled(AUDIO_RING_CAP_BYTES + 1u64, 2u8), 0i64, 1000i64, 48000u32, 2u16))
+    assert (ring.dropped_oversize) == (1u64)
+
+    let small = audio_ring_new(100u64)
+    audio_ring_set_armed(mut small, true)
+    assert(audio_ring_push(mut small, make_bytes_filled(40u64, 1u8), 1000i64, 1000i64, 48000u32, 2u16))
+    assert(audio_ring_push(mut small, make_bytes_filled(40u64, 2u8), 2000i64, 1000i64, 48000u32, 2u16))
+    assert(audio_ring_push(mut small, make_bytes_filled(40u64, 3u8), 3000i64, 1000i64, 48000u32, 2u16))
+    assert (small.evicted_packets) == (1u64)
+    assert (small.total_bytes) == (80u64)
+
+    let sliced = audio_ring_slice_pts(small, 2000i64, 2500i64)
+    assert (sliced.len()) == (1u64)
+    assert (sliced[0u64].pts_100ns) == (2000i64)
+
+    audio_ring_clear(mut small)
+    assert (small.total_bytes) == (0u64)
+
+    // WASAPI lifecycle deterministic ref count zero on stop
+    let cfg = audio_capture_config_default()
+    let wasapi = wasapi_capture_new(cfg)
+    assert (wasapi.live_com_refs) == (0u64)
+    assert(wasapi_capture_start(mut wasapi))
+    assert(wasapi.running)
+    assert(wasapi.live_com_refs > 0u64)
+    wasapi_capture_stop(mut wasapi)
+    assert(!wasapi.running)
+    assert (wasapi.live_com_refs) == (0u64)
+}
+
+// ---- 5. Zero-Re-Encode MP4 Remux (ftyp/moov/mdat + avcC + AVCC) ----
+
+test "remux_snapshot_to_mp4_boxes_and_avcc" {
+    let ring = h264_ring_new(H264_RING_CAP_BYTES)
+    h264_ring_set_armed(mut ring, true)
+
+    let sps = make_annex_b_sps()
+    let pps = make_annex_b_pps()
+    let idr = make_annex_b_idr(24u64)
+    let key_pkt = Vec.new<u8>()
+    for i in 0u64..sps.len() { key_pkt.push(sps[i]) }
+    for i in 0u64..pps.len() { key_pkt.push(pps[i]) }
+    for i in 0u64..idr.len() { key_pkt.push(idr[i]) }
+    assert(h264_ring_push(mut ring, key_pkt, 0i64, 0i64, 333333i64))
+    assert(h264_ring_push(mut ring, make_annex_b_pframe(16u64), 333333i64, 333333i64, 333333i64))
+
+    let avcc = annex_b_to_avcc(key_pkt)
+    assert(avcc.len() > 0u64)
+    // First 4 bytes must be BE length of SPS payload (4 bytes)
+    assert (avcc[0u64]) == (0u8)
+    assert (avcc[1u64]) == (0u8)
+    assert (avcc[2u64]) == (0u8)
+    assert (avcc[3u64]) == (4u8)
+
+    let snap = h264_ring_snapshot_from_idr(ring)
+    let mp4 = remux_snapshot_to_mp4(snap, DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS, Vec.new<AudioPacket>())
+    assert(mp4.len() > 100u64)
+    assert(contains_fourcc(mp4, 0x66u8, 0x74u8, 0x79u8, 0x70u8)) // ftyp
+    assert(contains_fourcc(mp4, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8)) // moov
+    assert(contains_fourcc(mp4, 0x61u8, 0x76u8, 0x63u8, 0x43u8)) // avcC
+    assert(contains_fourcc(mp4, 0x6Du8, 0x64u8, 0x61u8, 0x74u8)) // mdat
+}
+
+// ---- 6. Fragmented MP4 & Mid-Fragment Crash Truncation ----
+
+test "fmp4_three_fragments_and_crash_truncation" {
+    let sps = extract_nalu_by_type(make_annex_b_sps(), 7u8)
+    let pps = extract_nalu_by_type(make_annex_b_pps(), 8u8)
+    let w = fmp4_writer_new(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS, sps, pps)
+
+    let init_bytes = fmp4_write_init_segment(mut w)
+    assert(init_bytes > 0u64)
+    assert(w.init_written)
+
+    let frag1 = Vec.new<H264Packet>()
+    frag1.push(H264Packet { data: make_annex_b_idr(24u64), pts_100ns: 0i64, dts_100ns: 0i64, duration_100ns: 333333i64, is_idr: true })
+    let f1_bytes = fmp4_write_fragment(mut w, frag1)
+    assert(f1_bytes > 0u64)
+
+    let frag2 = Vec.new<H264Packet>()
+    frag2.push(H264Packet { data: make_annex_b_pframe(20u64), pts_100ns: 333333i64, dts_100ns: 333333i64, duration_100ns: 333333i64, is_idr: false })
+    let f2_bytes = fmp4_write_fragment(mut w, frag2)
+    assert(f2_bytes > 0u64)
+
+    let frag3 = Vec.new<H264Packet>()
+    frag3.push(H264Packet { data: make_annex_b_pframe(20u64), pts_100ns: 666666i64, dts_100ns: 666666i64, duration_100ns: 333333i64, is_idr: false })
+    let f3_bytes = fmp4_write_fragment(mut w, frag3)
+    assert(f3_bytes > 0u64)
+
+    // Complete 3-fragment validation
+    let ok = fmp4_validate(w.output)
+    assert(ok.has_ftyp)
+    assert(ok.has_moov)
+    assert(ok.has_mvex)
+    assert (ok.valid_fragments) == (3u32)
+    assert(!ok.truncated_tail)
+    assert (ok.valid_bytes_end) == (w.output.len())
+
+    // Simulated mid-fragment crash truncation inside fragment 3
+    let cut_len = init_bytes + f1_bytes + f2_bytes + (f3_bytes / 2u64)
+    let truncated = slice_vec_u8(w.output, cut_len)
+    let bad = fmp4_validate(truncated)
+    assert(bad.has_ftyp)
+    assert(bad.has_moov)
+    assert(bad.has_mvex)
+    assert (bad.valid_fragments) == (2u32)
+    assert(bad.truncated_tail)
+    assert (bad.valid_bytes_end) == (init_bytes + f1_bytes + f2_bytes)
+}

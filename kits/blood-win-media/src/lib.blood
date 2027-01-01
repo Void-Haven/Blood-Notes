@@ -1,0 +1,18 @@
+namespace blood_win_media
+
+pub const BLOOD_WIN_MEDIA_VERSION: str = "0.1.0"
+pub const H264_RING_CAP_BYTES: u64 = 25165824u64
+pub const AUDIO_RING_CAP_BYTES: u64 = 3670016u64
+pub const NV12_POOL_COUNT: u64 = 2u64
+pub const BACKOFF_BASE_MS: u32 = 50u32
+pub const BACKOFF_MAX_MS: u32 = 1000u32
+pub const DEFAULT_VIDEO_WIDTH: u32 = 1280u32
+pub const DEFAULT_VIDEO_HEIGHT: u32 = 720u32
+pub const DEFAULT_VIDEO_FPS: u32 = 30u32
+pub const DEFAULT_GOP_SECONDS: u32 = 2u32
+pub const DEFAULT_AUDIO_SAMPLE_RATE: u32 = 48000u32
+pub const DEFAULT_AUDIO_CHANNELS: u16 = 2u16
+
+pub fn blood_win_media_version() -> str {
+    BLOOD_WIN_MEDIA_VERSION
+}

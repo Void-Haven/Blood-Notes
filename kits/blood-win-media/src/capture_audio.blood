@@ -1,0 +1,306 @@
+namespace blood_win_media
+
+// ============================================================================
+// WASAPI Audio Capture State & PCM16 Mixing (Pure Blood 0.0.26)
+// ============================================================================
+
+@derive(Copy)
+pub struct AudioCaptureConfig {
+    pub sample_rate: u32
+    pub channels: u16
+    pub event_driven: bool
+    pub ring_cap_bytes: u64
+}
+
+pub fn audio_capture_config_default() -> AudioCaptureConfig {
+    AudioCaptureConfig {
+        sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
+        channels: DEFAULT_AUDIO_CHANNELS,
+        event_driven: true,
+        ring_cap_bytes: AUDIO_RING_CAP_BYTES,
+    }
+}
+
+pub fn mix_pcm16_sample(a: i16, b: i16) -> i16 {
+    let sum: i32 = a.to_i32() + b.to_i32()
+    if sum > 32767i32 {
+        32767i16
+    } else if sum < -32768i32 {
+        -32768i16
+    } else {
+        sum.to_i16()
+    }
+}
+
+pub fn mix_pcm16_buffers(a: Vec<i16>, b: Vec<i16>) -> Vec<i16> {
+    let len_a = a.len()
+    let len_b = b.len()
+    let out_len = if len_a > len_b { len_a } else { len_b }
+    let out = Vec.with_capacity<i16>(out_len)
+    for i in 0u64..out_len {
+        let sa = if i < len_a { a[i] } else { 0i16 }
+        let sb = if i < len_b { b[i] } else { 0i16 }
+        out.push(mix_pcm16_sample(sa, sb))
+    }
+    out
+}
+
+pub fn pcm16_to_bytes_le(samples: Vec<i16>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(samples.len() * 2u64)
+    for i in 0u64..samples.len() {
+        let v: i32 = samples[i].to_i32() & 65535i32
+        let lo: u8 = (v & 255i32).to_u8()
+        let hi: u8 = ((v >> 8i32) & 255i32).to_u8()
+        out.push(lo)
+        out.push(hi)
+    }
+    out
+}
+
+pub fn bytes_le_to_pcm16(bytes: Vec<u8>) -> Vec<i16> {
+    let count = bytes.len() / 2u64
+    let out = Vec.with_capacity<i16>(count)
+    for i in 0u64..count {
+        let lo: i32 = bytes[i * 2u64].to_i32() & 255i32
+        let hi: i32 = bytes[i * 2u64 + 1u64].to_i32() & 255i32
+        let raw: i32 = lo | (hi << 8i32)
+        let signed: i32 = if raw >= 32768i32 { raw - 65536i32 } else { raw }
+        out.push(signed.to_i16())
+    }
+    out
+}
+
+@derive(Copy)
+pub struct WasapiCaptureState {
+    pub config: AudioCaptureConfig
+    pub running: bool
+    pub event_driven: bool
+    pub live_com_refs: u64
+    pub frames_captured: u64
+}
+
+pub fn wasapi_capture_new(config: AudioCaptureConfig) -> WasapiCaptureState {
+    WasapiCaptureState {
+        config: config,
+        running: false,
+        event_driven: config.event_driven,
+        live_com_refs: 0u64,
+        frames_captured: 0u64,
+    }
+}
+
+pub fn wasapi_capture_start(mut st: WasapiCaptureState) -> bool {
+    if st.running {
+        return false
+    }
+    st.running = true
+    st.event_driven = st.config.event_driven
+    st.live_com_refs = 2u64
+    true
+}
+
+pub fn wasapi_capture_stop(mut st: WasapiCaptureState) {
+    st.running = false
+    st.live_com_refs = 0u64
+}
+
+// ============================================================================
+// Win64 WASAPI Loopback + Event-Driven Capture FFI (Pure Blood 0.0.26)
+// ============================================================================
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const COINIT_MULTITHREADED: u32 = 0u32
+pub const CLSCTX_ALL: u32 = 23u32
+
+pub const E_RENDER: u32 = 0u32
+pub const E_CAPTURE: u32 = 1u32
+pub const E_CONSOLE: u32 = 0u32
+pub const E_MULTIMEDIA: u32 = 1u32
+
+pub const AUDCLNT_SHAREMODE_SHARED: u32 = 0u32
+pub const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x00020000u32
+pub const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x00040000u32
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2u32
+
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_TIMEOUT: u32 = 258u32
+pub const INFINITE_WAIT_MS: u32 = 0xFFFFFFFFu32
+
+pub const WAVE_FORMAT_PCM: u16 = 1u16
+pub const MF_VERSION: u32 = 0x00020070u32
+pub const MFSTARTUP_LITE: u32 = 1u32
+
+@repr(C) @derive(Copy)
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+@repr(C) @derive(Copy)
+pub struct WAVEFORMATEX {
+    pub w_format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub w_bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+pub fn guid_clsid_mm_device_enumerator() -> GUID {
+    GUID {
+        data1: 0xBCDE0395u32,
+        data2: 0xE52Fu16,
+        data3: 0x467Cu16,
+        data4: [0x8Eu8, 0x3Du8, 0xC4u8, 0x57u8, 0x92u8, 0x91u8, 0x69u8, 0x2Eu8],
+    }
+}
+
+pub fn guid_iid_imm_device_enumerator() -> GUID {
+    GUID {
+        data1: 0xA95664D2u32,
+        data2: 0x9614u16,
+        data3: 0x4F35u16,
+        data4: [0xA7u8, 0x46u8, 0xDEu8, 0x8Du8, 0xB6u8, 0x36u8, 0x17u8, 0xE6u8],
+    }
+}
+
+pub fn guid_iid_iaudio_client() -> GUID {
+    GUID {
+        data1: 0x1CB9AD4Cu32,
+        data2: 0xDBFAu16,
+        data3: 0x4C32u16,
+        data4: [0xB1u8, 0x78u8, 0xC2u8, 0xF5u8, 0x68u8, 0xA7u8, 0x03u8, 0xB2u8],
+    }
+}
+
+pub fn guid_iid_iaudio_capture_client() -> GUID {
+    GUID {
+        data1: 0xC8ADBD64u32,
+        data2: 0xE71Eu16,
+        data3: 0x48A0u16,
+        data4: [0xA4u8, 0xDEu8, 0x18u8, 0x5Cu8, 0x39u8, 0x5Cu8, 0xD3u8, 0x17u8],
+    }
+}
+
+pub fn waveformatex_pcm16(sample_rate: u32, channels: u16) -> WAVEFORMATEX {
+    let block_align: u16 = channels * 2u16
+    WAVEFORMATEX {
+        w_format_tag: WAVE_FORMAT_PCM,
+        n_channels: channels,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: sample_rate * block_align.to_u32(),
+        n_block_align: block_align,
+        w_bits_per_sample: 16u16,
+        cb_size: 0u16,
+    }
+}
+
+// Separate @indirect COM vtable dispatch table (per Blood 0.0.26 rule).
+pub extern service WasapiComVtbl {
+    @indirect fn release(fp: u64, obj: u64) -> u32;
+    @indirect fn enum_get_default_endpoint(fp: u64, obj: u64, data_flow: u32, role: u32, mut out_dev: u64) -> i32;
+    @indirect fn dev_activate(fp: u64, obj: u64, iid: GUID, cls_ctx: u32, params: u64, mut out_iface: u64) -> i32;
+    @indirect fn ac_initialize(fp: u64, obj: u64, share_mode: u32, stream_flags: u32, hns_buffer_dur: i64, hns_periodicity: i64, fmt: u64, audio_session_guid: u64) -> i32;
+    @indirect fn ac_get_mix_format(fp: u64, obj: u64, mut out_fmt: u64) -> i32;
+    @indirect fn ac_start(fp: u64, obj: u64) -> i32;
+    @indirect fn ac_stop(fp: u64, obj: u64) -> i32;
+    @indirect fn ac_set_event_handle(fp: u64, obj: u64, h_event: u64) -> i32;
+    @indirect fn ac_get_service(fp: u64, obj: u64, riid: GUID, mut out_ppv: u64) -> i32;
+    @indirect fn acc_get_buffer(fp: u64, obj: u64, mut out_data: u64, mut out_frames: u32, mut out_flags: u32, mut out_dev_pos: u64, mut out_qpc_pos: u64) -> i32;
+    @indirect fn acc_release_buffer(fp: u64, obj: u64, num_frames_read: u32) -> i32;
+    @indirect fn acc_get_next_packet_size(fp: u64, obj: u64, mut out_frames: u32) -> i32;
+}
+
+pub extern service WasapiOle {
+    fn CoInitializeEx(reserved: u64, co_init: u32) -> i32 = "CoInitializeEx";
+    fn CoUninitialize() = "CoUninitialize";
+    fn CoCreateInstance(rclsid: GUID, outer: u64, cls_ctx: u32, riid: GUID, mut out_ppv: u64) -> i32 = "CoCreateInstance";
+    fn CoTaskMemFree(pv: u64) = "CoTaskMemFree";
+}
+
+pub extern service WasapiKernel {
+    fn CreateEventW(sec_attrs: u64, manual_reset: i32, initial_state: i32, name: u64) -> u64 = "CreateEventW";
+    fn WaitForSingleObject(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+}
+
+pub extern service WasapiMf {
+    fn MFStartup(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn MFShutdown() -> i32 = "MFShutdown";
+    fn MFCreateMediaType(mut out_media_type: u64) -> i32 = "MFCreateMediaType";
+}
+
+pub fn wasapi_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+pub fn wasapi_com_release(obj: u64) needs { std.Unsafe, WasapiComVtbl } {
+    if obj == 0u64 {
+        return
+    }
+    let fp = wasapi_vtbl_slot(obj, 2u64)
+    let _ = WasapiComVtbl.release(fp, obj)
+}
+
+pub fn wasapi_create_event() -> u64 needs { WasapiKernel } {
+    WasapiKernel.CreateEventW(0u64, 0i32, 0i32, 0u64)
+}
+
+pub fn wasapi_wait_event(h_event: u64, timeout_ms: u32) -> u32 needs { WasapiKernel } {
+    if h_event == 0u64 {
+        return WAIT_TIMEOUT
+    }
+    WasapiKernel.WaitForSingleObject(h_event, timeout_ms)
+}
+
+pub fn wasapi_close_event(h_event: u64) needs { WasapiKernel } {
+    if h_event != 0u64 {
+        let _ = WasapiKernel.CloseHandle(h_event)
+    }
+}
+
+pub fn wasapi_loopback_flags() -> u32 {
+    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+}
+
+pub fn wasapi_init_event_driven_client(p_audio_client: u64, h_event: u64, hns_buffer_dur: i64, fmt_ptr: u64) -> i32 needs { std.Unsafe, WasapiComVtbl } {
+    if p_audio_client == 0u64 || h_event == 0u64 || fmt_ptr == 0u64 {
+        return -1i32
+    }
+    let fp_init = wasapi_vtbl_slot(p_audio_client, 3u64)
+    let hr_init = WasapiComVtbl.ac_initialize(
+        fp_init,
+        p_audio_client,
+        AUDCLNT_SHAREMODE_SHARED,
+        wasapi_loopback_flags(),
+        hns_buffer_dur,
+        0i64,
+        fmt_ptr,
+        0u64,
+    )
+    if hr_init < 0i32 {
+        return hr_init
+    }
+    let fp_set_evt = wasapi_vtbl_slot(p_audio_client, 13u64)
+    WasapiComVtbl.ac_set_event_handle(fp_set_evt, p_audio_client, h_event)
+}
+
+// Media Foundation AAC encoder / PCM mixer entrypoint wrapper.
+pub fn mf_aac_encoder_startup() -> i32 needs { WasapiMf } {
+    WasapiMf.MFStartup(MF_VERSION, MFSTARTUP_LITE)
+}
+
+pub fn mf_aac_encoder_shutdown() -> i32 needs { WasapiMf } {
+    WasapiMf.MFShutdown()
+}
+
+pub fn mf_create_aac_output_media_type() -> u64 needs { WasapiMf } {
+    let p_mt: u64 = 0u64
+    let hr = WasapiMf.MFCreateMediaType(mut p_mt)
+    if hr >= 0i32 && p_mt != 0u64 { p_mt } else { 0u64 }
+}

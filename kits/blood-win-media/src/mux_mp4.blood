@@ -1,0 +1,768 @@
+namespace blood_win_media
+
+// ============================================================================
+// Pure-Blood Zero-Unsafe Big-Endian MP4 / Fragmented MP4 Muxer
+//
+// Implements:
+//   - Annex-B -> AVCC (4-byte BE length-prefixed) conversion
+//   - ISO 14496-15 avcC decoder configuration record builder
+//   - Complete MP4 remuxer (ftyp + moov + mdat) from RingSnapshot
+//   - Fragmented MP4 writer (ftyp + moov[mvex/trex] + moof[mfhd/traf]/mdat)
+//   - Top-level box / fragment boundary validator
+// ============================================================================
+
+const MP4_TIMESCALE: u32 = 90000u32
+const MP4_TRUN_FLAG_DATA_OFFSET: u32 = 0x000001u32
+const MP4_TRUN_FLAG_SAMPLE_DURATION: u32 = 0x000100u32
+const MP4_TRUN_FLAG_SAMPLE_SIZE: u32 = 0x000200u32
+const MP4_TRUN_FLAG_SAMPLE_FLAGS: u32 = 0x000400u32
+const MP4_TFHD_FLAG_DEFAULT_BASE_IS_MOOF: u32 = 0x020000u32
+
+// ---- Big-Endian Byte Helpers ----
+
+fn be_push_u8(mut buf: Vec<u8>, v: u8) {
+    buf.push(v)
+}
+
+fn be_push_u16(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+    buf.push((v & 0xFFu16).to_u8())
+}
+
+fn be_push_u24(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push((v & 0xFFu32).to_u8())
+}
+
+fn be_push_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push((v & 0xFFu32).to_u8())
+}
+
+fn be_push_u64(mut buf: Vec<u8>, v: u64) {
+    be_push_u32(mut buf, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+    be_push_u32(mut buf, (v & 0xFFFFFFFFu64).to_u32())
+}
+
+fn be_push_fourcc(mut buf: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8) {
+    buf.push(b0)
+    buf.push(b1)
+    buf.push(b2)
+    buf.push(b3)
+}
+
+fn be_push_bytes(mut buf: Vec<u8>, src: Vec<u8>) {
+    for i in 0u64..src.len() {
+        buf.push(src[i])
+    }
+}
+
+fn be_push_zeros(mut buf: Vec<u8>, count: u64) {
+    for _ in 0u64..count {
+        buf.push(0u8)
+    }
+}
+
+fn be_read_u32(data: Vec<u8>, offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1u64].to_u32()
+    let b2 = data[offset + 2u64].to_u32()
+    let b3 = data[offset + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+fn be_read_u64(data: Vec<u8>, offset: u64) -> u64 {
+    let hi = be_read_u32(data, offset).to_u64()
+    let lo = be_read_u32(data, offset + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+fn fourcc_eq(data: Vec<u8>, offset: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if offset + 4u64 > data.len() {
+        return false
+    }
+    data[offset] == b0
+        && data[offset + 1u64] == b1
+        && data[offset + 2u64] == b2
+        && data[offset + 3u64] == b3
+}
+
+fn wrap_box(b0: u8, b1: u8, b2: u8, b3: u8, payload: Vec<u8>) -> Vec<u8> {
+    let total = 8u64 + payload.len()
+    let out = Vec.with_capacity<u8>(total)
+    be_push_u32(mut out, total.to_u32())
+    be_push_fourcc(mut out, b0, b1, b2, b3)
+    be_push_bytes(mut out, payload)
+    out
+}
+
+fn wrap_full_box(
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    version: u8,
+    flags: u32,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    let total = 12u64 + payload.len()
+    let out = Vec.with_capacity<u8>(total)
+    be_push_u32(mut out, total.to_u32())
+    be_push_fourcc(mut out, b0, b1, b2, b3)
+    be_push_u8(mut out, version)
+    be_push_u24(mut out, flags)
+    be_push_bytes(mut out, payload)
+    out
+}
+
+fn push_identity_matrix(mut buf: Vec<u8>) {
+    be_push_u32(mut buf, 0x00010000u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0x00010000u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0u32)
+    be_push_u32(mut buf, 0x40000000u32)
+}
+
+fn safe_fps(fps: u32) -> u32 {
+    if fps == 0u32 { 30u32 } else { fps }
+}
+
+fn frame_duration_ticks(fps: u32) -> u32 {
+    MP4_TIMESCALE / safe_fps(fps)
+}
+
+fn packet_duration_ticks(pkt_dur_100ns: i64, fps: u32) -> u32 {
+    if pkt_dur_100ns <= 0i64 {
+        return frame_duration_ticks(fps)
+    }
+    let ticks = (pkt_dur_100ns * MP4_TIMESCALE.to_i64()) / 10000000i64
+    if ticks <= 0i64 {
+        frame_duration_ticks(fps)
+    } else {
+        ticks.to_u32()
+    }
+}
+
+// ---- Annex-B / AVCC Conversion ----
+
+pub fn annex_b_to_avcc(data: Vec<u8>) -> Vec<u8> {
+    let nalus = parse_annex_b_nalus(data)
+    let out = Vec.new<u8>()
+    for i in 0u64..nalus.len() {
+        let nalu = nalus[i]
+        if nalu.len > 0u64 && nalu.offset + nalu.len <= data.len() {
+            be_push_u32(mut out, nalu.len.to_u32())
+            for j in 0u64..nalu.len {
+                out.push(data[nalu.offset + j])
+            }
+        }
+    }
+    out
+}
+
+pub fn build_avcc_config_record(sps: Vec<u8>, pps: Vec<u8>) -> Vec<u8> {
+    let profile = if sps.len() > 1u64 { sps[1u64] } else { 0x42u8 }
+    let compat = if sps.len() > 2u64 { sps[2u64] } else { 0x00u8 }
+    let level = if sps.len() > 3u64 { sps[3u64] } else { 0x1Fu8 }
+
+    let rec = Vec.new<u8>()
+    be_push_u8(mut rec, 1u8)          // configurationVersion
+    be_push_u8(mut rec, profile)      // AVCProfileIndication
+    be_push_u8(mut rec, compat)       // profile_compatibility
+    be_push_u8(mut rec, level)        // AVCLevelIndication
+    be_push_u8(mut rec, 0xFFu8)       // lengthSizeMinusOne = 3 (4-byte lengths)
+
+    if sps.len() > 0u64 {
+        be_push_u8(mut rec, 0xE1u8)   // numOfSequenceParameterSets = 1
+        be_push_u16(mut rec, sps.len().to_u16())
+        be_push_bytes(mut rec, sps)
+    } else {
+        be_push_u8(mut rec, 0xE0u8)   // numOfSequenceParameterSets = 0
+    }
+
+    if pps.len() > 0u64 {
+        be_push_u8(mut rec, 1u8)      // numOfPictureParameterSets = 1
+        be_push_u16(mut rec, pps.len().to_u16())
+        be_push_bytes(mut rec, pps)
+    } else {
+        be_push_u8(mut rec, 0u8)      // numOfPictureParameterSets = 0
+    }
+
+    rec
+}
+
+// ---- Common Box Builders ----
+
+fn build_ftyp_box(fragmented: bool) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    if fragmented {
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x35u8) // iso5
+        be_push_u32(mut p, 0x00000200u32)
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x35u8) // iso5
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x36u8) // iso6
+        be_push_fourcc(mut p, 0x6Du8, 0x70u8, 0x34u8, 0x31u8) // mp41
+    } else {
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8) // isom
+        be_push_u32(mut p, 0x00000200u32)
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8) // isom
+        be_push_fourcc(mut p, 0x69u8, 0x73u8, 0x6Fu8, 0x32u8) // iso2
+        be_push_fourcc(mut p, 0x61u8, 0x76u8, 0x63u8, 0x31u8) // avc1
+        be_push_fourcc(mut p, 0x6Du8, 0x70u8, 0x34u8, 0x31u8) // mp41
+    }
+    wrap_box(0x66u8, 0x74u8, 0x79u8, 0x70u8, p) // ftyp
+}
+
+fn build_mvhd_box(timescale: u32, duration: u32, next_track_id: u32) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)          // creation_time
+    be_push_u32(mut p, 0u32)          // modification_time
+    be_push_u32(mut p, timescale)     // timescale
+    be_push_u32(mut p, duration)      // duration
+    be_push_u32(mut p, 0x00010000u32) // rate 1.0
+    be_push_u16(mut p, 0x0100u16)     // volume 1.0
+    be_push_zeros(mut p, 10u64)       // reserved
+    push_identity_matrix(mut p)
+    be_push_zeros(mut p, 24u64)       // pre_defined
+    be_push_u32(mut p, next_track_id)
+    wrap_full_box(0x6Du8, 0x76u8, 0x68u8, 0x64u8, 0u8, 0u32, p) // mvhd
+}
+
+fn build_tkhd_box(track_id: u32, duration: u32, width: u32, height: u32) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)          // creation_time
+    be_push_u32(mut p, 0u32)          // modification_time
+    be_push_u32(mut p, track_id)      // track_id
+    be_push_u32(mut p, 0u32)          // reserved
+    be_push_u32(mut p, duration)      // duration
+    be_push_zeros(mut p, 8u64)        // reserved
+    be_push_u16(mut p, 0u16)          // layer
+    be_push_u16(mut p, 0u16)          // alternate_group
+    be_push_u16(mut p, 0u16)          // volume
+    be_push_u16(mut p, 0u16)          // reserved
+    push_identity_matrix(mut p)
+    be_push_u32(mut p, width << 16u32)
+    be_push_u32(mut p, height << 16u32)
+    wrap_full_box(0x74u8, 0x6Bu8, 0x68u8, 0x64u8, 0u8, 3u32, p) // tkhd (enabled + in_movie)
+}
+
+fn build_mdhd_box(timescale: u32, duration: u32) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)          // creation_time
+    be_push_u32(mut p, 0u32)          // modification_time
+    be_push_u32(mut p, timescale)     // timescale
+    be_push_u32(mut p, duration)      // duration
+    be_push_u16(mut p, 0x55C4u16)     // language 'und'
+    be_push_u16(mut p, 0u16)          // pre_defined
+    wrap_full_box(0x6Du8, 0x64u8, 0x68u8, 0x64u8, 0u8, 0u32, p) // mdhd
+}
+
+fn build_hdlr_video_box() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)          // pre_defined
+    be_push_fourcc(mut p, 0x76u8, 0x69u8, 0x64u8, 0x65u8) // vide
+    be_push_zeros(mut p, 12u64)       // reserved
+    be_push_u8(mut p, 0u8)            // empty null-terminated name
+    wrap_full_box(0x68u8, 0x64u8, 0x6Cu8, 0x72u8, 0u8, 0u32, p) // hdlr
+}
+
+fn build_vmhd_box() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_zeros(mut p, 8u64)        // graphicsmode + opcolor
+    wrap_full_box(0x76u8, 0x6Du8, 0x68u8, 0x64u8, 0u8, 1u32, p) // vmhd
+}
+
+fn build_dinf_box() -> Vec<u8> {
+    let url = wrap_full_box(0x75u8, 0x72u8, 0x6Cu8, 0x20u8, 0u8, 1u32, Vec.new<u8>()) // url (self-contained)
+    let dref_p = Vec.new<u8>()
+    be_push_u32(mut dref_p, 1u32)
+    be_push_bytes(mut dref_p, url)
+    let dref = wrap_full_box(0x64u8, 0x72u8, 0x65u8, 0x66u8, 0u8, 0u32, dref_p) // dref
+    wrap_box(0x64u8, 0x69u8, 0x6Eu8, 0x66u8, dref) // dinf
+}
+
+fn build_stsd_avc1_box(width: u32, height: u32, sps: Vec<u8>, pps: Vec<u8>) -> Vec<u8> {
+    let avcc_rec = build_avcc_config_record(sps, pps)
+    let avcc = wrap_box(0x61u8, 0x76u8, 0x63u8, 0x43u8, avcc_rec) // avcC
+
+    let avc1_p = Vec.new<u8>()
+    be_push_zeros(mut avc1_p, 6u64)        // reserved
+    be_push_u16(mut avc1_p, 1u16)          // data_reference_index
+    be_push_zeros(mut avc1_p, 16u64)       // pre_defined + reserved
+    be_push_u16(mut avc1_p, width.to_u16())
+    be_push_u16(mut avc1_p, height.to_u16())
+    be_push_u32(mut avc1_p, 0x00480000u32) // horizresolution 72 dpi
+    be_push_u32(mut avc1_p, 0x00480000u32) // vertresolution 72 dpi
+    be_push_u32(mut avc1_p, 0u32)          // reserved
+    be_push_u16(mut avc1_p, 1u16)          // frame_count
+    be_push_zeros(mut avc1_p, 32u64)       // compressorname
+    be_push_u16(mut avc1_p, 0x0018u16)     // depth 24
+    be_push_u16(mut avc1_p, 0xFFFFu16)     // pre_defined = -1
+    be_push_bytes(mut avc1_p, avcc)
+    let avc1 = wrap_box(0x61u8, 0x76u8, 0x63u8, 0x31u8, avc1_p) // avc1
+
+    let stsd_p = Vec.new<u8>()
+    be_push_u32(mut stsd_p, 1u32)          // entry_count
+    be_push_bytes(mut stsd_p, avc1)
+    wrap_full_box(0x73u8, 0x74u8, 0x73u8, 0x64u8, 0u8, 0u32, stsd_p) // stsd
+}
+
+fn build_empty_stts() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)
+    wrap_full_box(0x73u8, 0x74u8, 0x74u8, 0x73u8, 0u8, 0u32, p) // stts
+}
+
+fn build_empty_stsc() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)
+    wrap_full_box(0x73u8, 0x74u8, 0x73u8, 0x63u8, 0u8, 0u32, p) // stsc
+}
+
+fn build_empty_stsz() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)
+    be_push_u32(mut p, 0u32)
+    wrap_full_box(0x73u8, 0x74u8, 0x73u8, 0x7Au8, 0u8, 0u32, p) // stsz
+}
+
+fn build_empty_stco() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    be_push_u32(mut p, 0u32)
+    wrap_full_box(0x73u8, 0x74u8, 0x63u8, 0x6Fu8, 0u8, 0u32, p) // stco
+}
+
+fn build_mvex_box(track_id: u32, default_dur: u32) -> Vec<u8> {
+    let trex_p = Vec.new<u8>()
+    be_push_u32(mut trex_p, track_id)
+    be_push_u32(mut trex_p, 1u32)          // default_sample_description_index
+    be_push_u32(mut trex_p, default_dur)   // default_sample_duration
+    be_push_u32(mut trex_p, 0u32)          // default_sample_size
+    be_push_u32(mut trex_p, 0u32)          // default_sample_flags
+    let trex = wrap_full_box(0x74u8, 0x72u8, 0x65u8, 0x78u8, 0u8, 0u32, trex_p) // trex
+    wrap_box(0x6Du8, 0x76u8, 0x65u8, 0x78u8, trex) // mvex
+}
+
+// ---- Complete MP4 Remuxer ----
+
+pub fn remux_snapshot_to_mp4(
+    snap: RingSnapshot,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio_packets: Vec<AudioPacket>,
+) -> Vec<u8> {
+    let mdat_payload = Vec.new<u8>()
+    let sample_sizes = Vec.new<u32>()
+    let sample_durations = Vec.new<u32>()
+    let total_duration: u32 = 0u32
+
+    for i in 0u64..snap.packets.len() {
+        let pkt = snap.packets[i]
+        let avcc = annex_b_to_avcc(pkt.data)
+        if avcc.len() > 0u64 {
+            sample_sizes.push(avcc.len().to_u32())
+            let dur = packet_duration_ticks(pkt.duration_100ns, fps)
+            sample_durations.push(dur)
+            total_duration += dur
+            be_push_bytes(mut mdat_payload, avcc)
+        }
+    }
+
+    // Reserve audio_packets length accounting without failing when empty
+    let _audio_count = audio_packets.len()
+
+    let ftyp = build_ftyp_box(false)
+    let mvhd = build_mvhd_box(MP4_TIMESCALE, total_duration, 2u32)
+    let tkhd = build_tkhd_box(1u32, total_duration, width, height)
+    let mdhd = build_mdhd_box(MP4_TIMESCALE, total_duration)
+    let hdlr = build_hdlr_video_box()
+    let vmhd = build_vmhd_box()
+    let dinf = build_dinf_box()
+    let stsd = build_stsd_avc1_box(width, height, snap.sps, snap.pps)
+
+    // stts
+    let stts_p = Vec.new<u8>()
+    be_push_u32(mut stts_p, sample_durations.len().to_u32())
+    for i in 0u64..sample_durations.len() {
+        be_push_u32(mut stts_p, 1u32)
+        be_push_u32(mut stts_p, sample_durations[i])
+    }
+    let stts = wrap_full_box(0x73u8, 0x74u8, 0x74u8, 0x73u8, 0u8, 0u32, stts_p)
+
+    // stsc
+    let stsc_p = Vec.new<u8>()
+    if sample_sizes.len() > 0u64 {
+        be_push_u32(mut stsc_p, 1u32)
+        be_push_u32(mut stsc_p, 1u32)
+        be_push_u32(mut stsc_p, sample_sizes.len().to_u32())
+        be_push_u32(mut stsc_p, 1u32)
+    } else {
+        be_push_u32(mut stsc_p, 0u32)
+    }
+    let stsc = wrap_full_box(0x73u8, 0x74u8, 0x73u8, 0x63u8, 0u8, 0u32, stsc_p)
+
+    // stsz
+    let stsz_p = Vec.new<u8>()
+    be_push_u32(mut stsz_p, 0u32)
+    be_push_u32(mut stsz_p, sample_sizes.len().to_u32())
+    for i in 0u64..sample_sizes.len() {
+        be_push_u32(mut stsz_p, sample_sizes[i])
+    }
+    let stsz = wrap_full_box(0x73u8, 0x74u8, 0x73u8, 0x7Au8, 0u8, 0u32, stsz_p)
+
+    // stco placeholder then patch after moov size is known
+    let stco_p0 = Vec.new<u8>()
+    if sample_sizes.len() > 0u64 {
+        be_push_u32(mut stco_p0, 1u32)
+        be_push_u32(mut stco_p0, 0u32)
+    } else {
+        be_push_u32(mut stco_p0, 0u32)
+    }
+    let stco0 = wrap_full_box(0x73u8, 0x74u8, 0x63u8, 0x6Fu8, 0u8, 0u32, stco_p0)
+
+    let stbl_p = Vec.new<u8>()
+    be_push_bytes(mut stbl_p, stsd)
+    be_push_bytes(mut stbl_p, stts)
+    be_push_bytes(mut stbl_p, stsc)
+    be_push_bytes(mut stbl_p, stsz)
+    be_push_bytes(mut stbl_p, stco0)
+    let stbl = wrap_box(0x73u8, 0x74u8, 0x62u8, 0x6Cu8, stbl_p)
+
+    let minf_p = Vec.new<u8>()
+    be_push_bytes(mut minf_p, vmhd)
+    be_push_bytes(mut minf_p, dinf)
+    be_push_bytes(mut minf_p, stbl)
+    let minf = wrap_box(0x6Du8, 0x69u8, 0x6Eu8, 0x66u8, minf_p)
+
+    let mdia_p = Vec.new<u8>()
+    be_push_bytes(mut mdia_p, mdhd)
+    be_push_bytes(mut mdia_p, hdlr)
+    be_push_bytes(mut mdia_p, minf)
+    let mdia = wrap_box(0x6Du8, 0x64u8, 0x69u8, 0x61u8, mdia_p)
+
+    let trak_p = Vec.new<u8>()
+    be_push_bytes(mut trak_p, tkhd)
+    be_push_bytes(mut trak_p, mdia)
+    let trak = wrap_box(0x74u8, 0x72u8, 0x61u8, 0x6Bu8, trak_p)
+
+    let moov_p = Vec.new<u8>()
+    be_push_bytes(mut moov_p, mvhd)
+    be_push_bytes(mut moov_p, trak)
+    let moov = wrap_box(0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8, moov_p)
+
+    // Compute exact chunk offset = ftyp.len() + moov.len() + 8 (mdat header)
+    let mdat_data_offset = (ftyp.len() + moov.len() + 8u64).to_u32()
+    if sample_sizes.len() > 0u64 {
+        let patch_pos = moov.len() - 4u64
+        moov[patch_pos] = ((mdat_data_offset >> 24u32) & 0xFFu32).to_u8()
+        moov[patch_pos + 1u64] = ((mdat_data_offset >> 16u32) & 0xFFu32).to_u8()
+        moov[patch_pos + 2u64] = ((mdat_data_offset >> 8u32) & 0xFFu32).to_u8()
+        moov[patch_pos + 3u64] = (mdat_data_offset & 0xFFu32).to_u8()
+    }
+
+    let mdat = wrap_box(0x6Du8, 0x64u8, 0x61u8, 0x74u8, mdat_payload)
+
+    let out = Vec.with_capacity<u8>(ftyp.len() + moov.len() + mdat.len())
+    be_push_bytes(mut out, ftyp)
+    be_push_bytes(mut out, moov)
+    be_push_bytes(mut out, mdat)
+    out
+}
+
+// ---- Fragmented MP4 Writer ----
+
+pub struct Fmp4Writer {
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+    pub sequence_number: u32
+    pub base_media_decode_time: u64
+    pub init_written: bool
+    pub output: Vec<u8>
+}
+
+pub fn fmp4_writer_new(
+    width: u32,
+    height: u32,
+    fps: u32,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+) -> Fmp4Writer {
+    Fmp4Writer {
+        width: width,
+        height: height,
+        fps: safe_fps(fps),
+        sps: sps.clone(),
+        pps: pps.clone(),
+        sequence_number: 1u32,
+        base_media_decode_time: 0u64,
+        init_written: false,
+        output: Vec.new<u8>(),
+    }
+}
+
+pub fn fmp4_write_init_segment(mut w: Fmp4Writer) -> u64 {
+    let ftyp = build_ftyp_box(true)
+    let mvhd = build_mvhd_box(MP4_TIMESCALE, 0u32, 2u32)
+    let tkhd = build_tkhd_box(1u32, 0u32, w.width, w.height)
+    let mdhd = build_mdhd_box(MP4_TIMESCALE, 0u32)
+    let hdlr = build_hdlr_video_box()
+    let vmhd = build_vmhd_box()
+    let dinf = build_dinf_box()
+    let stsd = build_stsd_avc1_box(w.width, w.height, w.sps, w.pps)
+
+    let stbl_p = Vec.new<u8>()
+    be_push_bytes(mut stbl_p, stsd)
+    be_push_bytes(mut stbl_p, build_empty_stts())
+    be_push_bytes(mut stbl_p, build_empty_stsc())
+    be_push_bytes(mut stbl_p, build_empty_stsz())
+    be_push_bytes(mut stbl_p, build_empty_stco())
+    let stbl = wrap_box(0x73u8, 0x74u8, 0x62u8, 0x6Cu8, stbl_p)
+
+    let minf_p = Vec.new<u8>()
+    be_push_bytes(mut minf_p, vmhd)
+    be_push_bytes(mut minf_p, dinf)
+    be_push_bytes(mut minf_p, stbl)
+    let minf = wrap_box(0x6Du8, 0x69u8, 0x6Eu8, 0x66u8, minf_p)
+
+    let mdia_p = Vec.new<u8>()
+    be_push_bytes(mut mdia_p, mdhd)
+    be_push_bytes(mut mdia_p, hdlr)
+    be_push_bytes(mut mdia_p, minf)
+    let mdia = wrap_box(0x6Du8, 0x64u8, 0x69u8, 0x61u8, mdia_p)
+
+    let trak_p = Vec.new<u8>()
+    be_push_bytes(mut trak_p, tkhd)
+    be_push_bytes(mut trak_p, mdia)
+    let trak = wrap_box(0x74u8, 0x72u8, 0x61u8, 0x6Bu8, trak_p)
+
+    let mvex = build_mvex_box(1u32, frame_duration_ticks(w.fps))
+
+    let moov_p = Vec.new<u8>()
+    be_push_bytes(mut moov_p, mvhd)
+    be_push_bytes(mut moov_p, trak)
+    be_push_bytes(mut moov_p, mvex)
+    let moov = wrap_box(0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8, moov_p)
+
+    let before = w.output.len()
+    be_push_bytes(mut w.output, ftyp)
+    be_push_bytes(mut w.output, moov)
+    w.init_written = true
+    w.output.len() - before
+}
+
+pub fn fmp4_write_fragment(mut w: Fmp4Writer, packets: Vec<H264Packet>) -> u64 {
+    let mdat_payload = Vec.new<u8>()
+    let sample_sizes = Vec.new<u32>()
+    let sample_durations = Vec.new<u32>()
+    let sample_flags = Vec.new<u32>()
+    let frag_duration: u64 = 0u64
+
+    for i in 0u64..packets.len() {
+        let pkt = packets[i]
+        let avcc = annex_b_to_avcc(pkt.data)
+        if avcc.len() > 0u64 {
+            sample_sizes.push(avcc.len().to_u32())
+            let dur = packet_duration_ticks(pkt.duration_100ns, w.fps)
+            sample_durations.push(dur)
+            frag_duration += dur.to_u64()
+            let flags = if pkt.is_idr { 0x02000000u32 } else { 0x01010000u32 }
+            sample_flags.push(flags)
+            be_push_bytes(mut mdat_payload, avcc)
+        }
+    }
+
+    if sample_sizes.len() == 0u64 {
+        return 0u64
+    }
+
+    // mfhd
+    let mfhd_p = Vec.new<u8>()
+    be_push_u32(mut mfhd_p, w.sequence_number)
+    let mfhd = wrap_full_box(0x6Du8, 0x66u8, 0x68u8, 0x64u8, 0u8, 0u32, mfhd_p)
+
+    // tfhd (track_id = 1, default-base-is-moof)
+    let tfhd_p = Vec.new<u8>()
+    be_push_u32(mut tfhd_p, 1u32)
+    let tfhd = wrap_full_box(
+        0x74u8,
+        0x66u8,
+        0x68u8,
+        0x64u8,
+        0u8,
+        MP4_TFHD_FLAG_DEFAULT_BASE_IS_MOOF,
+        tfhd_p,
+    )
+
+    // tfdt (version 1, 64-bit baseMediaDecodeTime)
+    let tfdt_p = Vec.new<u8>()
+    be_push_u64(mut tfdt_p, w.base_media_decode_time)
+    let tfdt = wrap_full_box(0x74u8, 0x66u8, 0x64u8, 0x74u8, 1u8, 0u32, tfdt_p)
+
+    // trun (data_offset + sample_duration + sample_size + sample_flags)
+    let trun_flags = MP4_TRUN_FLAG_DATA_OFFSET
+        | MP4_TRUN_FLAG_SAMPLE_DURATION
+        | MP4_TRUN_FLAG_SAMPLE_SIZE
+        | MP4_TRUN_FLAG_SAMPLE_FLAGS
+    let trun_p = Vec.new<u8>()
+    be_push_u32(mut trun_p, sample_sizes.len().to_u32())
+    be_push_u32(mut trun_p, 0u32) // data_offset placeholder
+    for i in 0u64..sample_sizes.len() {
+        be_push_u32(mut trun_p, sample_durations[i])
+        be_push_u32(mut trun_p, sample_sizes[i])
+        be_push_u32(mut trun_p, sample_flags[i])
+    }
+    let trun0 = wrap_full_box(0x74u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, trun_flags, trun_p)
+
+    let traf_p = Vec.new<u8>()
+    be_push_bytes(mut traf_p, tfhd)
+    be_push_bytes(mut traf_p, tfdt)
+    be_push_bytes(mut traf_p, trun0)
+    let traf = wrap_box(0x74u8, 0x72u8, 0x61u8, 0x66u8, traf_p)
+
+    let moof_p = Vec.new<u8>()
+    be_push_bytes(mut moof_p, mfhd)
+    be_push_bytes(mut moof_p, traf)
+    let moof = wrap_box(0x6Du8, 0x6Fu8, 0x6Fu8, 0x66u8, moof_p)
+
+    // Patch trun.data_offset = moof.len() + 8 (mdat header)
+    let data_offset = (moof.len() + 8u64).to_u32()
+    let patch_pos = moof.len() - (sample_sizes.len() * 12u64) - 4u64
+    moof[patch_pos] = ((data_offset >> 24u32) & 0xFFu32).to_u8()
+    moof[patch_pos + 1u64] = ((data_offset >> 16u32) & 0xFFu32).to_u8()
+    moof[patch_pos + 2u64] = ((data_offset >> 8u32) & 0xFFu32).to_u8()
+    moof[patch_pos + 3u64] = (data_offset & 0xFFu32).to_u8()
+
+    let mdat = wrap_box(0x6Du8, 0x64u8, 0x61u8, 0x74u8, mdat_payload)
+
+    let before = w.output.len()
+    be_push_bytes(mut w.output, moof)
+    be_push_bytes(mut w.output, mdat)
+    w.sequence_number += 1u32
+    w.base_media_decode_time += frag_duration
+    w.output.len() - before
+}
+
+// ---- Fragmented MP4 Top-Level Validator ----
+
+@derive(Copy)
+pub struct Fmp4ValidationResult {
+    pub has_ftyp: bool
+    pub has_moov: bool
+    pub has_mvex: bool
+    pub valid_fragments: u32
+    pub truncated_tail: bool
+    pub valid_bytes_end: u64
+}
+
+fn scan_moov_has_mvex(data: Vec<u8>, start: u64, end: u64) -> bool {
+    let pos = start
+    while pos + 8u64 <= end {
+        let sz32 = be_read_u32(data, pos).to_u64()
+        let box_size = sz32
+        if sz32 == 1u64 {
+            if pos + 16u64 > end {
+                return false
+            }
+            box_size = be_read_u64(data, pos + 8u64)
+        } else if sz32 == 0u64 {
+            box_size = end - pos
+        }
+        if box_size < 8u64 || pos + box_size > end {
+            return false
+        }
+        if fourcc_eq(data, pos + 4u64, 0x6Du8, 0x76u8, 0x65u8, 0x78u8) { // mvex
+            return true
+        }
+        pos += box_size
+    }
+    false
+}
+
+pub fn fmp4_validate(data: Vec<u8>) -> Fmp4ValidationResult {
+    let total = data.len()
+    let has_ftyp = false
+    let has_moov = false
+    let has_mvex = false
+    let valid_fragments: u32 = 0u32
+    let truncated_tail = false
+    let valid_bytes_end: u64 = 0u64
+    let pending_moof = false
+    let pos: u64 = 0u64
+
+    while pos < total {
+        if pos + 8u64 > total {
+            truncated_tail = true
+            break
+        }
+        let sz32 = be_read_u32(data, pos).to_u64()
+        let header_len: u64 = 8u64
+        let box_size = sz32
+        if sz32 == 1u64 {
+            if pos + 16u64 > total {
+                truncated_tail = true
+                break
+            }
+            box_size = be_read_u64(data, pos + 8u64)
+            header_len = 16u64
+        } else if sz32 == 0u64 {
+            box_size = total - pos
+        }
+        if box_size < header_len || pos + box_size > total {
+            truncated_tail = true
+            break
+        }
+
+        let is_ftyp = fourcc_eq(data, pos + 4u64, 0x66u8, 0x74u8, 0x79u8, 0x70u8)
+        let is_moov = fourcc_eq(data, pos + 4u64, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8)
+        let is_moof = fourcc_eq(data, pos + 4u64, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x66u8)
+        let is_mdat = fourcc_eq(data, pos + 4u64, 0x6Du8, 0x64u8, 0x61u8, 0x74u8)
+
+        if is_ftyp {
+            has_ftyp = true
+            valid_bytes_end = pos + box_size
+        } else if is_moov {
+            has_moov = true
+            if scan_moov_has_mvex(data, pos + header_len, pos + box_size) {
+                has_mvex = true
+            }
+            valid_bytes_end = pos + box_size
+        } else if is_moof {
+            pending_moof = true
+        } else if is_mdat {
+            if pending_moof {
+                valid_fragments += 1u32
+                pending_moof = false
+                valid_bytes_end = pos + box_size
+            } else {
+                valid_bytes_end = pos + box_size
+            }
+        } else {
+            valid_bytes_end = pos + box_size
+        }
+
+        pos += box_size
+    }
+
+    if pending_moof {
+        truncated_tail = true
+    }
+
+    Fmp4ValidationResult {
+        has_ftyp: has_ftyp,
+        has_moov: has_moov,
+        has_mvex: has_mvex,
+        valid_fragments: valid_fragments,
+        truncated_tail: truncated_tail,
+        valid_bytes_end: valid_bytes_end,
+    }
+}
