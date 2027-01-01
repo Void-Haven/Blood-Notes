@@ -1,0 +1,1343 @@
+namespace blood_startup_mgr
+
+// ============================================================================
+// ui.blood — Standalone owner-drawn dark-mode Win32 UI for Startup & Services
+// ============================================================================
+
+priv const ID_TAB_STARTUP: u64   = 101u64
+priv const ID_TAB_SERVICES: u64  = 102u64
+priv const ID_TAB_JOURNAL: u64   = 103u64
+priv const ID_SEARCH_EDIT: u64   = 104u64
+priv const ID_BTN_TOGGLE: u64    = 105u64
+priv const ID_BTN_RESTORE: u64   = 106u64
+priv const ID_BTN_REFRESH: u64   = 107u64
+
+priv const EN_CHANGE: u64        = 0x0300u64
+
+// ---- Win32 GUI / GDI / DWM Constants ----
+priv const WM_DESTROY: u32        = 0x0002u32
+priv const WM_SIZE: u32           = 0x0005u32
+priv const WM_PAINT: u32          = 0x000Fu32
+priv const WM_ERASEBKGND: u32     = 0x0014u32
+priv const WM_DRAWITEM: u32       = 0x002Bu32
+priv const WM_SETFONT: u32        = 0x0030u32
+priv const WM_COMMAND: u32        = 0x0111u32
+priv const WM_CTLCOLOREDIT: u32   = 0x0133u32
+priv const WM_LBUTTONDOWN: u32    = 0x0201u32
+priv const WM_MOUSEWHEEL: u32     = 0x020Au32
+priv const WM_DPICHANGED: u32     = 0x02E0u32
+priv const WM_APP_CMD: u32        = 0x8001u32
+priv const WM_APP_CLICK: u32      = 0x8002u32
+priv const WM_APP_WHEEL: u32      = 0x8003u32
+priv const WM_APP_SIZE: u32       = 0x8004u32
+priv const WM_APP_DPI: u32        = 0x8005u32
+
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: u64 = 0xFFFFFFFFFFFFFFFCu64
+priv const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+
+priv const WS_CHILD: u32            = 0x40000000u32
+priv const WS_VISIBLE: u32          = 0x10000000u32
+priv const WS_CLIPCHILDREN: u32     = 0x02000000u32
+priv const WS_BORDER: u32           = 0x00800000u32
+priv const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000u32
+priv const CS_VREDRAW: u32          = 0x0001u32
+priv const CS_HREDRAW: u32          = 0x0002u32
+priv const BS_OWNERDRAW: u32        = 0x0000000Bu32
+priv const ES_AUTOHSCROLL: u32      = 0x0080u32
+
+priv const ODS_SELECTED: u32        = 0x0001u32
+priv const ODS_DISABLED: u32        = 0x0004u32
+priv const ODS_HOTLIGHT: u32        = 0x0040u32
+
+priv const GWLP_USERDATA: i32       = -21i32
+priv const SWP_NOZORDER: u32        = 0x0004u32
+priv const SWP_NOACTIVATE: u32      = 0x0010u32
+
+priv const IDC_ARROW: u64           = 32512u64
+priv const IDI_APPLICATION: u64     = 32512u64
+
+priv const TRANSPARENT_BK: i32      = 1i32
+priv const SRCCOPY: u32             = 0x00CC0020u32
+priv const PS_SOLID: i32            = 0i32
+priv const FW_NORMAL: i32           = 400i32
+priv const FW_SEMIBOLD: i32         = 600i32
+priv const DEFAULT_CHARSET: u32     = 1u32
+priv const CLEARTYPE_QUALITY: u32   = 5u32
+
+priv const DT_LEFT: u32             = 0x00000000u32
+priv const DT_CENTER: u32           = 0x00000001u32
+priv const DT_RIGHT: u32            = 0x00000002u32
+priv const DT_VCENTER: u32          = 0x00000004u32
+priv const DT_SINGLELINE: u32       = 0x00000020u32
+priv const DT_NOPREFIX: u32         = 0x00000800u32
+priv const DT_END_ELLIPSIS: u32     = 0x00008000u32
+
+// ---- Dark Palette ----
+pub const COL_BG: u32            = 0x120D0Au32
+pub const COL_PANEL: u32         = 0x1D140Fu32
+pub const COL_SUBPANEL: u32      = 0x241913u32
+pub const COL_BORDER: u32        = 0x3A281Eu32
+pub const COL_BTN: u32           = 0x291D16u32
+pub const COL_ACCENT: u32        = 0xE9A50Eu32
+pub const COL_ACCENT_BG: u32     = 0x38240Fu32
+pub const COL_ACCENT_BORDER: u32 = 0x7A4E1Au32
+pub const COL_TEXT: u32          = 0xFAF4F0u32
+pub const COL_MUTED: u32         = 0x9E8774u32
+pub const COL_DIM: u32           = 0x725C4Cu32
+pub const COL_WARNING: u32       = 0x0B9EF5u32
+pub const COL_DANGER: u32        = 0x4E3BF2u32
+
+@derive(Copy)
+pub struct UiPalette {
+    pub bg: u32
+    pub surface: u32
+    pub subpanel: u32
+    pub border: u32
+    pub btn_fill: u32
+    pub btn_border: u32
+    pub accent: u32
+    pub accent_bg: u32
+    pub accent_border: u32
+    pub text: u32
+    pub muted: u32
+    pub dim: u32
+}
+
+pub fn default_dark_palette() -> UiPalette {
+    UiPalette {
+        bg: COL_BG,
+        surface: COL_PANEL,
+        subpanel: COL_SUBPANEL,
+        border: COL_BORDER,
+        btn_fill: COL_BTN,
+        btn_border: COL_BORDER,
+        accent: COL_ACCENT,
+        accent_bg: COL_ACCENT_BG,
+        accent_border: COL_ACCENT_BORDER,
+        text: COL_TEXT,
+        muted: COL_MUTED,
+        dim: COL_DIM,
+    }
+}
+
+// ---- Win32 @repr(C) Structs ----
+@repr(C) @derive(Copy)
+pub struct RECT {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct POINT {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C)
+pub struct WNDCLASSA {
+    pub style: u32
+    pub lpfnWndProc: u64
+    pub cbClsExtra: i32
+    pub cbWndExtra: i32
+    pub hInstance: u64
+    pub hIcon: u64
+    pub hCursor: u64
+    pub hbrBackground: u64
+    pub lpszMenuName: u64
+    pub lpszClassName: u64
+}
+
+@repr(C)
+pub struct PAINTSTRUCT {
+    pub hdc: u64
+    pub fErase: i32
+    pub rcPaint: RECT
+    pub fRestore: i32
+    pub fIncUpdate: i32
+    pub rgbReserved: [u8; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct DRAWITEMSTRUCT {
+    pub CtlType: u32
+    pub CtlID: u32
+    pub itemID: u32
+    pub itemAction: u32
+    pub itemState: u32
+    pub hwndItem: u64
+    pub hDC: u64
+    pub rcItem: RECT
+    pub itemData: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct MSG {
+    pub hwnd: u64
+    pub message: u32
+    pub wParam: u64
+    pub lParam: i64
+    pub time: u32
+    pub pt: POINT
+}
+
+// ---- Standalone Win32 GUI / GDI / DWM FFI ----
+pub extern service WinUiFfi {
+    // kernel32
+    fn GetModuleHandleA(name: u64) -> u64 = "GetModuleHandleA";
+    fn LoadLibraryA(@ptr name: [u8]) -> u64 = "LoadLibraryA";
+    fn GetProcAddress(hmod: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn FreeLibrary(hmod: u64) -> i32 = "FreeLibrary";
+    fn GetProcessHeap() -> u64 = "GetProcessHeap";
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+
+    // user32
+    fn RegisterClassA(wc: WNDCLASSA) -> u16 = "RegisterClassA";
+    fn CreateWindowExA(ex: u32, @ptr cls: [u8], @ptr title: [u8], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExA";
+    fn CreateWindowExW(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn ShowWindow(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn UpdateWindow(hwnd: u64) -> i32 = "UpdateWindow";
+    fn MoveWindow(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 = "MoveWindow";
+    fn SetWindowPos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn GetClientRect(hwnd: u64, mut rc: RECT) -> i32 = "GetClientRect";
+    fn InvalidateRect(hwnd: u64, rc: u64, erase: i32) -> i32 = "InvalidateRect";
+    fn SendMessageA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageA";
+    fn PostMessageA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageA";
+    fn PostQuitMessage(code: i32) = "PostQuitMessage";
+    fn GetMessageA(mut msg: MSG, hwnd: u64, min_f: u32, max_f: u32) -> i32 = "GetMessageA";
+    fn TranslateMessage(msg: MSG) -> i32 = "TranslateMessage";
+    fn DispatchMessageA(msg: MSG) -> i64 = "DispatchMessageA";
+    fn DefWindowProcA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcA";
+    fn SetWindowLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrA";
+    fn GetWindowLongPtrA(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrA";
+    fn GetWindowTextW(hwnd: u64, @ptr mut out: [u16], max_c: i32) -> i32 = "GetWindowTextW";
+    fn LoadCursorA(inst: u64, name: u64) -> u64 = "LoadCursorA";
+    fn LoadIconA(inst: u64, name: u64) -> u64 = "LoadIconA";
+    fn BeginPaint(hwnd: u64, mut ps: PAINTSTRUCT) -> u64 = "BeginPaint";
+    fn EndPaint(hwnd: u64, ps: PAINTSTRUCT) -> i32 = "EndPaint";
+    fn FillRect(hdc: u64, rc: RECT, hbr: u64) -> i32 = "FillRect";
+    fn DrawTextA(hdc: u64, @ptr txt: [u8], len: i32, mut rc: RECT, fmt: u32) -> i32 = "DrawTextA";
+    fn DrawTextW(hdc: u64, @ptr txt: [u16], len: i32, mut rc: RECT, fmt: u32) -> i32 = "DrawTextW";
+
+    // gdi32
+    fn CreateSolidBrush(col: u32) -> u64 = "CreateSolidBrush";
+    fn CreatePen(style: i32, width: i32, col: u32) -> u64 = "CreatePen";
+    fn CreateFontA(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, @ptr face: [u8]) -> u64 = "CreateFontA";
+    fn CreateCompatibleDC(hdc: u64) -> u64 = "CreateCompatibleDC";
+    fn CreateCompatibleBitmap(hdc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    fn SelectObject(hdc: u64, obj: u64) -> u64 = "SelectObject";
+    fn DeleteObject(obj: u64) -> i32 = "DeleteObject";
+    fn DeleteDC(hdc: u64) -> i32 = "DeleteDC";
+    fn BitBlt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt";
+    fn RoundRect(hdc: u64, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32 = "RoundRect";
+    fn SetBkMode(hdc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn SetTextColor(hdc: u64, col: u32) -> u32 = "SetTextColor";
+    fn SetBkColor(hdc: u64, col: u32) -> u32 = "SetBkColor";
+
+    // dwmapi
+    fn DwmSetWindowAttribute(hwnd: u64, attr: u32, @ptr val: [u8], cb: u32) -> i32 = "DwmSetWindowAttribute";
+}
+
+// Separate @indirect service (hazard guard: never mix @indirect with @c_fn)
+pub extern service WinUiDynCall {
+    @indirect fn call_dpi_ctx(func: u64, ctx: i64) -> i32;
+    @indirect fn call_get_dpi(func: u64, hwnd: u64) -> u32;
+}
+
+extern service StartupUiCb {
+    @c_symbol("blood_startup_mgr_wndproc")
+    fn wndproc_sym() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+// ---- Low-level UI Helpers ----
+priv fn keep_val<T>(_v: T) {}
+
+priv fn to_cstr_vec(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len() + 1u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] != 0u8 {
+            out.push(raw[i])
+        }
+        i += 1u64
+    }
+    out.push(0u8)
+    out
+}
+
+priv fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn utf16_slice_to_str(buf: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < buf.len() {
+        let u = buf[i].to_u64()
+        if u == 0u64 { break }
+        if u <= 0x7Fu64 {
+            b.push_byte(u.to_u8())
+        } else if u <= 0x7FFu64 {
+            b.push_byte((0xC0u64 | (u >> 6)).to_u8())
+            b.push_byte((0x80u64 | (u & 0x3Fu64)).to_u8())
+        } else {
+            b.push_byte((0xE0u64 | (u >> 12)).to_u8())
+            b.push_byte((0x80u64 | ((u >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (u & 0x3Fu64)).to_u8())
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn scale_dpi(px: i32, dpi: u32) -> i32 {
+    let d: u32 = if dpi == 0u32 { 96u32 } else { dpi }
+    if px < 0i32 {
+        ((px.to_i64() * d.to_i64() - 48i64) / 96i64).to_i32()
+    } else {
+        ((px.to_i64() * d.to_i64() + 48i64) / 96i64).to_i32()
+    }
+}
+
+priv fn enable_per_monitor_dpi_v2() needs { WinUiFfi, WinUiDynCall } {
+    let dll = to_cstr_vec("user32.dll")
+    let hmod = WinUiFfi.LoadLibraryA(dll.view_of())
+    if hmod == 0u64 { return }
+    let fn_name = to_cstr_vec("SetProcessDpiAwarenessContext")
+    let proc = WinUiFfi.GetProcAddress(hmod, fn_name.view_of())
+    if proc != 0u64 {
+        let _ = WinUiDynCall.call_dpi_ctx(proc, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.to_i64())
+    }
+    let _ = WinUiFfi.FreeLibrary(hmod)
+    keep_val(dll)
+    keep_val(fn_name)
+}
+
+priv fn query_window_dpi(hwnd: u64) -> u32 needs { WinUiFfi, WinUiDynCall } {
+    if hwnd == 0u64 { return 96u32 }
+    let dll = to_cstr_vec("user32.dll")
+    let hmod = WinUiFfi.LoadLibraryA(dll.view_of())
+    if hmod == 0u64 { return 96u32 }
+    let fn_name = to_cstr_vec("GetDpiForWindow")
+    let proc = WinUiFfi.GetProcAddress(hmod, fn_name.view_of())
+    let dpi: u32 = if proc != 0u64 {
+        let d = WinUiDynCall.call_get_dpi(proc, hwnd)
+        if d == 0u32 { 96u32 } else { d }
+    } else {
+        96u32
+    }
+    let _ = WinUiFfi.FreeLibrary(hmod)
+    keep_val(dll)
+    keep_val(fn_name)
+    dpi
+}
+
+pub fn enable_dark_titlebar(hwnd: u64) needs { WinUiFfi } {
+    if hwnd == 0u64 { return }
+    let dark: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+    let _ = WinUiFfi.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark.view_of(), 4u32)
+    keep_val(dark)
+}
+
+pub fn draw_round_box(hdc: u64, rc: RECT, fill: u32, border: u32, rad: i32) needs { WinUiFfi } {
+    let br = WinUiFfi.CreateSolidBrush(fill)
+    let pen = WinUiFfi.CreatePen(PS_SOLID, 1i32, border)
+    let ob = WinUiFfi.SelectObject(hdc, br)
+    let op = WinUiFfi.SelectObject(hdc, pen)
+    let _ = WinUiFfi.RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad)
+    let _ = WinUiFfi.SelectObject(hdc, ob)
+    let _ = WinUiFfi.SelectObject(hdc, op)
+    let _ = WinUiFfi.DeleteObject(br)
+    let _ = WinUiFfi.DeleteObject(pen)
+}
+
+pub fn draw_solid_button(dis: DRAWITEMSTRUCT, font: u64, fill_in: u32, border_in: u32, text_col: u32, parent_bg: u32) needs { WinUiFfi } {
+    let pal = default_dark_palette()
+    let fill = fill_in
+    let border = border_in
+    let fg = text_col
+    let disabled = (dis.itemState & ODS_DISABLED) != 0u32
+    let pressed = !disabled && (dis.itemState & ODS_SELECTED) != 0u32
+    let hot = !disabled && (dis.itemState & ODS_HOTLIGHT) != 0u32
+    if disabled {
+        fill = pal.subpanel
+        border = pal.border
+        fg = pal.dim
+    } else if pressed {
+        fill = pal.accent_bg
+        border = pal.accent
+    } else if hot {
+        border = pal.accent_border
+    }
+
+    let bg_br = WinUiFfi.CreateSolidBrush(parent_bg)
+    let _ = WinUiFfi.FillRect(dis.hDC, dis.rcItem, bg_br)
+    let _ = WinUiFfi.DeleteObject(bg_br)
+    draw_round_box(dis.hDC, dis.rcItem, fill, border, 8i32)
+
+    let txt_buf = Vec.filled<u16>(160u64, 0u16)
+    let _ = WinUiFfi.GetWindowTextW(dis.hwndItem, mut txt_buf.items.slice_mut(0u64, 160u64), 160i32)
+    let _ = WinUiFfi.SetBkMode(dis.hDC, TRANSPARENT_BK)
+    let _ = WinUiFfi.SetTextColor(dis.hDC, fg)
+    let oldf = if font != 0u64 { WinUiFfi.SelectObject(dis.hDC, font) } else { 0u64 }
+    let tr = RECT {
+        left: dis.rcItem.left + 8i32,
+        top: dis.rcItem.top,
+        right: dis.rcItem.right - 8i32,
+        bottom: dis.rcItem.bottom,
+    }
+    let _ = WinUiFfi.DrawTextW(dis.hDC, txt_buf.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    if oldf != 0u64 {
+        let _ = WinUiFfi.SelectObject(dis.hDC, oldf)
+    }
+}
+
+priv fn draw_badge_bordered(hdc: u64, rc: RECT, font: u64, text: str, bg: u32, border: u32, fg: u32) needs { WinUiFfi } {
+    draw_round_box(hdc, rc, bg, border, 8i32)
+    let cs = to_cstr_vec(text)
+    let _ = WinUiFfi.SetBkMode(hdc, TRANSPARENT_BK)
+    let _ = WinUiFfi.SetTextColor(hdc, fg)
+    let oldf = if font != 0u64 { WinUiFfi.SelectObject(hdc, font) } else { 0u64 }
+    let tr = RECT {
+        left: rc.left + 6i32,
+        top: rc.top,
+        right: rc.right - 6i32,
+        bottom: rc.bottom,
+    }
+    let _ = WinUiFfi.DrawTextA(hdc, cs.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    if oldf != 0u64 {
+        let _ = WinUiFfi.SelectObject(hdc, oldf)
+    }
+    keep_val(cs)
+}
+
+// ---- Copyable Window Handles (stored in GWLP_USERDATA) ----
+@repr(C) @derive(Copy)
+pub struct UiHandles {
+    pub active_tab: u32
+    pub font_bold: u64
+    pub brush_edit_bg: u64
+}
+
+// ---- UI State ----
+pub struct UiRow {
+    pub title: str
+    pub subtitle: str
+    pub status: str
+    pub is_protected: bool
+    pub requires_elevation: bool
+    pub source_index: u64
+}
+
+pub struct UiState {
+    pub hwnd: u64
+    pub dpi: u32
+    pub active_tab: u32
+    pub search_query: str
+    pub selected_row: i32
+    pub scroll_offset: i32
+    pub journal_path: str
+    pub status_banner: str
+    pub font_ui: u64
+    pub font_bold: u64
+    pub font_small: u64
+    pub brush_edit_bg: u64
+    pub hwnd_tab_startup: u64
+    pub hwnd_tab_services: u64
+    pub hwnd_tab_journal: u64
+    pub hwnd_search: u64
+    pub hwnd_btn_toggle: u64
+    pub hwnd_btn_restore: u64
+    pub hwnd_btn_refresh: u64
+    pub snapshot: InventorySnapshot
+    pub journal: JournalStore
+    pub rows: Vec<UiRow>
+}
+
+priv fn empty_snapshot() -> InventorySnapshot {
+    InventorySnapshot {
+        tool: "blood_startup_mgr",
+        version: "0.1.0",
+        startup_entries: [],
+        services: [],
+        journal_count: 0u64,
+        unrestored_journal_count: 0u64,
+        warnings: [],
+    }
+}
+
+priv fn empty_ui_state() -> UiState {
+    UiState {
+        hwnd: 0u64,
+        dpi: 96u32,
+        active_tab: 0u32,
+        search_query: "",
+        selected_row: -1i32,
+        scroll_offset: 0i32,
+        journal_path: "",
+        status_banner: "Ready",
+        font_ui: 0u64,
+        font_bold: 0u64,
+        font_small: 0u64,
+        brush_edit_bg: 0u64,
+        hwnd_tab_startup: 0u64,
+        hwnd_tab_services: 0u64,
+        hwnd_tab_journal: 0u64,
+        hwnd_search: 0u64,
+        hwnd_btn_toggle: 0u64,
+        hwnd_btn_restore: 0u64,
+        hwnd_btn_refresh: 0u64,
+        snapshot: empty_snapshot(),
+        journal: JournalStore { version: 1u32, entries: [] },
+        rows: [],
+    }
+}
+
+// State is stored per-window via GWLP_USERDATA (heap-stable during run_gui message loop).
+
+priv fn contains_ci(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.len() == 0u64 {
+        return true
+    }
+    let h = ascii_to_lower(haystack)
+    let hb = std.bytes.of_str(h)
+    let nb = std.bytes.of_str(needle_lower)
+    let hlen = hb.len()
+    let nlen = nb.len()
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i <= hlen - nlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rebuild_filtered_rows(mut st: UiState) {
+    let q = ascii_to_lower(st.search_query)
+    let out = Vec.new<UiRow>()
+
+    if st.active_tab == 0u32 {
+        let i: u64 = 0u64
+        while i < st.snapshot.startup_entries.len() {
+            let e = st.snapshot.startup_entries[i]
+            let matches = contains_ci(e.name, q)
+                || contains_ci(e.command, q)
+                || contains_ci(e.location, q)
+                || contains_ci(e.scope, q)
+            if matches {
+                let status = if e.enabled { "ENABLED" } else { "DISABLED" }
+                let loc = e.location.clone()
+                let cmd = e.command.clone()
+                out.push(UiRow {
+                    title: e.name.clone(),
+                    subtitle: "$loc  |  $cmd",
+                    status: status,
+                    is_protected: false,
+                    requires_elevation: e.requires_elevation,
+                    source_index: i,
+                })
+            }
+            i += 1u64
+        }
+    } else if st.active_tab == 1u32 {
+        let i: u64 = 0u64
+        while i < st.snapshot.services.len() {
+            let s = st.snapshot.services[i]
+            let matches = contains_ci(s.name, q)
+                || contains_ci(s.display_name, q)
+                || contains_ci(s.binary_path, q)
+            if matches {
+                let sname = s.name.clone()
+                let sdisp = s.display_name.clone()
+                let stype = s.start_type.clone()
+                let sstate = s.current_state.clone()
+                let title = if sdisp.len() > 0u64 {
+                    "$sname ($sdisp)"
+                } else {
+                    sname
+                }
+                out.push(UiRow {
+                    title: title,
+                    subtitle: s.binary_path.clone(),
+                    status: "$stype / $sstate",
+                    is_protected: s.is_protected,
+                    requires_elevation: s.requires_elevation,
+                    source_index: i,
+                })
+            }
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < st.journal.entries.len() {
+            let j = st.journal.entries[i]
+            let matches = contains_ci(j.id, q)
+                || contains_ci(j.target, q)
+                || contains_ci(j.item_kind, q)
+                || contains_ci(j.scope, q)
+            if matches {
+                let status = if j.restored { "RESTORED" } else { "ACTIVE" }
+                let jid = j.id.clone()
+                let jtgt = j.target.clone()
+                let jkind = j.item_kind.clone()
+                let jscope = j.scope.clone()
+                let jprior = j.prior_state.clone()
+                let jnew = j.new_state.clone()
+                out.push(UiRow {
+                    title: "$jid  $jtgt",
+                    subtitle: "$jkind ($jscope): $jprior -> $jnew",
+                    status: status,
+                    is_protected: false,
+                    requires_elevation: requires_elevation_for_scope(j.scope),
+                    source_index: i,
+                })
+            }
+            i += 1u64
+        }
+    }
+
+    st.rows = out
+    if st.rows.len() == 0u64 {
+        st.selected_row = -1i32
+        st.scroll_offset = 0i32
+    } else {
+        if st.selected_row >= st.rows.len().to_i32() {
+            st.selected_row = st.rows.len().to_i32() - 1i32
+        }
+        if st.scroll_offset < 0i32 {
+            st.scroll_offset = 0i32
+        }
+    }
+}
+
+priv fn refresh_inventory_locked(mut st: UiState) needs { WinSysFfi, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    st.snapshot = collect_full_inventory(st.journal_path)
+    st.journal = load_journal(st.journal_path)
+    rebuild_filtered_rows(mut st)
+    let sc = st.snapshot.startup_entries.len()
+    let vc = st.snapshot.services.len()
+    let jc = st.journal.entries.len()
+    st.status_banner = "Loaded $sc startup entries, $vc services, $jc journal entries"
+}
+
+priv fn create_ui_fonts(mut st: UiState) needs { WinUiFfi } {
+    if st.font_ui != 0u64 {
+        let _ = WinUiFfi.DeleteObject(st.font_ui)
+    }
+    if st.font_bold != 0u64 {
+        let _ = WinUiFfi.DeleteObject(st.font_bold)
+    }
+    if st.font_small != 0u64 {
+        let _ = WinUiFfi.DeleteObject(st.font_small)
+    }
+    let face = to_cstr_vec("Segoe UI")
+    let h_ui = -scale_dpi(14i32, st.dpi)
+    let h_bold = -scale_dpi(14i32, st.dpi)
+    let h_small = -scale_dpi(12i32, st.dpi)
+
+    st.font_ui = WinUiFfi.CreateFontA(
+        h_ui, 0i32, 0i32, 0i32, FW_NORMAL,
+        0u32, 0u32, 0u32, DEFAULT_CHARSET,
+        0u32, 0u32, CLEARTYPE_QUALITY, 0u32, face.view_of()
+    )
+    st.font_bold = WinUiFfi.CreateFontA(
+        h_bold, 0i32, 0i32, 0i32, FW_SEMIBOLD,
+        0u32, 0u32, 0u32, DEFAULT_CHARSET,
+        0u32, 0u32, CLEARTYPE_QUALITY, 0u32, face.view_of()
+    )
+    st.font_small = WinUiFfi.CreateFontA(
+        h_small, 0i32, 0i32, 0i32, FW_NORMAL,
+        0u32, 0u32, 0u32, DEFAULT_CHARSET,
+        0u32, 0u32, CLEARTYPE_QUALITY, 0u32, face.view_of()
+    )
+    keep_val(face)
+}
+
+priv fn layout_controls(st: UiState) needs { WinUiFfi } {
+    if st.hwnd == 0u64 { return }
+    let rc = RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    if WinUiFfi.GetClientRect(st.hwnd, mut rc) == 0i32 { return }
+    let w = rc.right - rc.left
+    let pad = scale_dpi(14i32, st.dpi)
+    let tab_w = scale_dpi(150i32, st.dpi)
+    let tab_h = scale_dpi(34i32, st.dpi)
+    let gap = scale_dpi(8i32, st.dpi)
+    let top_y = pad
+
+    let _ = WinUiFfi.MoveWindow(st.hwnd_tab_startup, pad, top_y, tab_w, tab_h, 1i32)
+    let _ = WinUiFfi.MoveWindow(st.hwnd_tab_services, pad + tab_w + gap, top_y, tab_w, tab_h, 1i32)
+    let _ = WinUiFfi.MoveWindow(st.hwnd_tab_journal, pad + (tab_w + gap) * 2i32, top_y, tab_w, tab_h, 1i32)
+
+    let bar_y = top_y + tab_h + gap
+    let btn_w = scale_dpi(126i32, st.dpi)
+    let btn_h = scale_dpi(32i32, st.dpi)
+    let right_x = w - pad
+
+    let _ = WinUiFfi.MoveWindow(st.hwnd_btn_refresh, right_x - btn_w, bar_y, btn_w, btn_h, 1i32)
+    let _ = WinUiFfi.MoveWindow(st.hwnd_btn_restore, right_x - (btn_w * 2i32) - gap, bar_y, btn_w, btn_h, 1i32)
+    let _ = WinUiFfi.MoveWindow(st.hwnd_btn_toggle, right_x - (btn_w * 3i32) - (gap * 2i32), bar_y, btn_w, btn_h, 1i32)
+
+    let search_w = right_x - (btn_w * 3i32) - (gap * 3i32) - pad
+    let min_sw = scale_dpi(160i32, st.dpi)
+    let final_sw = if search_w < min_sw { min_sw } else { search_w }
+    let _ = WinUiFfi.MoveWindow(st.hwnd_search, pad, bar_y, final_sw, btn_h, 1i32)
+
+    if st.font_ui != 0u64 {
+        let _ = WinUiFfi.SendMessageA(st.hwnd_search, WM_SETFONT, st.font_ui, 1i64)
+    }
+}
+
+priv fn list_top_y(dpi: u32) -> i32 {
+    scale_dpi(102i32, dpi)
+}
+
+priv fn row_height(dpi: u32) -> i32 {
+    scale_dpi(54i32, dpi)
+}
+
+priv fn load_ui_handles(hwnd: u64) -> Option<UiHandles> needs { WinUiFfi, std.Unsafe } {
+    let raw = WinUiFfi.GetWindowLongPtrA(hwnd, GWLP_USERDATA)
+    if raw == 0u64 { return .None }
+    .Some(std.ffi.Ptr.read<UiHandles>(std.ffi.Ptr.from_raw<UiHandles>(raw)))
+}
+
+priv fn sync_ui_handles(hwnd: u64, st: UiState) needs { WinUiFfi, std.Unsafe } {
+    let raw = WinUiFfi.GetWindowLongPtrA(hwnd, GWLP_USERDATA)
+    if raw == 0u64 { return }
+    let h = UiHandles {
+        active_tab: st.active_tab,
+        font_bold: st.font_bold,
+        brush_edit_bg: st.brush_edit_bg,
+    }
+    std.ffi.MutPtr.write<UiHandles>(std.ffi.MutPtr.from_raw<UiHandles>(raw), move h)
+}
+
+priv fn paint_main_window(hwnd: u64, guard: UiState) needs { WinUiFfi } {
+    let ps = PAINTSTRUCT {
+        hdc: 0u64,
+        fErase: 0i32,
+        rcPaint: RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 },
+        fRestore: 0i32,
+        fIncUpdate: 0i32,
+        rgbReserved: [0u8; 32],
+    }
+    let hdc = WinUiFfi.BeginPaint(hwnd, mut ps)
+    if hdc == 0u64 { return }
+
+    let rc = RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    let _ = WinUiFfi.GetClientRect(hwnd, mut rc)
+    let w = rc.right - rc.left
+    let h = rc.bottom - rc.top
+    if w <= 0i32 || h <= 0i32 {
+        let _ = WinUiFfi.EndPaint(hwnd, ps)
+        return
+    }
+
+    let pal = default_dark_palette()
+    let mem_dc = WinUiFfi.CreateCompatibleDC(hdc)
+    let bmp = WinUiFfi.CreateCompatibleBitmap(hdc, w, h)
+    let old_bmp = WinUiFfi.SelectObject(mem_dc, bmp)
+
+    let bg_br = WinUiFfi.CreateSolidBrush(pal.bg)
+    let _ = WinUiFfi.FillRect(mem_dc, rc, bg_br)
+    let _ = WinUiFfi.DeleteObject(bg_br)
+
+    let dpi = guard.dpi
+    let pad = scale_dpi(14i32, dpi)
+    let top_y = list_top_y(dpi)
+    let footer_h = scale_dpi(28i32, dpi)
+    let list_rc = RECT {
+        left: pad,
+        top: top_y,
+        right: w - pad,
+        bottom: h - footer_h - pad,
+    }
+    draw_round_box(mem_dc, list_rc, pal.surface, pal.border, 10i32)
+
+    let rh = row_height(dpi)
+    let inner_pad = scale_dpi(8i32, dpi)
+    let y = list_rc.top + inner_pad
+    let idx: i32 = guard.scroll_offset
+    if idx < 0i32 { idx = 0i32 }
+
+    let _ = WinUiFfi.SetBkMode(mem_dc, TRANSPARENT_BK)
+
+    while idx < guard.rows.len().to_i32() && (y + rh) <= (list_rc.bottom - inner_pad) {
+        let row = guard.rows[idx.to_u64()]
+        let is_sel = idx == guard.selected_row
+        let row_rc = RECT {
+            left: list_rc.left + inner_pad,
+            top: y,
+            right: list_rc.right - inner_pad,
+            bottom: y + rh - scale_dpi(4i32, dpi),
+        }
+        let r_fill = if is_sel { pal.accent_bg } else { pal.subpanel }
+        let r_border = if is_sel { pal.accent_border } else { pal.border }
+        draw_round_box(mem_dc, row_rc, r_fill, r_border, 8i32)
+
+        let badge_w = scale_dpi(110i32, dpi)
+        let status_w = scale_dpi(130i32, dpi)
+        let text_right = row_rc.right - status_w - scale_dpi(12i32, dpi)
+        if row.is_protected {
+            text_right -= badge_w + scale_dpi(8i32, dpi)
+            let badge_rc = RECT {
+                left: text_right + scale_dpi(4i32, dpi),
+                top: row_rc.top + scale_dpi(12i32, dpi),
+                right: text_right + scale_dpi(4i32, dpi) + badge_w,
+                bottom: row_rc.bottom - scale_dpi(12i32, dpi),
+            }
+            draw_badge_bordered(
+                mem_dc,
+                badge_rc,
+                guard.font_small,
+                "[PROTECTED]",
+                COL_DANGER,
+                COL_WARNING,
+                pal.text
+            )
+        }
+
+        let title_rc = RECT {
+            left: row_rc.left + scale_dpi(12i32, dpi),
+            top: row_rc.top + scale_dpi(6i32, dpi),
+            right: text_right,
+            bottom: row_rc.top + scale_dpi(26i32, dpi),
+        }
+        let title_w = utf8_to_utf16_vec(row.title)
+        let _ = WinUiFfi.SetTextColor(mem_dc, pal.text)
+        let old_f = WinUiFfi.SelectObject(mem_dc, guard.font_bold)
+        let _ = WinUiFfi.DrawTextW(
+            mem_dc,
+            title_w.view_of(),
+            -1i32,
+            mut title_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+        )
+
+        let sub_rc = RECT {
+            left: row_rc.left + scale_dpi(12i32, dpi),
+            top: row_rc.top + scale_dpi(26i32, dpi),
+            right: text_right,
+            bottom: row_rc.bottom - scale_dpi(4i32, dpi),
+        }
+        let sub_w = utf8_to_utf16_vec(row.subtitle)
+        let _ = WinUiFfi.SetTextColor(mem_dc, pal.muted)
+        let _ = WinUiFfi.SelectObject(mem_dc, guard.font_small)
+        let _ = WinUiFfi.DrawTextW(
+            mem_dc,
+            sub_w.view_of(),
+            -1i32,
+            mut sub_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+        )
+
+        let st_rc = RECT {
+            left: row_rc.right - status_w - scale_dpi(8i32, dpi),
+            top: row_rc.top,
+            right: row_rc.right - scale_dpi(10i32, dpi),
+            bottom: row_rc.bottom,
+        }
+        let st_w = utf8_to_utf16_vec(row.status)
+        let _ = WinUiFfi.SetTextColor(mem_dc, pal.accent)
+        let _ = WinUiFfi.DrawTextW(
+            mem_dc,
+            st_w.view_of(),
+            -1i32,
+            mut st_rc,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+        )
+        let _ = WinUiFfi.SelectObject(mem_dc, old_f)
+        keep_val(title_w)
+        keep_val(sub_w)
+        keep_val(st_w)
+
+        y += rh
+        idx += 1i32
+    }
+
+    let foot_rc = RECT {
+        left: pad,
+        top: h - footer_h - scale_dpi(4i32, dpi),
+        right: w - pad,
+        bottom: h - scale_dpi(4i32, dpi),
+    }
+    let foot_w = utf8_to_utf16_vec(guard.status_banner)
+    let _ = WinUiFfi.SetTextColor(mem_dc, pal.muted)
+    let old_ff = WinUiFfi.SelectObject(mem_dc, guard.font_small)
+    let _ = WinUiFfi.DrawTextW(
+        mem_dc,
+        foot_w.view_of(),
+        -1i32,
+        mut foot_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+    )
+    let _ = WinUiFfi.SelectObject(mem_dc, old_ff)
+    keep_val(foot_w)
+
+    let _ = WinUiFfi.BitBlt(hdc, 0i32, 0i32, w, h, mem_dc, 0i32, 0i32, SRCCOPY)
+    let _ = WinUiFfi.SelectObject(mem_dc, old_bmp)
+    let _ = WinUiFfi.DeleteObject(bmp)
+    let _ = WinUiFfi.DeleteDC(mem_dc)
+    let _ = WinUiFfi.EndPaint(hwnd, ps)
+}
+
+priv fn handle_toggle_action(hwnd: u64, mut guard: UiState) needs { WinSysFfi, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    if guard.selected_row < 0i32 || guard.selected_row >= guard.rows.len().to_i32() {
+        guard.status_banner = "Select an item first"
+        return
+    }
+    let row = guard.rows[guard.selected_row.to_u64()]
+    if row.is_protected {
+        guard.status_banner = "Blocked: [PROTECTED] critical Windows service cannot be modified"
+        return
+    }
+    let tab = guard.active_tab
+    let src_idx = row.source_index
+    let jpath = guard.journal_path
+
+    if tab == 0u32 && src_idx < guard.snapshot.startup_entries.len() {
+        let e = guard.snapshot.startup_entries[src_idx]
+        let ename = e.name.clone()
+        let escope = e.scope.clone()
+        let ekind = e.kind.clone()
+        let e_enabled = e.enabled
+        let e_elev = e.requires_elevation
+        let new_enabled = !e_enabled
+        let verb = if new_enabled { "enable" } else { "disable" }
+        let ok = confirm_action_modal(hwnd, "Confirm Startup Change", "Are you sure you want to $verb startup entry '$ename'?")
+        if !ok {
+            guard.status_banner = "Action cancelled"
+            return
+        }
+        if e_elev {
+            let launched = relaunch_elevated_action("--journal-path \"$jpath\"")
+            guard.status_banner = if launched { "Requested UAC elevation for $ename" } else { "Elevation cancelled or failed" }
+            return
+        }
+        let hkey_root = if escope == "hklm" || escope == "common_folder" { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER }
+        let subkey = if ekind == "startup_folder" {
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder"
+        } else {
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        }
+        let prior_s = if e_enabled { "enabled" } else { "disabled" }
+        let new_s = if new_enabled { "enabled" } else { "disabled" }
+        let item_kind = if ekind == "startup_folder" { "startup_folder" } else { "startup_registry" }
+        let spec = JournalMutationSpec {
+            item_kind: item_kind,
+            target: ename.clone(),
+            scope: escope,
+            prior_state: prior_s,
+            new_state: new_s,
+            timestamp_utc: "live",
+        }
+        let res = guarded_mutate(jpath, spec, || {
+            set_startup_approved_state(hkey_root, subkey, ename, new_enabled)
+        })
+        match res {
+            .Ok(_) => {
+                refresh_inventory_locked(mut guard)
+                guard.status_banner = "Updated startup entry: $ename"
+            }
+            .Err(err) => {
+                guard.status_banner = "Error: $err"
+            }
+        }
+    } else if tab == 1u32 && src_idx < guard.snapshot.services.len() {
+        let s = guard.snapshot.services[src_idx]
+        let sname = s.name.clone()
+        let stype = s.start_type.clone()
+        let s_prot = s.is_protected
+        let s_code = s.start_type_code
+        let s_elev = s.requires_elevation
+        if s_prot || is_critical_service(sname) {
+            guard.status_banner = "Blocked: critical Windows service cannot be modified"
+            return
+        }
+        let new_code: u32 = if s_code == 4u32 { 3u32 } else { 4u32 }
+        let new_name = service_start_type_name(new_code)
+        let ok = confirm_action_modal(hwnd, "Confirm Service Change", "Change service '$sname' start type from $stype to $new_name?")
+        if !ok {
+            guard.status_banner = "Action cancelled"
+            return
+        }
+        if s_elev {
+            let launched = relaunch_elevated_action("--journal-path \"$jpath\"")
+            guard.status_banner = if launched { "Requested UAC elevation for service $sname" } else { "Elevation cancelled or failed" }
+            return
+        }
+        let spec = JournalMutationSpec {
+            item_kind: "service",
+            target: sname.clone(),
+            scope: "service",
+            prior_state: stype,
+            new_state: new_name,
+            timestamp_utc: "live",
+        }
+        let res = guarded_mutate(jpath, spec, || {
+            set_service_start_type(sname, new_code)
+        })
+        match res {
+            .Ok(_) => {
+                refresh_inventory_locked(mut guard)
+                guard.status_banner = "Updated service: $sname"
+            }
+            .Err(err) => {
+                guard.status_banner = "Error: $err"
+            }
+        }
+    }
+}
+
+priv fn handle_restore_action(hwnd: u64, mut guard: UiState) needs { WinSysFfi, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    if guard.active_tab != 2u32 {
+        guard.status_banner = "Switch to Restore Journal tab to restore an entry"
+        return
+    }
+    if guard.selected_row < 0i32 || guard.selected_row >= guard.rows.len().to_i32() {
+        guard.status_banner = "Select a journal entry to restore"
+        return
+    }
+    let row = guard.rows[guard.selected_row.to_u64()]
+    if row.source_index >= guard.journal.entries.len() {
+        return
+    }
+    let raw_entry = guard.journal.entries[row.source_index]
+    let entry = JournalEntry {
+        id: raw_entry.id.clone(),
+        timestamp_utc: raw_entry.timestamp_utc.clone(),
+        item_kind: raw_entry.item_kind.clone(),
+        target: raw_entry.target.clone(),
+        scope: raw_entry.scope.clone(),
+        prior_state: raw_entry.prior_state.clone(),
+        new_state: raw_entry.new_state.clone(),
+        restored: raw_entry.restored,
+    }
+    let eid = entry.id.clone()
+    let etgt = entry.target.clone()
+    let eprior = entry.prior_state.clone()
+    let jpath = guard.journal_path.clone()
+    if entry.restored {
+        guard.status_banner = "Entry $eid is already restored"
+        return
+    }
+    let ok = confirm_action_modal(
+        hwnd,
+        "Confirm 1-Click Restore",
+        "Restore '$etgt' back to prior state '$eprior'?"
+    )
+    if !ok {
+        guard.status_banner = "Restore cancelled"
+        return
+    }
+    if row.requires_elevation {
+        let launched = relaunch_elevated_action("--journal-path \"$jpath\" --restore-entry $eid")
+        guard.status_banner = if launched { "Requested UAC elevation to restore $eid" } else { "Elevation cancelled or failed" }
+        return
+    }
+    match restore_journal_entry_live(jpath, entry) {
+        .Ok(_) => {
+            refresh_inventory_locked(mut guard)
+            guard.status_banner = "Restored journal entry $eid"
+        }
+        .Err(err) => {
+            guard.status_banner = "Restore failed: $err"
+        }
+    }
+}
+
+@export("blood_startup_mgr_wndproc")
+pub fn blood_startup_mgr_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    if hwnd == 0u64 {
+        return 0i64
+    }
+    provide { std.Unsafe } {
+        provide { WinUiFfi } {
+            if msg == WM_SIZE {
+                let _ = WinUiFfi.PostMessageA(hwnd, WM_APP_SIZE, wp, lp)
+                return 0i64
+            } else if msg == WM_DPICHANGED {
+                if lp != 0i64 {
+                    let r = std.ffi.Ptr.read<RECT>(std.ffi.Ptr.from_raw<RECT>(lp.to_u64()))
+                    let _ = WinUiFfi.SetWindowPos(hwnd, 0u64, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE)
+                }
+                let _ = WinUiFfi.PostMessageA(hwnd, WM_APP_DPI, wp, 0i64)
+                return 0i64
+            } else if msg == WM_ERASEBKGND {
+                return 1i64
+            } else if msg == WM_CTLCOLOREDIT {
+                let pal = default_dark_palette()
+                let hdc = wp
+                let _ = WinUiFfi.SetTextColor(hdc, pal.text)
+                let _ = WinUiFfi.SetBkColor(hdc, pal.subpanel)
+                match load_ui_handles(hwnd) {
+                    .Some(h) => return h.brush_edit_bg.to_i64()
+                    .None => return 0i64
+                }
+            } else if msg == WM_DRAWITEM {
+                if lp == 0i64 { return 0i64 }
+                let dis = std.ffi.Ptr.read<DRAWITEMSTRUCT>(std.ffi.Ptr.from_raw<DRAWITEMSTRUCT>(lp.to_u64()))
+                let pal = default_dark_palette()
+                match load_ui_handles(hwnd) {
+                    .Some(h) => {
+                        let cid = dis.CtlID.to_u64()
+                        let is_active_tab = (cid == ID_TAB_STARTUP && h.active_tab == 0u32)
+                            || (cid == ID_TAB_SERVICES && h.active_tab == 1u32)
+                            || (cid == ID_TAB_JOURNAL && h.active_tab == 2u32)
+                        let fill = if is_active_tab { pal.accent_bg } else { pal.btn_fill }
+                        let border = if is_active_tab { pal.accent } else { pal.btn_border }
+                        let fg = if is_active_tab { pal.accent } else { pal.text }
+                        draw_solid_button(dis, h.font_bold, fill, border, fg, pal.bg)
+                        return 1i64
+                    }
+                    .None => return 0i64
+                }
+            } else if msg == WM_LBUTTONDOWN {
+                let _ = WinUiFfi.PostMessageA(hwnd, WM_APP_CLICK, wp, lp)
+                return 0i64
+            } else if msg == WM_MOUSEWHEEL {
+                let _ = WinUiFfi.PostMessageA(hwnd, WM_APP_WHEEL, wp, lp)
+                return 0i64
+            } else if msg == WM_COMMAND {
+                let _ = WinUiFfi.PostMessageA(hwnd, WM_APP_CMD, wp, lp)
+                return 0i64
+            } else if msg == WM_DESTROY {
+                WinUiFfi.PostQuitMessage(0i32)
+                return 0i64
+            }
+            WinUiFfi.DefWindowProcA(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+priv fn create_owner_draw_btn(parent: u64, inst: u64, id: u64, label: str) -> u64 needs { WinUiFfi } {
+    let cls = utf8_to_utf16_vec("BUTTON")
+    let txt = utf8_to_utf16_vec(label)
+    let style = WS_CHILD | WS_VISIBLE | BS_OWNERDRAW
+    let h = WinUiFfi.CreateWindowExW(
+        0u32, cls.view_of(), txt.view_of(), style,
+        0i32, 0i32, 100i32, 32i32, parent, id, inst, 0u64
+    )
+    keep_val(cls)
+    keep_val(txt)
+    h
+}
+
+pub fn run_gui(journal_path: str) -> u8 needs { WinUiFfi, WinUiDynCall, WinSysFfi, StartupUiCb, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    enable_per_monitor_dpi_v2()
+    let inst = WinUiFfi.GetModuleHandleA(0u64)
+    let cls_name = to_cstr_vec("BloodStartupMgrWnd")
+    let title = to_cstr_vec("Blood Startup & Services Manager")
+    let wndproc_ptr = StartupUiCb.wndproc_sym().raw()
+
+    let heap = WinUiFfi.GetProcessHeap()
+    let cls_raw = WinUiFfi.HeapAlloc(heap, 8u32, cls_name.len() + 1u64)
+    if cls_raw == 0u64 {
+        return 1u8
+    }
+    let ci: u64 = 0u64
+    while ci < cls_name.len() {
+        std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(cls_raw + ci), cls_name[ci])
+        ci += 1u64
+    }
+
+    let wc = WNDCLASSA {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: wndproc_ptr,
+        cbClsExtra: 0i32,
+        cbWndExtra: 0i32,
+        hInstance: inst,
+        hIcon: WinUiFfi.LoadIconA(0u64, IDI_APPLICATION),
+        hCursor: WinUiFfi.LoadCursorA(0u64, IDC_ARROW),
+        hbrBackground: 0u64,
+        lpszMenuName: 0u64,
+        lpszClassName: cls_raw,
+    }
+    let _ = WinUiFfi.RegisterClassA(wc)
+
+    let hwnd = WinUiFfi.CreateWindowExA(
+        0u32,
+        cls_name.view_of(),
+        title.view_of(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        100i32,
+        100i32,
+        1080i32,
+        720i32,
+        0u64,
+        0u64,
+        inst,
+        0u64
+    )
+    keep_val(cls_name)
+    keep_val(title)
+    if hwnd == 0u64 {
+        return 1u8
+    }
+
+    enable_dark_titlebar(hwnd)
+    let dpi = query_window_dpi(hwnd)
+    let pal = default_dark_palette()
+
+    let edit_cls = utf8_to_utf16_vec("EDIT")
+    let edit_txt = utf8_to_utf16_vec("")
+    let hwnd_search = WinUiFfi.CreateWindowExW(
+        0u32,
+        edit_cls.view_of(),
+        edit_txt.view_of(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        0i32, 0i32, 200i32, 32i32, hwnd, ID_SEARCH_EDIT, inst, 0u64
+    )
+    keep_val(edit_cls)
+    keep_val(edit_txt)
+
+    let guard = empty_ui_state()
+    guard.hwnd = hwnd
+    guard.dpi = dpi
+    guard.journal_path = journal_path.clone()
+    guard.brush_edit_bg = WinUiFfi.CreateSolidBrush(pal.subpanel)
+    guard.hwnd_tab_startup = create_owner_draw_btn(hwnd, inst, ID_TAB_STARTUP, "Startup Entries")
+    guard.hwnd_tab_services = create_owner_draw_btn(hwnd, inst, ID_TAB_SERVICES, "Windows Services")
+    guard.hwnd_tab_journal = create_owner_draw_btn(hwnd, inst, ID_TAB_JOURNAL, "Restore Journal")
+    guard.hwnd_search = hwnd_search
+    guard.hwnd_btn_toggle = create_owner_draw_btn(hwnd, inst, ID_BTN_TOGGLE, "Enable / Disable")
+    guard.hwnd_btn_restore = create_owner_draw_btn(hwnd, inst, ID_BTN_RESTORE, "1-Click Restore")
+    guard.hwnd_btn_refresh = create_owner_draw_btn(hwnd, inst, ID_BTN_REFRESH, "Refresh")
+    create_ui_fonts(mut guard)
+    refresh_inventory_locked(mut guard)
+    layout_controls(guard)
+
+    let handles_raw = WinUiFfi.HeapAlloc(heap, 8u32, 32u64)
+    if handles_raw != 0u64 {
+        let init_h = UiHandles {
+            active_tab: guard.active_tab,
+            font_bold: guard.font_bold,
+            brush_edit_bg: guard.brush_edit_bg,
+        }
+        std.ffi.MutPtr.write<UiHandles>(std.ffi.MutPtr.from_raw<UiHandles>(handles_raw), move init_h)
+        let _ = WinUiFfi.SetWindowLongPtrA(hwnd, GWLP_USERDATA, handles_raw)
+    }
+
+    let _ = WinUiFfi.ShowWindow(hwnd, SW_SHOWNORMAL)
+    let _ = WinUiFfi.UpdateWindow(hwnd)
+
+    let msg = MSG {
+        hwnd: 0u64,
+        message: 0u32,
+        wParam: 0u64,
+        lParam: 0i64,
+        time: 0u32,
+        pt: POINT { x: 0i32, y: 0i32 },
+    }
+    while WinUiFfi.GetMessageA(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        if msg.hwnd == hwnd && msg.message == WM_PAINT {
+            paint_main_window(hwnd, guard)
+            continue
+        } else if msg.hwnd == hwnd && msg.message == WM_APP_SIZE {
+            layout_controls(guard)
+            let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            continue
+        } else if msg.hwnd == hwnd && msg.message == WM_APP_DPI {
+            let new_dpi = (msg.wParam & 0xFFFFu64).to_u32()
+            guard.dpi = if new_dpi == 0u32 { 96u32 } else { new_dpi }
+            create_ui_fonts(mut guard)
+            layout_controls(guard)
+            sync_ui_handles(hwnd, guard)
+            let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            continue
+        } else if msg.hwnd == hwnd && msg.message == WM_APP_CLICK {
+            let y_click = ((msg.lParam >> 16) & 0xFFFFi64).to_i32()
+            let top_y = list_top_y(guard.dpi) + scale_dpi(8i32, guard.dpi)
+            let rh = row_height(guard.dpi)
+            if y_click >= top_y && rh > 0i32 {
+                let rel = (y_click - top_y) / rh
+                let target_idx = guard.scroll_offset + rel
+                if target_idx >= 0i32 && target_idx < guard.rows.len().to_i32() {
+                    guard.selected_row = target_idx
+                    let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+                }
+            }
+            continue
+        } else if msg.hwnd == hwnd && msg.message == WM_APP_WHEEL {
+            let delta = ((msg.wParam >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
+            if delta > 0i32 {
+                guard.scroll_offset -= 2i32
+            } else {
+                guard.scroll_offset += 2i32
+            }
+            if guard.scroll_offset < 0i32 {
+                guard.scroll_offset = 0i32
+            }
+            let max_off = guard.rows.len().to_i32() - 1i32
+            if max_off < 0i32 { max_off = 0i32 }
+            if guard.scroll_offset > max_off {
+                guard.scroll_offset = max_off
+            }
+            let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            continue
+        } else if msg.hwnd == hwnd && msg.message == WM_APP_CMD {
+            let cid = msg.wParam & 0xFFFFu64
+            let code = (msg.wParam >> 16) & 0xFFFFu64
+            if cid == ID_SEARCH_EDIT && code == EN_CHANGE {
+                let buf = Vec.filled<u16>(256u64, 0u16)
+                let _ = WinUiFfi.GetWindowTextW(guard.hwnd_search, mut buf.items.slice_mut(0u64, 256u64), 256i32)
+                guard.search_query = utf16_slice_to_str(buf.view_of())
+                guard.scroll_offset = 0i32
+                rebuild_filtered_rows(mut guard)
+                let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            } else if cid == ID_TAB_STARTUP || cid == ID_TAB_SERVICES || cid == ID_TAB_JOURNAL {
+                guard.active_tab = if cid == ID_TAB_STARTUP { 0u32 } else if cid == ID_TAB_SERVICES { 1u32 } else { 2u32 }
+                guard.scroll_offset = 0i32
+                guard.selected_row = -1i32
+                rebuild_filtered_rows(mut guard)
+                sync_ui_handles(hwnd, guard)
+                let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 1i32)
+            } else if cid == ID_BTN_REFRESH {
+                refresh_inventory_locked(mut guard)
+                let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            } else if cid == ID_BTN_TOGGLE {
+                handle_toggle_action(hwnd, mut guard)
+                let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            } else if cid == ID_BTN_RESTORE {
+                handle_restore_action(hwnd, mut guard)
+                let _ = WinUiFfi.InvalidateRect(hwnd, 0u64, 0i32)
+            }
+            continue
+        }
+        let _ = WinUiFfi.TranslateMessage(msg)
+        let _ = WinUiFfi.DispatchMessageA(msg)
+    }
+    if handles_raw != 0u64 {
+        let _ = WinUiFfi.HeapFree(heap, 0u32, handles_raw)
+    }
+    let _ = WinUiFfi.HeapFree(heap, 0u32, cls_raw)
+    0u8
+}

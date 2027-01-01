@@ -1,0 +1,688 @@
+namespace blood_startup_mgr
+
+// ---- Win32 Constants ----
+pub const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002u64
+
+pub const KEY_READ: u32 = 0x00020019u32
+pub const KEY_SET_VALUE: u32 = 0x00000002u32
+pub const KEY_WRITE: u32 = 0x00020006u32
+pub const KEY_WOW64_64KEY: u32 = 0x00000100u32
+pub const KEY_WOW64_32KEY: u32 = 0x00000200u32
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+
+pub const ERROR_SUCCESS: i32 = 0
+pub const ERROR_NO_MORE_ITEMS: i32 = 259
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010u32
+
+pub const SC_MANAGER_CONNECT: u32 = 0x00000001u32
+pub const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x00000004u32
+pub const SC_ENUM_PROCESS_INFO: u32 = 0u32
+pub const SERVICE_WIN32: u32 = 0x00000030u32
+pub const SERVICE_STATE_ALL: u32 = 0x00000003u32
+pub const SERVICE_QUERY_CONFIG: u32 = 0x00000001u32
+pub const SERVICE_CHANGE_CONFIG: u32 = 0x00000002u32
+pub const SERVICE_NO_CHANGE: u32 = 0xFFFFFFFFu32
+
+pub const MB_YESNO: u32 = 0x00000004u32
+pub const MB_ICONWARNING: u32 = 0x00000030u32
+pub const MB_DEFBUTTON2: u32 = 0x00000100u32
+pub const IDYES: i32 = 6
+
+pub const SW_SHOWNORMAL: i32 = 1
+
+// ---- Pure-Blood Win32 FFI Service ----
+pub extern service WinSysFfi {
+    // advapi32 - Registry
+    fn RegOpenKeyExW(hkey: u64, @ptr subkey: [u8], opts: u32, sam: u32, mut out_key: u64) -> i32 = "RegOpenKeyExW";
+    fn RegEnumValueW(hkey: u64, idx: u32, @ptr mut name: [u8], mut name_len: u32, res: u64, mut typ: u32, @ptr mut data: [u8], mut data_len: u32) -> i32 = "RegEnumValueW";
+    fn RegQueryValueExW(hkey: u64, @ptr name: [u8], res: u64, mut typ: u32, @ptr mut data: [u8], mut data_len: u32) -> i32 = "RegQueryValueExW";
+    fn RegSetValueExW(hkey: u64, @ptr name: [u8], res: u32, typ: u32, @ptr data: [u8], data_len: u32) -> i32 = "RegSetValueExW";
+    fn RegDeleteValueW(hkey: u64, @ptr name: [u8]) -> i32 = "RegDeleteValueW";
+    fn RegCloseKey(hkey: u64) -> i32 = "RegCloseKey";
+
+    // advapi32 - Service Control Manager
+    fn OpenSCManagerW(machine: u64, db: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn EnumServicesStatusExW(hscm: u64, info_level: u32, svc_type: u32, svc_state: u32, @ptr mut buf: [u8], buf_size: u32, mut bytes_needed: u32, mut services_returned: u32, mut resume_handle: u32, group_name: u64) -> i32 = "EnumServicesStatusExW";
+    fn OpenServiceW(hscm: u64, @ptr name: [u8], access: u32) -> u64 = "OpenServiceW";
+    fn QueryServiceConfigW(hsvc: u64, @ptr mut buf: [u8], buf_size: u32, mut bytes_needed: u32) -> i32 = "QueryServiceConfigW";
+    fn ChangeServiceConfigW(hsvc: u64, svc_type: u32, start_type: u32, err_ctrl: u32, bin_path: u64, load_grp: u64, tag_id: u64, deps: u64, start_name: u64, password: u64, display_name: u64) -> i32 = "ChangeServiceConfigW";
+    fn CloseServiceHandle(h: u64) -> i32 = "CloseServiceHandle";
+
+    // kernel32
+    fn FindFirstFileW(@ptr pattern: [u8], @ptr mut find_data: [u8]) -> u64 = "FindFirstFileW";
+    fn FindNextFileW(hfind: u64, @ptr mut find_data: [u8]) -> i32 = "FindNextFileW";
+    fn FindClose(hfind: u64) -> i32 = "FindClose";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn GetSystemTimeAsFileTime(@ptr mut ft: [u8]) = "GetSystemTimeAsFileTime";
+    fn GetModuleFileNameW(hmod: u64, @ptr mut buf: [u8], size_wchars: u32) -> u32 = "GetModuleFileNameW";
+    fn MoveFileExW(@ptr existing: [u8], @ptr new_name: [u8], flags: u32) -> i32 = "MoveFileExW";
+
+    // user32
+    fn MessageBoxW(hwnd: u64, @ptr text: [u8], @ptr caption: [u8], flags: u32) -> i32 = "MessageBoxW";
+
+    // shell32
+    fn ShellExecuteW(hwnd: u64, @ptr op: [u8], @ptr file: [u8], @ptr params: [u8], dir: u64, show: i32) -> u64 = "ShellExecuteW";
+}
+
+// ---- Raw Memory & Little-Endian Helpers ----
+fn read_u16_raw(addr: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u16>(std.ffi.Ptr.from_raw<u16>(addr))
+}
+
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    if off + 4u64 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+}
+
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    if off + 8u64 > buf.len() { return 0u64 }
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        v.push(0u8)
+        i += 1
+    }
+    v
+}
+
+// ---- 1. Win32 UTF-16LE Helpers ----
+pub fn utf8_to_wide_z(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() * 2 + 4)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            let u = cp.to_u16()
+            out.push((u & 0xFFu16).to_u8())
+            out.push(((u >> 8) & 0xFFu16).to_u8())
+        } else if cp <= 0x10FFFF {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push((hi & 0xFFu16).to_u8())
+            out.push(((hi >> 8) & 0xFFu16).to_u8())
+            out.push((lo & 0xFFu16).to_u8())
+            out.push(((lo >> 8) & 0xFFu16).to_u8())
+        }
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn wide_bytes_to_utf8(buf: [u8], max_wchars: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let avail_wchars = buf.len() / 2u64
+    let lim = if max_wchars < avail_wchars { max_wchars } else { avail_wchars }
+    let i: u64 = 0
+    while i < lim {
+        let lo = buf[i * 2u64].to_u64()
+        let hi = buf[i * 2u64 + 1u64].to_u64()
+        let u = lo | (hi << 8)
+        if u == 0 { break }
+        let cp: u64 = if u >= 0xD800 && u <= 0xDBFF && i + 1 < lim {
+            let nlo = buf[(i + 1) * 2u64].to_u64()
+            let nhi = buf[(i + 1) * 2u64 + 1u64].to_u64()
+            let u2 = nlo | (nhi << 8)
+            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                i += 1
+                0x10000 + (((u - 0xD800) << 10) | (u2 - 0xDC00))
+            } else {
+                0xFFFD
+            }
+        } else {
+            u
+        }
+        push_utf8_cp(mut b, cp)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn read_wide_ptr(ptr: u64, max_wchars: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 || max_wchars == 0u64 { return "" }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < max_wchars {
+        let u = read_u16_raw(ptr + i * 2u64).to_u64()
+        if u == 0 { break }
+        let cp: u64 = if u >= 0xD800 && u <= 0xDBFF && i + 1 < max_wchars {
+            let u2 = read_u16_raw(ptr + (i + 1) * 2u64).to_u64()
+            if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                i += 1
+                0x10000 + (((u - 0xD800) << 10) | (u2 - 0xDC00))
+            } else {
+                0xFFFD
+            }
+        } else {
+            u
+        }
+        push_utf8_cp(mut b, cp)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+// ---- Registry StartupApproved Query Helper ----
+fn query_startup_approved(hkey_root: u64, approved_subkey: str, value_name: str, wow64_flag: u32) -> (bool, str) needs { WinSysFfi } {
+    let sub_w = utf8_to_wide_z(approved_subkey)
+    let hkey: u64 = 0u64
+    let rc = WinSysFfi.RegOpenKeyExW(hkey_root, sub_w.view_of(), 0u32, KEY_READ | wow64_flag, mut hkey)
+    if rc != ERROR_SUCCESS || hkey == 0u64 {
+        return (true, "")
+    }
+    let val_w = utf8_to_wide_z(value_name)
+    let typ: u32 = 0u32
+    let data = alloc_zero_bytes(64u64)
+    let cb: u32 = 64u32
+    let qrc = WinSysFfi.RegQueryValueExW(hkey, val_w.view_of(), 0u64, mut typ, mut data.items.slice_mut(0u64, 64u64), mut cb)
+    let _ = WinSysFfi.RegCloseKey(hkey)
+    if qrc != ERROR_SUCCESS || cb == 0u32 {
+        return (true, "")
+    }
+    let actual_len = if cb.to_u64() <= data.len() { cb.to_u64() } else { data.len() }
+    let slice = data.view_of()[0..actual_len]
+    let hex = bytes_to_hex(slice)
+    match decode_startup_approved(slice) {
+        .Some(en) => (en, hex)
+        .None => (true, hex)
+    }
+}
+
+priv struct RegRunKeySpec {
+    pub hkey_root: u64
+    pub hive_label: str
+    pub scope: str
+    pub subkey: str
+    pub approved_subkey: str
+    pub kind: str
+    pub wow64_flag: u32
+    pub arch_tag: str
+}
+
+fn enum_single_reg_run_key(
+    spec: RegRunKeySpec,
+    mut out: Vec<StartupEntry>,
+    mut warnings: Vec<str>
+) needs { WinSysFfi } {
+    let sub_w = utf8_to_wide_z(spec.subkey)
+    let hkey: u64 = 0u64
+    let rc = WinSysFfi.RegOpenKeyExW(spec.hkey_root, sub_w.view_of(), 0u32, KEY_READ | spec.wow64_flag, mut hkey)
+    if rc != ERROR_SUCCESS || hkey == 0u64 {
+        return
+    }
+    let idx: u32 = 0u32
+    let name_buf = alloc_zero_bytes(1024u64)
+    let data_buf = alloc_zero_bytes(4096u64)
+    while idx < 4096u32 {
+        let name_len: u32 = 512u32
+        let data_len: u32 = 4096u32
+        let typ: u32 = 0u32
+        let erc = WinSysFfi.RegEnumValueW(
+            hkey,
+            idx,
+            mut name_buf.items.slice_mut(0u64, 1024u64),
+            mut name_len,
+            0u64,
+            mut typ,
+            mut data_buf.items.slice_mut(0u64, 4096u64),
+            mut data_len
+        )
+        if erc == ERROR_NO_MORE_ITEMS {
+            break
+        }
+        if erc == ERROR_SUCCESS {
+            let vname = wide_bytes_to_utf8(name_buf.view_of(), name_len.to_u64())
+            let cmd = if typ == REG_SZ || typ == REG_EXPAND_SZ {
+                wide_bytes_to_utf8(data_buf.view_of(), (data_len / 2u32).to_u64())
+            } else {
+                ""
+            }
+            if vname.len() > 0 {
+                let (enabled, hex) = query_startup_approved(spec.hkey_root, spec.approved_subkey, vname, spec.wow64_flag)
+                let hl = spec.hive_label
+                let sk = spec.subkey
+                let at = spec.arch_tag
+                let sc = spec.scope
+                let kd = spec.kind
+                let loc = "$hl\\$sk [$at]"
+                let id = "$sc:$at:$kd:$vname"
+                out.push(StartupEntry {
+                    id: id,
+                    name: vname,
+                    command: cmd,
+                    location: loc,
+                    kind: spec.kind.clone(),
+                    scope: spec.scope.clone(),
+                    enabled: enabled,
+                    approved_raw_hex: hex,
+                    requires_elevation: requires_elevation_for_scope(spec.scope),
+                })
+            }
+        } else {
+            let hl = spec.hive_label
+            let sk = spec.subkey
+            warnings.push("RegEnumValueW error on $hl\\$sk")
+            break
+        }
+        idx += 1u32
+    }
+    let _ = WinSysFfi.RegCloseKey(hkey)
+}
+
+// ---- 3a. Vector 1 & 2: Registry Run / RunOnce (HKCU & HKLM, 64-bit & 32-bit) ----
+pub fn enum_registry_startup(mut out: Vec<StartupEntry>, mut warnings: Vec<str>) needs { WinSysFfi, std.Unsafe } {
+    let run_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    let run_once_key = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+    let app_run = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+    let app_run32 = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"
+
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_CURRENT_USER, hive_label: "HKCU", scope: "hkcu", subkey: run_key.clone(), approved_subkey: app_run.clone(), kind: "registry_run", wow64_flag: KEY_WOW64_64KEY, arch_tag: "64" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_CURRENT_USER, hive_label: "HKCU", scope: "hkcu", subkey: run_key.clone(), approved_subkey: app_run32.clone(), kind: "registry_run", wow64_flag: KEY_WOW64_32KEY, arch_tag: "32" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_CURRENT_USER, hive_label: "HKCU", scope: "hkcu", subkey: run_once_key.clone(), approved_subkey: app_run.clone(), kind: "registry_run_once", wow64_flag: KEY_WOW64_64KEY, arch_tag: "64" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_CURRENT_USER, hive_label: "HKCU", scope: "hkcu", subkey: run_once_key.clone(), approved_subkey: app_run32.clone(), kind: "registry_run_once", wow64_flag: KEY_WOW64_32KEY, arch_tag: "32" }, mut out, mut warnings)
+
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_LOCAL_MACHINE, hive_label: "HKLM", scope: "hklm", subkey: run_key.clone(), approved_subkey: app_run.clone(), kind: "registry_run", wow64_flag: KEY_WOW64_64KEY, arch_tag: "64" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_LOCAL_MACHINE, hive_label: "HKLM", scope: "hklm", subkey: run_key, approved_subkey: app_run32.clone(), kind: "registry_run", wow64_flag: KEY_WOW64_32KEY, arch_tag: "32" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_LOCAL_MACHINE, hive_label: "HKLM", scope: "hklm", subkey: run_once_key.clone(), approved_subkey: app_run, kind: "registry_run_once", wow64_flag: KEY_WOW64_64KEY, arch_tag: "64" }, mut out, mut warnings)
+    enum_single_reg_run_key(RegRunKeySpec { hkey_root: HKEY_LOCAL_MACHINE, hive_label: "HKLM", scope: "hklm", subkey: run_once_key, approved_subkey: app_run32, kind: "registry_run_once", wow64_flag: KEY_WOW64_32KEY, arch_tag: "32" }, mut out, mut warnings)
+}
+
+// ---- 3b. Vector 3: Startup Folders (User & Common) ----
+fn enum_single_startup_folder(
+    dir_path: str,
+    hkey_root: u64,
+    scope: str,
+    mut out: Vec<StartupEntry>,
+    mut warnings: Vec<str>
+) needs { WinSysFfi } {
+    if dir_path.len() == 0 { return }
+    let pattern_w = utf8_to_wide_z("$dir_path\\*")
+    let find_buf = alloc_zero_bytes(600u64)
+    let hfind = WinSysFfi.FindFirstFileW(pattern_w.view_of(), mut find_buf.items.slice_mut(0u64, 600u64))
+    if hfind == INVALID_HANDLE_VALUE || hfind == 0u64 {
+        return
+    }
+    let app_folder = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder"
+    let guard_count: u32 = 0u32
+    while guard_count < 2048u32 {
+        let attrs = read_u32_le(find_buf.view_of(), 0u64)
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        let fname = wide_bytes_to_utf8(find_buf.view_of()[44..564], 260u64)
+        if !is_dir && fname.len() > 0 && fname != "." && fname != ".." && fname != "desktop.ini" {
+            let (enabled, hex) = query_startup_approved(hkey_root, app_folder, fname, KEY_WOW64_64KEY)
+            let full_path = "$dir_path\\$fname"
+            out.push(StartupEntry {
+                id: "$scope:$fname",
+                name: fname,
+                command: full_path,
+                location: dir_path.clone(),
+                kind: "startup_folder",
+                scope: scope.clone(),
+                enabled: enabled,
+                approved_raw_hex: hex,
+                requires_elevation: requires_elevation_for_scope(scope),
+            })
+        }
+        let next_ok = WinSysFfi.FindNextFileW(hfind, mut find_buf.items.slice_mut(0u64, 600u64))
+        if next_ok == 0 {
+            break
+        }
+        guard_count += 1u32
+    }
+    let _ = WinSysFfi.FindClose(hfind)
+}
+
+pub fn enum_startup_folders(mut out: Vec<StartupEntry>, mut warnings: Vec<str>) needs { WinSysFfi, std.sys.Env, std.Unsafe } {
+    match std.sys.Env.var("APPDATA") {
+        .Some(appdata) => {
+            if appdata.len() > 0 {
+                let user_dir = "$appdata\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+                enum_single_startup_folder(user_dir, HKEY_CURRENT_USER, "user_folder", mut out, mut warnings)
+            }
+        }
+        .None => {
+            warnings.push("APPDATA environment variable not set")
+        }
+    }
+    match std.sys.Env.var("ProgramData") {
+        .Some(progdata) => {
+            if progdata.len() > 0 {
+                let common_dir = "$progdata\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+                enum_single_startup_folder(common_dir, HKEY_LOCAL_MACHINE, "common_folder", mut out, mut warnings)
+            }
+        }
+        .None => {
+            warnings.push("ProgramData environment variable not set")
+        }
+    }
+}
+
+// ---- 3c. Vector 4: Scheduled Tasks (Pure-Blood Recursive XML Walk) ----
+fn walk_tasks_dir(dir_path: str, rel_prefix: str, depth: u32, mut out: Vec<StartupEntry>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    if depth > 12u32 { return }
+    let entries = std.sys.Fs.list(dir_path) ?? []
+    for entry in entries {
+        let name = entry.name
+        if name.len() == 0 || name == "." || name == ".." { continue }
+        let full = "$dir_path\\$name"
+        let rel = if rel_prefix.len() == 0 { "\\$name" } else { "$rel_prefix\\$name" }
+        let is_dir = match entry.kind {
+            .Dir => true
+            _ => false
+        }
+        if is_dir {
+            walk_tasks_dir(full, rel, depth + 1u32, mut out, mut warnings)
+        } else {
+            let raw = std.sys.Fs.read(full) ?? []
+            if raw.len() == 0u64 { continue }
+            let info = parse_task_xml_bytes(raw.view_of())
+            if info.has_logon_or_boot_trigger {
+                out.push(StartupEntry {
+                    id: "task:$rel",
+                    name: rel,
+                    command: info.command,
+                    location: full,
+                    kind: "scheduled_task",
+                    scope: "task_scheduler",
+                    enabled: info.enabled,
+                    approved_raw_hex: info.trigger_kind,
+                    requires_elevation: requires_elevation_for_scope("task_scheduler"),
+                })
+            }
+        }
+    }
+}
+
+pub fn enum_scheduled_tasks(mut out: Vec<StartupEntry>, mut warnings: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let sysroot = match std.sys.Env.var("SystemRoot") {
+        .Some(v) => if v.len() > 0 { v } else { "C:\\Windows" }
+        .None => "C:\\Windows"
+    }
+    let tasks_root = "$sysroot\\System32\\Tasks"
+    walk_tasks_dir(tasks_root, "", 0u32, mut out, mut warnings)
+}
+
+// ---- 3d. Vector 5: Windows Services (SCM Enumeration) ----
+fn query_service_config_fields(hscm: u64, svc_name: str) -> (u32, str) needs { WinSysFfi, std.Unsafe } {
+    let name_w = utf8_to_wide_z(svc_name)
+    let hsvc = WinSysFfi.OpenServiceW(hscm, name_w.view_of(), SERVICE_QUERY_CONFIG)
+    if hsvc == 0u64 {
+        return (99u32, "")
+    }
+    let buf = alloc_zero_bytes(8192u64)
+    let needed: u32 = 0u32
+    let ok = WinSysFfi.QueryServiceConfigW(hsvc, mut buf.items.slice_mut(0u64, 8192u64), 8192u32, mut needed)
+    let _ = WinSysFfi.CloseServiceHandle(hsvc)
+    if ok == 0 {
+        return (99u32, "")
+    }
+    let start_type = read_u32_le(buf.view_of(), 4u64)
+    let bin_ptr = read_u64_le(buf.view_of(), 16u64)
+    let bin_path = read_wide_ptr(bin_ptr, 1024u64)
+    (start_type, bin_path)
+}
+
+pub fn enum_windows_services(mut out: Vec<ServiceEntry>, mut warnings: Vec<str>) needs { WinSysFfi, std.Unsafe } {
+    let hscm = WinSysFfi.OpenSCManagerW(0u64, 0u64, SC_MANAGER_ENUMERATE_SERVICE)
+    if hscm == 0u64 {
+        warnings.push("OpenSCManagerW failed")
+        return
+    }
+    let probe = alloc_zero_bytes(64u64)
+    let bytes_needed: u32 = 0u32
+    let svc_returned: u32 = 0u32
+    let resume_handle: u32 = 0u32
+    let _ = WinSysFfi.EnumServicesStatusExW(
+        hscm,
+        SC_ENUM_PROCESS_INFO,
+        SERVICE_WIN32,
+        SERVICE_STATE_ALL,
+        mut probe.items.slice_mut(0u64, 64u64),
+        0u32,
+        mut bytes_needed,
+        mut svc_returned,
+        mut resume_handle,
+        0u64
+    )
+    if bytes_needed == 0u32 {
+        let _ = WinSysFfi.CloseServiceHandle(hscm)
+        return
+    }
+    let buf_size = bytes_needed + 4096u32
+    let buf = alloc_zero_bytes(buf_size.to_u64())
+    resume_handle = 0u32
+    svc_returned = 0u32
+    let ok = WinSysFfi.EnumServicesStatusExW(
+        hscm,
+        SC_ENUM_PROCESS_INFO,
+        SERVICE_WIN32,
+        SERVICE_STATE_ALL,
+        mut buf.items.slice_mut(0u64, buf_size.to_u64()),
+        buf_size,
+        mut bytes_needed,
+        mut svc_returned,
+        mut resume_handle,
+        0u64
+    )
+    if ok == 0 && WinSysFfi.GetLastError() != ERROR_MORE_DATA {
+        warnings.push("EnumServicesStatusExW failed")
+        let _ = WinSysFfi.CloseServiceHandle(hscm)
+        return
+    }
+    let stride: u64 = 56u64
+    let i: u64 = 0u64
+    let count = svc_returned.to_u64()
+    while i < count {
+        let off = i * stride
+        if off + stride > buf.len() { break }
+        let name_ptr = read_u64_le(buf.view_of(), off)
+        let disp_ptr = read_u64_le(buf.view_of(), off + 8u64)
+        let cur_state = read_u32_le(buf.view_of(), off + 20u64)
+        let name = read_wide_ptr(name_ptr, 512u64)
+        let disp = read_wide_ptr(disp_ptr, 512u64)
+        if name.len() > 0 {
+            let (start_code, bin_path) = query_service_config_fields(hscm, name)
+            out.push(ServiceEntry {
+                name: name,
+                display_name: disp,
+                binary_path: bin_path,
+                start_type: service_start_type_name(start_code),
+                start_type_code: start_code,
+                current_state: service_state_name(cur_state),
+                current_state_code: cur_state,
+                is_protected: is_critical_service(name),
+                requires_elevation: true,
+            })
+        }
+        i += 1u64
+    }
+    let _ = WinSysFfi.CloseServiceHandle(hscm)
+}
+
+// ---- 3e. Full Inventory Collector ----
+pub fn collect_full_inventory(journal_path: str) -> InventorySnapshot needs { WinSysFfi, std.sys.Fs, std.sys.Env, std.Unsafe } {
+    let startup_entries = Vec.new<StartupEntry>()
+    let services = Vec.new<ServiceEntry>()
+    let warnings = Vec.new<str>()
+
+    enum_registry_startup(mut startup_entries, mut warnings)
+    enum_startup_folders(mut startup_entries, mut warnings)
+    enum_scheduled_tasks(mut startup_entries, mut warnings)
+    enum_windows_services(mut services, mut warnings)
+
+    let jstore = load_journal(journal_path)
+    let total_j = jstore.entries.len()
+    let unrestored_j: u64 = 0u64
+    for e in jstore.entries {
+        if !e.restored {
+            unrestored_j += 1u64
+        }
+    }
+
+    InventorySnapshot {
+        tool: "blood_startup_mgr",
+        version: "0.1.0",
+        startup_entries: startup_entries,
+        services: services,
+        journal_count: total_j,
+        unrestored_journal_count: unrestored_j,
+        warnings: warnings,
+    }
+}
+
+// ---- 4. Safety-Gated Mutations, Confirmation & Per-Action Elevation ----
+pub fn confirm_action_modal(hwnd: u64, title: str, message: str) -> bool needs { WinSysFfi } {
+    let msg_w = utf8_to_wide_z(message)
+    let title_w = utf8_to_wide_z(title)
+    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+    WinSysFfi.MessageBoxW(hwnd, msg_w.view_of(), title_w.view_of(), flags) == IDYES
+}
+
+pub fn relaunch_elevated_action(args: str) -> bool needs { WinSysFfi, std.Unsafe } {
+    let path_buf = alloc_zero_bytes(1024u64)
+    let n = WinSysFfi.GetModuleFileNameW(0u64, mut path_buf.items.slice_mut(0u64, 1024u64), 512u32)
+    if n == 0u32 {
+        return false
+    }
+    let exe_path = wide_bytes_to_utf8(path_buf.view_of(), n.to_u64())
+    if exe_path.len() == 0 {
+        return false
+    }
+    let verb_w = utf8_to_wide_z("runas")
+    let file_w = utf8_to_wide_z(exe_path)
+    let args_w = utf8_to_wide_z(args)
+    let res = WinSysFfi.ShellExecuteW(0u64, verb_w.view_of(), file_w.view_of(), args_w.view_of(), 0u64, SW_SHOWNORMAL)
+    res > 32u64
+}
+
+pub fn set_startup_approved_state(hkey_root: u64, subkey: str, value_name: str, enabled: bool) -> Result<(), str> needs { WinSysFfi } {
+    if value_name.len() == 0 {
+        return .Err("Empty startup value name")
+    }
+    let sub_w = utf8_to_wide_z(subkey)
+    let hkey: u64 = 0u64
+    let rc = WinSysFfi.RegOpenKeyExW(hkey_root, sub_w.view_of(), 0u32, KEY_SET_VALUE | KEY_WOW64_64KEY, mut hkey)
+    if rc != ERROR_SUCCESS || hkey == 0u64 {
+        return .Err("RegOpenKeyExW failed for StartupApproved key")
+    }
+    let val_w = utf8_to_wide_z(value_name)
+    let payload = encode_startup_approved(enabled)
+    let wrc = WinSysFfi.RegSetValueExW(hkey, val_w.view_of(), 0u32, REG_BINARY, payload.view_of(), payload.len().to_u32())
+    let _ = WinSysFfi.RegCloseKey(hkey)
+    if wrc != ERROR_SUCCESS {
+        return .Err("RegSetValueExW failed for StartupApproved value")
+    }
+    .Ok(())
+}
+
+pub fn set_service_start_type(service_name: str, new_start_type: u32) -> Result<(), str> needs { WinSysFfi } {
+    if service_name.len() == 0 {
+        return .Err("Empty service name")
+    }
+    if is_critical_service(service_name) {
+        return .Err("Blocked: critical Windows service cannot be modified")
+    }
+    let hscm = WinSysFfi.OpenSCManagerW(0u64, 0u64, SC_MANAGER_CONNECT)
+    if hscm == 0u64 {
+        return .Err("OpenSCManagerW failed (elevation may be required)")
+    }
+    let name_w = utf8_to_wide_z(service_name)
+    let hsvc = WinSysFfi.OpenServiceW(hscm, name_w.view_of(), SERVICE_CHANGE_CONFIG)
+    if hsvc == 0u64 {
+        let _ = WinSysFfi.CloseServiceHandle(hscm)
+        return .Err("OpenServiceW failed (elevation may be required)")
+    }
+    let ok = WinSysFfi.ChangeServiceConfigW(
+        hsvc,
+        SERVICE_NO_CHANGE,
+        new_start_type,
+        SERVICE_NO_CHANGE,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64
+    )
+    let _ = WinSysFfi.CloseServiceHandle(hsvc)
+    let _ = WinSysFfi.CloseServiceHandle(hscm)
+    if ok == 0 {
+        return .Err("ChangeServiceConfigW failed")
+    }
+    .Ok(())
+}
+
+pub fn restore_journal_entry_live(journal_path: str, entry: JournalEntry) -> Result<JournalEntry, str> needs { WinSysFfi, std.sys.Fs } {
+    if entry.restored {
+        return .Err("Journal entry already restored")
+    }
+    if entry.item_kind == "service" {
+        match parse_service_start_type(entry.prior_state) {
+            .Some(code) => {
+                match set_service_start_type(entry.target, code) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            .None => {
+                let ps = entry.prior_state
+                return .Err("Unknown prior service start type: $ps")
+            }
+        }
+    } else if entry.item_kind == "startup_registry" || entry.item_kind == "startup_folder" {
+        let hkey_root = if entry.scope == "hklm" || entry.scope == "common_folder" {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        }
+        let subkey = if entry.item_kind == "startup_folder" {
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder"
+        } else {
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        }
+        let prior_enabled = entry.prior_state == "enabled" || entry.prior_state == "true"
+        match set_startup_approved_state(hkey_root, subkey, entry.target, prior_enabled) {
+            .Ok(_) => {}
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        let ik = entry.item_kind
+        return .Err("Unsupported journal item_kind: $ik")
+    }
+    mark_journal_restored(journal_path, entry.id)
+}
