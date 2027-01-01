@@ -1,0 +1,1562 @@
+/// Pure-Blood English Grapheme-to-Phoneme (G2P) engine for Kokoro v1.0 TTS.
+///
+/// Pipeline:
+///   1. `normalize_english(text)` — expands numbers, currency, percentages,
+///      ordinals, dates/years, abbreviations, and acronyms while preserving
+///      sentence punctuation.
+///   2. `lookup_word(word)` — compact English pronunciation lexicon producing
+///      Kokoro v1.0 IPA strings.
+///   3. `oov_to_ipa(word)` — rule-based English grapheme-to-phoneme fallback
+///      for out-of-vocabulary and technical words.
+///   4. `ipa_to_tokens(ipa)` — maps Kokoro IPA code points to the exact 114-token
+///      Kokoro v1.0 vocabulary, wrapped with pad token `0` at start and end
+///      (max `MAX_PHONEME_LENGTH = 510` phoneme tokens, 512 total).
+///   5. `chunk_sentences(text, max_phonemes)` — splits long text into chunks
+///      whose IPA token count stays within `max_phonemes`.
+namespace blood_win_onnx
+
+/// Maximum number of phoneme tokens (excluding leading/trailing pad `0` tokens).
+pub const MAX_PHONEME_LENGTH: u64 = 510u64
+
+// ---------------------------------------------------------------------------
+// 1. Kokoro v1.0 114-token IPA vocabulary mapping
+// ---------------------------------------------------------------------------
+
+/// Map a Unicode scalar value from Kokoro's 114-token IPA vocabulary to its
+/// integer token ID (`1..=177`), or `.None` if not in the vocabulary.
+pub fn phoneme_to_token_id(ch: u32) -> Option<i64> {
+    match ch {
+        0x003Bu32 => .Some(1i64),   // ';'
+        0x003Au32 => .Some(2i64),   // ':'
+        0x002Cu32 => .Some(3i64),   // ','
+        0x002Eu32 => .Some(4i64),   // '.'
+        0x0021u32 => .Some(5i64),   // '!'
+        0x003Fu32 => .Some(6i64),   // '?'
+        0x2014u32 => .Some(9i64),   // '—'
+        0x2026u32 => .Some(10i64),  // '…'
+        0x0022u32 => .Some(11i64),  // '"'
+        0x0028u32 => .Some(12i64),  // '('
+        0x0029u32 => .Some(13i64),  // ')'
+        0x201Cu32 => .Some(14i64),  // '“'
+        0x201Du32 => .Some(15i64),  // '”'
+        0x0020u32 => .Some(16i64),  // ' '
+        0x0303u32 => .Some(17i64),  // '̃'
+        0x02A3u32 => .Some(18i64),  // 'ʣ'
+        0x02A5u32 => .Some(19i64),  // 'ʥ'
+        0x02A6u32 => .Some(20i64),  // 'ʦ'
+        0x02A8u32 => .Some(21i64),  // 'ʨ'
+        0x1D5Du32 => .Some(22i64),  // 'ᵝ'
+        0xAB67u32 => .Some(23i64),  // 'ꭧ'
+        0x0041u32 => .Some(24i64),  // 'A'
+        0x0049u32 => .Some(25i64),  // 'I'
+        0x004Fu32 => .Some(31i64),  // 'O'
+        0x0051u32 => .Some(33i64),  // 'Q'
+        0x0053u32 => .Some(35i64),  // 'S'
+        0x0054u32 => .Some(36i64),  // 'T'
+        0x0057u32 => .Some(39i64),  // 'W'
+        0x0059u32 => .Some(41i64),  // 'Y'
+        0x1D4Au32 => .Some(42i64),  // 'ᵊ'
+        0x0061u32 => .Some(43i64),  // 'a'
+        0x0062u32 => .Some(44i64),  // 'b'
+        0x0063u32 => .Some(45i64),  // 'c'
+        0x0064u32 => .Some(46i64),  // 'd'
+        0x0065u32 => .Some(47i64),  // 'e'
+        0x0066u32 => .Some(48i64),  // 'f'
+        0x0068u32 => .Some(50i64),  // 'h'
+        0x0069u32 => .Some(51i64),  // 'i'
+        0x006Au32 => .Some(52i64),  // 'j'
+        0x006Bu32 => .Some(53i64),  // 'k'
+        0x006Cu32 => .Some(54i64),  // 'l'
+        0x006Du32 => .Some(55i64),  // 'm'
+        0x006Eu32 => .Some(56i64),  // 'n'
+        0x006Fu32 => .Some(57i64),  // 'o'
+        0x0070u32 => .Some(58i64),  // 'p'
+        0x0071u32 => .Some(59i64),  // 'q'
+        0x0072u32 => .Some(60i64),  // 'r'
+        0x0073u32 => .Some(61i64),  // 's'
+        0x0074u32 => .Some(62i64),  // 't'
+        0x0075u32 => .Some(63i64),  // 'u'
+        0x0076u32 => .Some(64i64),  // 'v'
+        0x0077u32 => .Some(65i64),  // 'w'
+        0x0078u32 => .Some(66i64),  // 'x'
+        0x0079u32 => .Some(67i64),  // 'y'
+        0x007Au32 => .Some(68i64),  // 'z'
+        0x0251u32 => .Some(69i64),  // 'ɑ'
+        0x0250u32 => .Some(70i64),  // 'ɐ'
+        0x0252u32 => .Some(71i64),  // 'ɒ'
+        0x00E6u32 => .Some(72i64),  // 'æ'
+        0x03B2u32 => .Some(75i64),  // 'β'
+        0x0254u32 => .Some(76i64),  // 'ɔ'
+        0x0255u32 => .Some(77i64),  // 'ɕ'
+        0x00E7u32 => .Some(78i64),  // 'ç'
+        0x0256u32 => .Some(80i64),  // 'ɖ'
+        0x00F0u32 => .Some(81i64),  // 'ð'
+        0x02A4u32 => .Some(82i64),  // 'ʤ'
+        0x0259u32 => .Some(83i64),  // 'ə'
+        0x025Au32 => .Some(85i64),  // 'ɚ'
+        0x025Bu32 => .Some(86i64),  // 'ɛ'
+        0x025Cu32 => .Some(87i64),  // 'ɜ'
+        0x025Fu32 => .Some(90i64),  // 'ɟ'
+        0x0261u32 => .Some(92i64),  // 'ɡ'
+        0x0265u32 => .Some(99i64),  // 'ɥ'
+        0x0268u32 => .Some(101i64), // 'ɨ'
+        0x026Au32 => .Some(102i64), // 'ɪ'
+        0x029Du32 => .Some(103i64), // 'ʝ'
+        0x026Fu32 => .Some(110i64), // 'ɯ'
+        0x0270u32 => .Some(111i64), // 'ɰ'
+        0x014Bu32 => .Some(112i64), // 'ŋ'
+        0x0273u32 => .Some(113i64), // 'ɳ'
+        0x0272u32 => .Some(114i64), // 'ɲ'
+        0x0274u32 => .Some(115i64), // 'ɴ'
+        0x00F8u32 => .Some(116i64), // 'ø'
+        0x0278u32 => .Some(118i64), // 'ɸ'
+        0x03B8u32 => .Some(119i64), // 'θ'
+        0x0153u32 => .Some(120i64), // 'œ'
+        0x0279u32 => .Some(123i64), // 'ɹ'
+        0x027Eu32 => .Some(125i64), // 'ɾ'
+        0x027Bu32 => .Some(126i64), // 'ɻ'
+        0x0281u32 => .Some(128i64), // 'ʁ'
+        0x027Du32 => .Some(129i64), // 'ɽ'
+        0x0282u32 => .Some(130i64), // 'ʂ'
+        0x0283u32 => .Some(131i64), // 'ʃ'
+        0x0288u32 => .Some(132i64), // 'ʈ'
+        0x02A7u32 => .Some(133i64), // 'ʧ'
+        0x028Au32 => .Some(135i64), // 'ʊ'
+        0x028Bu32 => .Some(136i64), // 'ʋ'
+        0x028Cu32 => .Some(138i64), // 'ʌ'
+        0x0263u32 => .Some(139i64), // 'ɣ'
+        0x0264u32 => .Some(140i64), // 'ɤ'
+        0x03C7u32 => .Some(142i64), // 'χ'
+        0x028Eu32 => .Some(143i64), // 'ʎ'
+        0x0292u32 => .Some(147i64), // 'ʒ'
+        0x0294u32 => .Some(148i64), // 'ʔ'
+        0x02C8u32 => .Some(156i64), // 'ˈ'
+        0x02CCu32 => .Some(157i64), // 'ˌ'
+        0x02D0u32 => .Some(158i64), // 'ː'
+        0x02B0u32 => .Some(162i64), // 'ʰ'
+        0x02B2u32 => .Some(164i64), // 'ʲ'
+        0x2193u32 => .Some(169i64), // '↓'
+        0x2192u32 => .Some(171i64), // '→'
+        0x2197u32 => .Some(172i64), // '↗'
+        0x2198u32 => .Some(173i64), // '↘'
+        0x1D7Bu32 => .Some(177i64), // 'ᵻ'
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal byte/string helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+}
+
+priv fn push_space_if_needed(mut out: std.bytes.Bytes) {
+    if out.len() > 0u64 {
+        let last = out.byte(out.len() - 1u64)
+        if last != 32u8 && last != 40u8 && last != 34u8 {
+            out.push_byte(32u8)
+        }
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push_byte(to_ascii_lower(raw[i]))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn slice_to_str(raw: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= raw.len() {
+        return ""
+    }
+    let hi = if end > raw.len() { raw.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    let i: u64 = start
+    while i < hi {
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sentence_punct(b: u8) -> bool {
+    b == 44u8 || b == 46u8 || b == 33u8 || b == 63u8 || b == 59u8 || b == 58u8
+}
+
+priv fn is_sentence_end_punct(b: u8) -> bool {
+    b == 46u8 || b == 33u8 || b == 63u8 || b == 59u8 || b == 58u8
+}
+
+priv fn is_vowel_byte(b: u8) -> bool {
+    b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8 || b == 121u8
+}
+
+// ---------------------------------------------------------------------------
+// 2. Number, ordinal, currency, date, and English text normalizer
+// ---------------------------------------------------------------------------
+
+priv fn ones_word(n: u64) -> str {
+    match n {
+        0u64 => "zero",
+        1u64 => "one",
+        2u64 => "two",
+        3u64 => "three",
+        4u64 => "four",
+        5u64 => "five",
+        6u64 => "six",
+        7u64 => "seven",
+        8u64 => "eight",
+        9u64 => "nine",
+        10u64 => "ten",
+        11u64 => "eleven",
+        12u64 => "twelve",
+        13u64 => "thirteen",
+        14u64 => "fourteen",
+        15u64 => "fifteen",
+        16u64 => "sixteen",
+        17u64 => "seventeen",
+        18u64 => "eighteen",
+        19u64 => "nineteen",
+        _ => "",
+    }
+}
+
+priv fn tens_word(n: u64) -> str {
+    match n {
+        2u64 => "twenty",
+        3u64 => "thirty",
+        4u64 => "forty",
+        5u64 => "fifty",
+        6u64 => "sixty",
+        7u64 => "seventy",
+        8u64 => "eighty",
+        9u64 => "ninety",
+        _ => "",
+    }
+}
+
+priv fn ordinal_ones_word(n: u64) -> str {
+    match n {
+        0u64 => "zeroth",
+        1u64 => "first",
+        2u64 => "second",
+        3u64 => "third",
+        4u64 => "fourth",
+        5u64 => "fifth",
+        6u64 => "sixth",
+        7u64 => "seventh",
+        8u64 => "eighth",
+        9u64 => "ninth",
+        10u64 => "tenth",
+        11u64 => "eleventh",
+        12u64 => "twelfth",
+        13u64 => "thirteenth",
+        14u64 => "fourteenth",
+        15u64 => "fifteenth",
+        16u64 => "sixteenth",
+        17u64 => "seventeenth",
+        18u64 => "eighteenth",
+        19u64 => "nineteenth",
+        _ => "",
+    }
+}
+
+priv fn ordinal_tens_word(n: u64) -> str {
+    match n {
+        2u64 => "twentieth",
+        3u64 => "thirtieth",
+        4u64 => "fortieth",
+        5u64 => "fiftieth",
+        6u64 => "sixtieth",
+        7u64 => "seventieth",
+        8u64 => "eightieth",
+        9u64 => "ninetieth",
+        _ => "",
+    }
+}
+
+priv fn append_cardinal_under_1000(mut out: std.bytes.Bytes, n: u64) {
+    let rem = n
+    if rem >= 100u64 {
+        let h = rem / 100u64
+        push_space_if_needed(mut out)
+        push_str(mut out, ones_word(h))
+        push_str(mut out, " hundred")
+        rem = rem % 100u64
+    }
+    if rem >= 20u64 {
+        let t = rem / 10u64
+        let u = rem % 10u64
+        push_space_if_needed(mut out)
+        push_str(mut out, tens_word(t))
+        if u > 0u64 {
+            push_str(mut out, " ")
+            push_str(mut out, ones_word(u))
+        }
+    } else if rem > 0u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, ones_word(rem))
+    }
+}
+
+priv fn append_cardinal(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, "zero")
+        return
+    }
+    let rem = n
+    if rem >= 1000000u64 {
+        let m = rem / 1000000u64
+        append_cardinal_under_1000(mut out, m)
+        push_str(mut out, " million")
+        rem = rem % 1000000u64
+    }
+    if rem >= 1000u64 {
+        let th = rem / 1000u64
+        append_cardinal_under_1000(mut out, th)
+        push_str(mut out, " thousand")
+        rem = rem % 1000u64
+    }
+    if rem > 0u64 {
+        append_cardinal_under_1000(mut out, rem)
+    }
+}
+
+priv fn append_ordinal(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, "zeroth")
+        return
+    }
+    let rem = n
+    if rem >= 1000u64 {
+        let th = rem / 1000u64
+        append_cardinal_under_1000(mut out, th)
+        rem = rem % 1000u64
+        if rem == 0u64 {
+            push_str(mut out, " thousandth")
+            return
+        }
+        push_str(mut out, " thousand")
+    }
+    if rem >= 100u64 {
+        let h = rem / 100u64
+        push_space_if_needed(mut out)
+        push_str(mut out, ones_word(h))
+        rem = rem % 100u64
+        if rem == 0u64 {
+            push_str(mut out, " hundredth")
+            return
+        }
+        push_str(mut out, " hundred")
+    }
+    if rem >= 20u64 {
+        let t = rem / 10u64
+        let u = rem % 10u64
+        push_space_if_needed(mut out)
+        if u == 0u64 {
+            push_str(mut out, ordinal_tens_word(t))
+        } else {
+            push_str(mut out, tens_word(t))
+            push_str(mut out, " ")
+            push_str(mut out, ordinal_ones_word(u))
+        }
+    } else if rem > 0u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, ordinal_ones_word(rem))
+    }
+}
+
+priv fn append_year(mut out: std.bytes.Bytes, y: u64) {
+    if y == 2000u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, "two thousand")
+        return
+    }
+    if y > 2000u64 && y < 2010u64 {
+        push_space_if_needed(mut out)
+        push_str(mut out, "two thousand ")
+        push_str(mut out, ones_word(y - 2000u64))
+        return
+    }
+    let hi = y / 100u64
+    let lo = y % 100u64
+    append_cardinal_under_1000(mut out, hi)
+    if lo == 0u64 {
+        push_str(mut out, " hundred")
+    } else if lo < 10u64 {
+        push_str(mut out, " oh ")
+        push_str(mut out, ones_word(lo))
+    } else {
+        append_cardinal_under_1000(mut out, lo)
+    }
+}
+
+priv fn parse_u64_digits(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b = raw[i]
+        if b == 44u8 {
+            i += 1u64
+            continue
+        }
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        if count >= 9u64 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        count += 1u64
+        i += 1u64
+    }
+    if count == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn append_decimal_digits(mut out: std.bytes.Bytes, raw: [u8], start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        let b = raw[i]
+        if is_ascii_digit(b) {
+            push_space_if_needed(mut out)
+            push_str(mut out, ones_word((b - 48u8).to_u64()))
+        }
+        i += 1u64
+    }
+}
+
+priv fn expand_abbrev_or_acronym(token: str) -> Option<str> {
+    match token {
+        "API" => return .Some("a p i"),
+        "CPU" => return .Some("c p u"),
+        "GPU" => return .Some("g p u"),
+        "RAM" => return .Some("ram"),
+        "ONNX" => return .Some("onex"),
+        "TTS" => return .Some("t t s"),
+        "OCR" => return .Some("o c r"),
+        "URL" => return .Some("u r l"),
+        "USB" => return .Some("u s b"),
+        "PDF" => return .Some("p d f"),
+        "EXE" => return .Some("e x e"),
+        "HTTP" => return .Some("h t t p"),
+        "HTTPS" => return .Some("h t t p s"),
+        "JSON" => return .Some("jason"),
+        "SQL" => return .Some("s q l"),
+        "SDK" => return .Some("s d k"),
+        "CLI" => return .Some("c l i"),
+        "UI" => return .Some("u i"),
+        "AI" => return .Some("a i"),
+        "US" => return .Some("u s"),
+        "UK" => return .Some("u k"),
+        _ => {},
+    }
+    let lo = ascii_lowercase(token)
+    match lo {
+        "dr." => .Some("doctor"),
+        "mr." => .Some("mister"),
+        "mrs." => .Some("missus"),
+        "ms." => .Some("miz"),
+        "st." => .Some("saint"),
+        "vs." => .Some("versus"),
+        "etc." => .Some("et cetera"),
+        "e.g." => .Some("for example"),
+        "i.e." => .Some("that is"),
+        "jan." => .Some("january"),
+        "feb." => .Some("february"),
+        "mar." => .Some("march"),
+        "apr." => .Some("april"),
+        "jun." => .Some("june"),
+        "jul." => .Some("july"),
+        "aug." => .Some("august"),
+        "sep." => .Some("september"),
+        "sept." => .Some("september"),
+        "oct." => .Some("october"),
+        "nov." => .Some("november"),
+        "dec." => .Some("december"),
+        _ => .None,
+    }
+}
+
+priv fn has_ordinal_suffix(raw: [u8], end: u64) -> bool {
+    if end < 3u64 {
+        return false
+    }
+    let a = to_ascii_lower(raw[end - 2u64])
+    let b = to_ascii_lower(raw[end - 1u64])
+    (a == 115u8 && b == 116u8)
+        || (a == 110u8 && b == 100u8)
+        || (a == 114u8 && b == 100u8)
+        || (a == 116u8 && b == 104u8)
+}
+
+priv fn normalize_token(mut out: std.bytes.Bytes, tok: str) {
+    let raw = std.bytes.of_str(tok)
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+
+    if expand_abbrev_or_acronym(tok) is .Some(expanded) {
+        push_space_if_needed(mut out)
+        push_str(mut out, expanded)
+        return
+    }
+
+    let start: u64 = 0u64
+    while start < n && (raw[start] == 40u8 || raw[start] == 34u8) {
+        push_space_if_needed(mut out)
+        out.push_byte(raw[start])
+        start += 1u64
+    }
+
+    let end: u64 = n
+    let trail_start: u64 = n
+    while end > start && (is_sentence_punct(raw[end - 1u64]) || raw[end - 1u64] == 41u8 || raw[end - 1u64] == 34u8) {
+        let core_with_punct = slice_to_str(raw, start, end)
+        if expand_abbrev_or_acronym(core_with_punct) is .Some(expanded) {
+            push_space_if_needed(mut out)
+            push_str(mut out, expanded)
+            let k = end
+            while k < n {
+                out.push_byte(raw[k])
+                k += 1u64
+            }
+            return
+        }
+        end -= 1u64
+        trail_start = end
+    }
+
+    if start < end {
+        let core = slice_to_str(raw, start, end)
+        let core_raw = std.bytes.of_str(core)
+        let cn = core_raw.len()
+
+        if expand_abbrev_or_acronym(core) is .Some(expanded) {
+            push_space_if_needed(mut out)
+            push_str(mut out, expanded)
+        } else if core_raw[0u64] == 36u8 && cn >= 2u64 {
+            let dot_idx: u64 = cn
+            let j: u64 = 1u64
+            while j < cn {
+                if core_raw[j] == 46u8 {
+                    dot_idx = j
+                    break
+                }
+                j += 1u64
+            }
+            if parse_u64_digits(core_raw, 1u64, dot_idx) is .Some(dollars) {
+                append_cardinal(mut out, dollars)
+                if dollars == 1u64 {
+                    push_str(mut out, " dollar")
+                } else {
+                    push_str(mut out, " dollars")
+                }
+                if dot_idx + 1u64 < cn {
+                    if parse_u64_digits(core_raw, dot_idx + 1u64, cn) is .Some(cents) {
+                        if cents > 0u64 {
+                            push_str(mut out, " and")
+                            append_cardinal(mut out, cents)
+                            if cents == 1u64 {
+                                push_str(mut out, " cent")
+                            } else {
+                                push_str(mut out, " cents")
+                            }
+                        }
+                    }
+                }
+            } else {
+                push_space_if_needed(mut out)
+                push_str(mut out, core)
+            }
+        } else if core_raw[cn - 1u64] == 37u8 && cn >= 2u64 {
+            let dot_idx: u64 = cn - 1u64
+            let j: u64 = 0u64
+            while j < cn - 1u64 {
+                if core_raw[j] == 46u8 {
+                    dot_idx = j
+                    break
+                }
+                j += 1u64
+            }
+            if parse_u64_digits(core_raw, 0u64, dot_idx) is .Some(whole) {
+                append_cardinal(mut out, whole)
+                if dot_idx + 1u64 < cn - 1u64 {
+                    push_str(mut out, " point")
+                    append_decimal_digits(mut out, core_raw, dot_idx + 1u64, cn - 1u64)
+                }
+                push_str(mut out, " percent")
+            } else {
+                push_space_if_needed(mut out)
+                push_str(mut out, core)
+            }
+        } else if has_ordinal_suffix(core_raw, cn) && parse_u64_digits(core_raw, 0u64, cn - 2u64) is .Some(ord_val) {
+            append_ordinal(mut out, ord_val)
+        } else {
+            let dot_idx: u64 = cn
+            let j: u64 = 0u64
+            while j < cn {
+                if core_raw[j] == 46u8 {
+                    dot_idx = j
+                    break
+                }
+                j += 1u64
+            }
+            if dot_idx < cn && dot_idx > 0u64 && dot_idx + 1u64 < cn
+                && parse_u64_digits(core_raw, 0u64, dot_idx) is .Some(whole)
+                && parse_u64_digits(core_raw, dot_idx + 1u64, cn) is .Some(_) {
+                append_cardinal(mut out, whole)
+                push_str(mut out, " point")
+                append_decimal_digits(mut out, core_raw, dot_idx + 1u64, cn)
+            } else if parse_u64_digits(core_raw, 0u64, cn) is .Some(val) {
+                if cn == 4u64 && val >= 1900u64 && val <= 2099u64 {
+                    append_year(mut out, val)
+                } else {
+                    append_cardinal(mut out, val)
+                }
+            } else {
+                push_space_if_needed(mut out)
+                push_str(mut out, core)
+            }
+        }
+    }
+
+    let k = trail_start
+    while k < n {
+        out.push_byte(raw[k])
+        k += 1u64
+    }
+}
+
+/// Normalize English text for TTS: expands numbers, decimals, ordinals,
+/// currency, percentages, dates/years, abbreviations, and acronyms while
+/// preserving sentence punctuation.
+pub fn normalize_english(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64 + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_space(raw[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ascii_space(raw[i]) {
+            i += 1u64
+        }
+        let tok = slice_to_str(raw, start, i)
+        normalize_token(mut out, tok)
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 3. Compact English pronunciation lexicon (Kokoro IPA)
+// ---------------------------------------------------------------------------
+
+/// Look up a lowercase English word in the built-in Kokoro IPA lexicon.
+/// Returns `.None` for out-of-vocabulary words (handled by `oov_to_ipa`).
+pub fn lookup_word(word: str) -> Option<str> {
+    let w = ascii_lowercase(word)
+    match w {
+        "a" => .Some("ə"),
+        "b" => .Some("biː"),
+        "c" => .Some("siː"),
+        "d" => .Some("diː"),
+        "e" => .Some("iː"),
+        "f" => .Some("ɛf"),
+        "g" => .Some("ʤiː"),
+        "h" => .Some("eɪʧ"),
+        "i" => .Some("aɪ"),
+        "j" => .Some("ʤeɪ"),
+        "k" => .Some("keɪ"),
+        "l" => .Some("ɛl"),
+        "m" => .Some("ɛm"),
+        "n" => .Some("ɛn"),
+        "o" => .Some("oʊ"),
+        "p" => .Some("piː"),
+        "q" => .Some("kjuː"),
+        "r" => .Some("ɑːɹ"),
+        "s" => .Some("ɛs"),
+        "t" => .Some("tiː"),
+        "u" => .Some("juː"),
+        "v" => .Some("viː"),
+        "w" => .Some("ˈdʌbəljuː"),
+        "x" => .Some("ɛks"),
+        "y" => .Some("waɪ"),
+        "z" => .Some("ziː"),
+        "zero" => .Some("ˈzɪɹoʊ"),
+        "oh" => .Some("oʊ"),
+        "one" => .Some("wʌn"),
+        "two" => .Some("tuː"),
+        "three" => .Some("θɹiː"),
+        "four" => .Some("fɔːɹ"),
+        "five" => .Some("faɪv"),
+        "six" => .Some("sɪks"),
+        "seven" => .Some("ˈsɛvən"),
+        "eight" => .Some("eɪt"),
+        "nine" => .Some("naɪn"),
+        "ten" => .Some("tɛn"),
+        "eleven" => .Some("ɪˈlɛvən"),
+        "twelve" => .Some("twɛlv"),
+        "thirteen" => .Some("ˌθɜːɹˈtiːn"),
+        "fourteen" => .Some("ˌfɔːɹˈtiːn"),
+        "fifteen" => .Some("ˌfɪfˈtiːn"),
+        "sixteen" => .Some("ˌsɪksˈtiːn"),
+        "seventeen" => .Some("ˌsɛvənˈtiːn"),
+        "eighteen" => .Some("ˌeɪˈtiːn"),
+        "nineteen" => .Some("ˌnaɪnˈtiːn"),
+        "twenty" => .Some("ˈtwɛnti"),
+        "thirty" => .Some("ˈθɜːɹti"),
+        "forty" => .Some("ˈfɔːɹti"),
+        "fifty" => .Some("ˈfɪfti"),
+        "sixty" => .Some("ˈsɪksti"),
+        "seventy" => .Some("ˈsɛvənti"),
+        "eighty" => .Some("ˈeɪti"),
+        "ninety" => .Some("ˈnaɪnti"),
+        "hundred" => .Some("ˈhʌndɹəd"),
+        "thousand" => .Some("ˈθaʊzənd"),
+        "million" => .Some("ˈmɪljən"),
+        "first" => .Some("fɜːɹst"),
+        "second" => .Some("ˈsɛkənd"),
+        "third" => .Some("θɜːɹd"),
+        "fourth" => .Some("fɔːɹθ"),
+        "fifth" => .Some("fɪfθ"),
+        "sixth" => .Some("sɪksθ"),
+        "seventh" => .Some("ˈsɛvənθ"),
+        "eighth" => .Some("eɪtθ"),
+        "ninth" => .Some("naɪnθ"),
+        "tenth" => .Some("tɛnθ"),
+        "twentieth" => .Some("ˈtwɛntiəθ"),
+        "thirtieth" => .Some("ˈθɜːɹtiəθ"),
+        "hundredth" => .Some("ˈhʌndɹədθ"),
+        "thousandth" => .Some("ˈθaʊzəndθ"),
+        "point" => .Some("pɔɪnt"),
+        "dollar" => .Some("ˈdɑːləɹ"),
+        "dollars" => .Some("ˈdɑːləɹz"),
+        "cent" => .Some("sɛnt"),
+        "cents" => .Some("sɛnts"),
+        "percent" => .Some("pəɹˈsɛnt"),
+        "january" => .Some("ˈʤænjuɛɹi"),
+        "february" => .Some("ˈfɛbjuɛɹi"),
+        "march" => .Some("mɑːɹʧ"),
+        "april" => .Some("ˈeɪpɹəl"),
+        "may" => .Some("meɪ"),
+        "june" => .Some("ʤuːn"),
+        "july" => .Some("ʤʊˈlaɪ"),
+        "august" => .Some("ˈɔːɡəst"),
+        "september" => .Some("sɛpˈtɛmbəɹ"),
+        "october" => .Some("ɑːkˈtoʊbəɹ"),
+        "november" => .Some("noʊˈvɛmbəɹ"),
+        "december" => .Some("dɪˈsɛmbəɹ"),
+        "monday" => .Some("ˈmʌndeɪ"),
+        "tuesday" => .Some("ˈtuːzdeɪ"),
+        "wednesday" => .Some("ˈwɛnzdeɪ"),
+        "thursday" => .Some("ˈθɜːɹzdeɪ"),
+        "friday" => .Some("ˈfɹaɪdeɪ"),
+        "saturday" => .Some("ˈsætəɹdeɪ"),
+        "sunday" => .Some("ˈsʌndeɪ"),
+        "don't" => .Some("doʊnt"),
+        "can't" => .Some("kænt"),
+        "won't" => .Some("woʊnt"),
+        "it's" => .Some("ɪts"),
+        "i'm" => .Some("aɪm"),
+        "you're" => .Some("jʊɹ"),
+        "they're" => .Some("ðɛɹ"),
+        "we're" => .Some("wɪɹ"),
+        "isn't" => .Some("ˈɪzənt"),
+        "aren't" => .Some("ɑːɹnt"),
+        "wasn't" => .Some("ˈwʌzənt"),
+        "weren't" => .Some("wɜːɹnt"),
+        "haven't" => .Some("ˈhævənt"),
+        "hasn't" => .Some("ˈhæzənt"),
+        "didn't" => .Some("ˈdɪdənt"),
+        "doesn't" => .Some("ˈdʌzənt"),
+        "couldn't" => .Some("ˈkʊdənt"),
+        "wouldn't" => .Some("ˈwʊdənt"),
+        "shouldn't" => .Some("ˈʃʊdənt"),
+        "that's" => .Some("ðæts"),
+        "there's" => .Some("ðɛɹz"),
+        "what's" => .Some("wʌts"),
+        "let's" => .Some("lɛts"),
+        "he's" => .Some("hiːz"),
+        "she's" => .Some("ʃiːz"),
+        "i've" => .Some("aɪv"),
+        "we've" => .Some("wiːv"),
+        "you've" => .Some("juːv"),
+        "they've" => .Some("ðeɪv"),
+        "i'll" => .Some("aɪl"),
+        "we'll" => .Some("wiːl"),
+        "you'll" => .Some("juːl"),
+        "they'll" => .Some("ðeɪl"),
+        "the" => .Some("ðə"),
+        "of" => .Some("ʌv"),
+        "and" => .Some("ænd"),
+        "to" => .Some("tuː"),
+        "in" => .Some("ɪn"),
+        "is" => .Some("ɪz"),
+        "you" => .Some("juː"),
+        "that" => .Some("ðæt"),
+        "it" => .Some("ɪt"),
+        "he" => .Some("hiː"),
+        "was" => .Some("wʌz"),
+        "for" => .Some("fɔːɹ"),
+        "on" => .Some("ɑːn"),
+        "are" => .Some("ɑːɹ"),
+        "as" => .Some("æz"),
+        "with" => .Some("wɪð"),
+        "his" => .Some("hɪz"),
+        "they" => .Some("ðeɪ"),
+        "at" => .Some("æt"),
+        "be" => .Some("biː"),
+        "this" => .Some("ðɪs"),
+        "have" => .Some("hæv"),
+        "from" => .Some("fɹʌm"),
+        "or" => .Some("ɔːɹ"),
+        "had" => .Some("hæd"),
+        "by" => .Some("baɪ"),
+        "but" => .Some("bʌt"),
+        "not" => .Some("nɑːt"),
+        "what" => .Some("wʌt"),
+        "all" => .Some("ɔːl"),
+        "were" => .Some("wɜːɹ"),
+        "we" => .Some("wiː"),
+        "when" => .Some("wɛn"),
+        "your" => .Some("jʊɹ"),
+        "can" => .Some("kæn"),
+        "said" => .Some("sɛd"),
+        "there" => .Some("ðɛɹ"),
+        "use" => .Some("juːz"),
+        "an" => .Some("æn"),
+        "each" => .Some("iːʧ"),
+        "which" => .Some("wɪʧ"),
+        "she" => .Some("ʃiː"),
+        "do" => .Some("duː"),
+        "how" => .Some("haʊ"),
+        "their" => .Some("ðɛɹ"),
+        "if" => .Some("ɪf"),
+        "will" => .Some("wɪl"),
+        "up" => .Some("ʌp"),
+        "other" => .Some("ˈʌðəɹ"),
+        "about" => .Some("əˈbaʊt"),
+        "out" => .Some("aʊt"),
+        "many" => .Some("ˈmɛni"),
+        "then" => .Some("ðɛn"),
+        "them" => .Some("ðɛm"),
+        "these" => .Some("ðiːz"),
+        "so" => .Some("soʊ"),
+        "some" => .Some("sʌm"),
+        "her" => .Some("hɜːɹ"),
+        "would" => .Some("wʊd"),
+        "make" => .Some("meɪk"),
+        "like" => .Some("laɪk"),
+        "him" => .Some("hɪm"),
+        "into" => .Some("ˈɪntuː"),
+        "time" => .Some("taɪm"),
+        "has" => .Some("hæz"),
+        "look" => .Some("lʊk"),
+        "more" => .Some("mɔːɹ"),
+        "write" => .Some("ɹaɪt"),
+        "go" => .Some("ɡoʊ"),
+        "see" => .Some("siː"),
+        "no" => .Some("noʊ"),
+        "way" => .Some("weɪ"),
+        "could" => .Some("kʊd"),
+        "people" => .Some("ˈpiːpəl"),
+        "my" => .Some("maɪ"),
+        "than" => .Some("ðæn"),
+        "been" => .Some("bɪn"),
+        "call" => .Some("kɔːl"),
+        "who" => .Some("huː"),
+        "now" => .Some("naʊ"),
+        "find" => .Some("faɪnd"),
+        "long" => .Some("lɔːŋ"),
+        "down" => .Some("daʊn"),
+        "day" => .Some("deɪ"),
+        "did" => .Some("dɪd"),
+        "get" => .Some("ɡɛt"),
+        "come" => .Some("kʌm"),
+        "made" => .Some("meɪd"),
+        "part" => .Some("pɑːɹt"),
+        "over" => .Some("ˈoʊvəɹ"),
+        "new" => .Some("nuː"),
+        "sound" => .Some("saʊnd"),
+        "take" => .Some("teɪk"),
+        "only" => .Some("ˈoʊnli"),
+        "little" => .Some("ˈlɪtəl"),
+        "work" => .Some("wɜːɹk"),
+        "know" => .Some("noʊ"),
+        "place" => .Some("pleɪs"),
+        "year" => .Some("jɪɹ"),
+        "years" => .Some("jɪɹz"),
+        "live" => .Some("lɪv"),
+        "me" => .Some("miː"),
+        "back" => .Some("bæk"),
+        "give" => .Some("ɡɪv"),
+        "most" => .Some("moʊst"),
+        "very" => .Some("ˈvɛɹi"),
+        "after" => .Some("ˈæftəɹ"),
+        "thing" => .Some("θɪŋ"),
+        "our" => .Some("aʊəɹ"),
+        "just" => .Some("ʤʌst"),
+        "name" => .Some("neɪm"),
+        "good" => .Some("ɡʊd"),
+        "think" => .Some("θɪŋk"),
+        "say" => .Some("seɪ"),
+        "great" => .Some("ɡɹeɪt"),
+        "where" => .Some("wɛɹ"),
+        "help" => .Some("hɛlp"),
+        "through" => .Some("θɹuː"),
+        "much" => .Some("mʌʧ"),
+        "before" => .Some("bɪˈfɔːɹ"),
+        "right" => .Some("ɹaɪt"),
+        "too" => .Some("tuː"),
+        "mean" => .Some("miːn"),
+        "old" => .Some("oʊld"),
+        "any" => .Some("ˈɛni"),
+        "same" => .Some("seɪm"),
+        "tell" => .Some("tɛl"),
+        "want" => .Some("wɑːnt"),
+        "show" => .Some("ʃoʊ"),
+        "also" => .Some("ˈɔːlsoʊ"),
+        "around" => .Some("əˈɹaʊnd"),
+        "small" => .Some("smɔːl"),
+        "set" => .Some("sɛt"),
+        "put" => .Some("pʊt"),
+        "end" => .Some("ɛnd"),
+        "does" => .Some("dʌz"),
+        "another" => .Some("əˈnʌðəɹ"),
+        "well" => .Some("wɛl"),
+        "large" => .Some("lɑːɹʤ"),
+        "must" => .Some("mʌst"),
+        "big" => .Some("bɪɡ"),
+        "even" => .Some("ˈiːvən"),
+        "such" => .Some("sʌʧ"),
+        "because" => .Some("bɪˈkɔːz"),
+        "here" => .Some("hɪɹ"),
+        "why" => .Some("waɪ"),
+        "ask" => .Some("æsk"),
+        "went" => .Some("wɛnt"),
+        "read" => .Some("ɹiːd"),
+        "need" => .Some("niːd"),
+        "different" => .Some("ˈdɪfəɹənt"),
+        "home" => .Some("hoʊm"),
+        "us" => .Some("ʌs"),
+        "move" => .Some("muːv"),
+        "try" => .Some("tɹaɪ"),
+        "kind" => .Some("kaɪnd"),
+        "again" => .Some("əˈɡɛn"),
+        "change" => .Some("ʧeɪnʤ"),
+        "off" => .Some("ɔːf"),
+        "play" => .Some("pleɪ"),
+        "air" => .Some("ɛɹ"),
+        "away" => .Some("əˈweɪ"),
+        "house" => .Some("haʊs"),
+        "page" => .Some("peɪʤ"),
+        "should" => .Some("ʃʊd"),
+        "world" => .Some("wɜːɹld"),
+        "high" => .Some("haɪ"),
+        "every" => .Some("ˈɛvɹi"),
+        "near" => .Some("nɪɹ"),
+        "between" => .Some("bɪˈtwiːn"),
+        "own" => .Some("oʊn"),
+        "last" => .Some("læst"),
+        "never" => .Some("ˈnɛvəɹ"),
+        "start" => .Some("stɑːɹt"),
+        "city" => .Some("ˈsɪti"),
+        "eye" => .Some("aɪ"),
+        "light" => .Some("laɪt"),
+        "thought" => .Some("θɔːt"),
+        "head" => .Some("hɛd"),
+        "under" => .Some("ˈʌndəɹ"),
+        "story" => .Some("ˈstɔːɹi"),
+        "saw" => .Some("sɔː"),
+        "left" => .Some("lɛft"),
+        "few" => .Some("fjuː"),
+        "while" => .Some("waɪl"),
+        "might" => .Some("maɪt"),
+        "close" => .Some("kloʊs"),
+        "something" => .Some("ˈsʌmθɪŋ"),
+        "next" => .Some("nɛkst"),
+        "open" => .Some("ˈoʊpən"),
+        "example" => .Some("ɪɡˈzæmpəl"),
+        "always" => .Some("ˈɔːlweɪz"),
+        "those" => .Some("ðoʊz"),
+        "both" => .Some("boʊθ"),
+        "together" => .Some("təˈɡɛðəɹ"),
+        "often" => .Some("ˈɔːfən"),
+        "important" => .Some("ɪmˈpɔːɹtənt"),
+        "until" => .Some("ənˈtɪl"),
+        "night" => .Some("naɪt"),
+        "walk" => .Some("wɔːk"),
+        "white" => .Some("waɪt"),
+        "once" => .Some("wʌns"),
+        "book" => .Some("bʊk"),
+        "hear" => .Some("hɪɹ"),
+        "without" => .Some("wɪˈðaʊt"),
+        "enough" => .Some("ɪˈnʌf"),
+        "almost" => .Some("ˈɔːlmoʊst"),
+        "above" => .Some("əˈbʌv"),
+        "talk" => .Some("tɔːk"),
+        "soon" => .Some("suːn"),
+        "today" => .Some("təˈdeɪ"),
+        "during" => .Some("ˈdʊɹɪŋ"),
+        "sure" => .Some("ʃʊɹ"),
+        "whole" => .Some("hoʊl"),
+        "measure" => .Some("ˈmɛʒəɹ"),
+        "early" => .Some("ˈɜːɹli"),
+        "listen" => .Some("ˈlɪsən"),
+        "space" => .Some("speɪs"),
+        "fast" => .Some("fæst"),
+        "true" => .Some("tɹuː"),
+        "against" => .Some("əˈɡɛnst"),
+        "money" => .Some("ˈmʌni"),
+        "voice" => .Some("vɔɪs"),
+        "doctor" => .Some("ˈdɑːktəɹ"),
+        "mister" => .Some("ˈmɪstəɹ"),
+        "missus" => .Some("ˈmɪsɪz"),
+        "miz" => .Some("mɪz"),
+        "saint" => .Some("seɪnt"),
+        "versus" => .Some("ˈvɜːɹsəs"),
+        "et" => .Some("ɛt"),
+        "cetera" => .Some("ˈsɛtəɹə"),
+        "hello" => .Some("həˈloʊ"),
+        "blood" => .Some("blʌd"),
+        "notes" => .Some("noʊts"),
+        "kokoro" => .Some("koʊˈkɔːɹoʊ"),
+        "model" => .Some("ˈmɑːdəl"),
+        "audio" => .Some("ˈɔːdioʊ"),
+        "speech" => .Some("spiːʧ"),
+        "text" => .Some("tɛkst"),
+        "token" => .Some("ˈtoʊkən"),
+        "tokens" => .Some("ˈtoʊkənz"),
+        "engine" => .Some("ˈɛnʤən"),
+        "runtime" => .Some("ˈɹʌntaɪm"),
+        "neural" => .Some("ˈnʊɹəl"),
+        "network" => .Some("ˈnɛtwɜːɹk"),
+        "memory" => .Some("ˈmɛməɹi"),
+        "system" => .Some("ˈsɪstəm"),
+        "windows" => .Some("ˈwɪndoʊz"),
+        "file" => .Some("faɪl"),
+        "files" => .Some("faɪlz"),
+        "data" => .Some("ˈdeɪtə"),
+        "code" => .Some("koʊd"),
+        "build" => .Some("bɪld"),
+        "test" => .Some("tɛst"),
+        "tests" => .Some("tɛsts"),
+        "check" => .Some("ʧɛk"),
+        "error" => .Some("ˈɛɹəɹ"),
+        "local" => .Some("ˈloʊkəl"),
+        "offline" => .Some("ˈɔːflaɪn"),
+        "ram" => .Some("ɹæm"),
+        "onex" => .Some("ˈɑːnɪks"),
+        "jason" => .Some("ˈʤeɪsən"),
+        "latency" => .Some("ˈleɪtənsi"),
+        "synthesis" => .Some("ˈsɪnθəsɪs"),
+        "phoneme" => .Some("ˈfoʊniːm"),
+        "phonemes" => .Some("ˈfoʊniːmz"),
+        "benchmark" => .Some("ˈbɛnʧmɑːɹk"),
+        "schedule" => .Some("ˈskɛʤuːl"),
+        "queue" => .Some("kjuː"),
+        "colonel" => .Some("ˈkɜːɹnəl"),
+        "knight" => .Some("naɪt"),
+        "though" => .Some("ðoʊ"),
+        "tough" => .Some("tʌf"),
+        "cough" => .Some("kɔːf"),
+        "island" => .Some("ˈaɪlənd"),
+        "cache" => .Some("kæʃ"),
+        "pure" => .Some("pjʊɹ"),
+        "native" => .Some("ˈneɪtɪv"),
+        "record" => .Some("ˈɹɛkəɹd"),
+        "present" => .Some("ˈpɹɛzənt"),
+        "minute" => .Some("ˈmɪnɪt"),
+        "lead" => .Some("liːd"),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Rule-based OOV grapheme-to-phoneme fallback
+// ---------------------------------------------------------------------------
+
+priv fn ends_with_bytes(raw: [u8], len: u64, suffix: str) -> bool {
+    let s = std.bytes.of_str(suffix)
+    if len < s.len() {
+        return false
+    }
+    let off = len - s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if raw[off + i] != s[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn match_at(raw: [u8], pos: u64, len: u64, pat: str) -> bool {
+    let p = std.bytes.of_str(pat)
+    if pos + p.len() > len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        if raw[pos + i] != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Rule-based English grapheme-to-phoneme fallback for out-of-vocabulary words.
+/// Produces valid Kokoro v1.0 IPA strings using only tokens in the 114-token vocab.
+pub fn oov_to_ipa(word: str) -> str {
+    let lower = ascii_lowercase(word)
+    let raw_in = std.bytes.of_str(lower)
+    let clean = std.bytes.Bytes.with_capacity(raw_in.len())
+    let k: u64 = 0u64
+    while k < raw_in.len() {
+        if is_ascii_alpha(raw_in[k]) {
+            clean.push_byte(raw_in[k])
+        }
+        k += 1u64
+    }
+    let clean_str = clean.to_str() ?? ""
+    let raw = std.bytes.of_str(clean_str)
+    let len = raw.len()
+    if len == 0u64 {
+        return ""
+    }
+
+    let stem_len = len
+    let suffix_ipa = ""
+    if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "tion") {
+        stem_len -= 4u64
+        suffix_ipa = "ʃən"
+    } else if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "sion") {
+        stem_len -= 4u64
+        suffix_ipa = "ʒən"
+    } else if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "ment") {
+        stem_len -= 4u64
+        suffix_ipa = "mənt"
+    } else if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "ness") {
+        stem_len -= 4u64
+        suffix_ipa = "nəs"
+    } else if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "able") {
+        stem_len -= 4u64
+        suffix_ipa = "əbəl"
+    } else if stem_len > 5u64 && ends_with_bytes(raw, stem_len, "ible") {
+        stem_len -= 4u64
+        suffix_ipa = "əbəl"
+    } else if stem_len > 4u64 && ends_with_bytes(raw, stem_len, "ing") {
+        stem_len -= 3u64
+        suffix_ipa = "ɪŋ"
+    } else if stem_len > 3u64 && ends_with_bytes(raw, stem_len, "ly") {
+        stem_len -= 2u64
+        suffix_ipa = "li"
+    } else if stem_len > 3u64 && ends_with_bytes(raw, stem_len, "ed") {
+        let prev = raw[stem_len - 3u64]
+        stem_len -= 2u64
+        if prev == 116u8 || prev == 100u8 {
+            suffix_ipa = "ɪd"
+        } else {
+            suffix_ipa = "d"
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(len * 3u64 + 8u64)
+    let stressed = false
+    let i: u64 = 0u64
+
+    while i < stem_len {
+        let c = raw[i]
+
+        if match_at(raw, i, stem_len, "igh") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "aɪ")
+            i += 3u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "tch") {
+            push_str(mut out, "ʧ")
+            i += 3u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "dge") {
+            push_str(mut out, "ʤ")
+            i += 3u64
+            continue
+        }
+
+        if match_at(raw, i, stem_len, "ch") {
+            push_str(mut out, "ʧ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "sh") {
+            push_str(mut out, "ʃ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "th") {
+            push_str(mut out, "θ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ph") {
+            push_str(mut out, "f")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "wh") {
+            push_str(mut out, "w")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ng") {
+            push_str(mut out, "ŋ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ck") {
+            push_str(mut out, "k")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "qu") {
+            push_str(mut out, "kw")
+            i += 2u64
+            continue
+        }
+        if i == 0u64 && match_at(raw, i, stem_len, "kn") {
+            push_str(mut out, "n")
+            i += 2u64
+            continue
+        }
+        if i == 0u64 && match_at(raw, i, stem_len, "wr") {
+            push_str(mut out, "ɹ")
+            i += 2u64
+            continue
+        }
+
+        if match_at(raw, i, stem_len, "ee") || match_at(raw, i, stem_len, "ea") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "iː")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "oo") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "uː")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ou") || match_at(raw, i, stem_len, "ow") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "aʊ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ai") || match_at(raw, i, stem_len, "ay") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "eɪ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "oi") || match_at(raw, i, stem_len, "oy") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "ɔɪ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "au") || match_at(raw, i, stem_len, "aw") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "ɔː")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "er") || match_at(raw, i, stem_len, "ir") || match_at(raw, i, stem_len, "ur") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "ɜːɹ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "ar") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "ɑːɹ")
+            i += 2u64
+            continue
+        }
+        if match_at(raw, i, stem_len, "or") {
+            if !stressed { push_str(mut out, "ˈ"); stressed = true }
+            push_str(mut out, "ɔːɹ")
+            i += 2u64
+            continue
+        }
+
+        if c == 101u8 && i + 1u64 == stem_len && stem_len >= 3u64 && stressed {
+            i += 1u64
+            continue
+        }
+
+        if i + 1u64 < stem_len && raw[i + 1u64] == c && !is_vowel_byte(c) {
+            i += 1u64
+            continue
+        }
+
+        match c {
+            97u8 => {
+                if !stressed { push_str(mut out, "ˈ"); stressed = true }
+                push_str(mut out, "æ")
+            },
+            98u8 => push_str(mut out, "b"),
+            99u8 => {
+                if i + 1u64 < stem_len && (raw[i + 1u64] == 101u8 || raw[i + 1u64] == 105u8 || raw[i + 1u64] == 121u8) {
+                    push_str(mut out, "s")
+                } else {
+                    push_str(mut out, "k")
+                }
+            },
+            100u8 => push_str(mut out, "d"),
+            101u8 => {
+                if !stressed { push_str(mut out, "ˈ"); stressed = true }
+                push_str(mut out, "ɛ")
+            },
+            102u8 => push_str(mut out, "f"),
+            103u8 => {
+                if i + 1u64 < stem_len && (raw[i + 1u64] == 101u8 || raw[i + 1u64] == 105u8 || raw[i + 1u64] == 121u8) {
+                    push_str(mut out, "ʤ")
+                } else {
+                    push_str(mut out, "ɡ")
+                }
+            },
+            104u8 => push_str(mut out, "h"),
+            105u8 => {
+                if !stressed { push_str(mut out, "ˈ"); stressed = true }
+                push_str(mut out, "ɪ")
+            },
+            106u8 => push_str(mut out, "ʤ"),
+            107u8 => push_str(mut out, "k"),
+            108u8 => push_str(mut out, "l"),
+            109u8 => push_str(mut out, "m"),
+            110u8 => push_str(mut out, "n"),
+            111u8 => {
+                if !stressed { push_str(mut out, "ˈ"); stressed = true }
+                push_str(mut out, "ɑː")
+            },
+            112u8 => push_str(mut out, "p"),
+            113u8 => push_str(mut out, "k"),
+            114u8 => push_str(mut out, "ɹ"),
+            115u8 => push_str(mut out, "s"),
+            116u8 => push_str(mut out, "t"),
+            117u8 => {
+                if !stressed { push_str(mut out, "ˈ"); stressed = true }
+                push_str(mut out, "ʌ")
+            },
+            118u8 => push_str(mut out, "v"),
+            119u8 => push_str(mut out, "w"),
+            120u8 => push_str(mut out, "ks"),
+            121u8 => {
+                if i == 0u64 {
+                    push_str(mut out, "j")
+                } else {
+                    push_str(mut out, "i")
+                }
+            },
+            122u8 => push_str(mut out, "z"),
+            _ => {},
+        }
+        i += 1u64
+    }
+
+    push_str(mut out, suffix_ipa)
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 5. Public G2P API & sentence chunker
+// ---------------------------------------------------------------------------
+
+priv fn word_to_ipa(word: str) -> str {
+    if lookup_word(word) is .Some(ipa) {
+        ipa
+    } else {
+        oov_to_ipa(word)
+    }
+}
+
+/// Convert English text into a Kokoro v1.0 IPA phoneme string.
+pub fn text_to_ipa(text: str) -> str {
+    let norm = normalize_english(text)
+    let raw = std.bytes.of_str(norm)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n * 3u64 + 16u64)
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if is_ascii_space(b) {
+            push_space_if_needed(mut out)
+            i += 1u64
+            continue
+        }
+        if is_ascii_alpha(b) {
+            let start = i
+            while i < n && (is_ascii_alpha(raw[i]) || raw[i] == 39u8) {
+                i += 1u64
+            }
+            let w = slice_to_str(raw, start, i)
+            let ipa = word_to_ipa(w)
+            push_str(mut out, ipa)
+            continue
+        }
+        if is_sentence_punct(b) || b == 40u8 || b == 41u8 || b == 34u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 45u8 {
+            push_space_if_needed(mut out)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert a Kokoro IPA string into padded Kokoro v1.0 token IDs:
+/// `[0, ...phoneme_ids..., 0]`, truncating phoneme tokens to at most
+/// `MAX_PHONEME_LENGTH` (510, total length <= 512).
+pub fn ipa_to_tokens(ipa: str) -> Vec<i64> {
+    let tokens = Vec.with_capacity<i64>(MAX_PHONEME_LENGTH + 2u64)
+    tokens.push(0i64)
+    let count: u64 = 0u64
+    for cp in ipa.chars() {
+        if count >= MAX_PHONEME_LENGTH {
+            break
+        }
+        if phoneme_to_token_id(cp) is .Some(id) {
+            tokens.push(id)
+            count += 1u64
+        }
+    }
+    tokens.push(0i64)
+    tokens
+}
+
+/// End-to-end English text to Kokoro v1.0 token IDs.
+pub fn text_to_tokens(text: str) -> Vec<i64> {
+    ipa_to_tokens(text_to_ipa(text))
+}
+
+/// Split an IPA string into chunks of at most `max_phonemes` Kokoro phoneme tokens.
+pub fn chunk_sentences(text: str, max_phonemes: u64) -> Vec<str> {
+    let limit = if max_phonemes == 0u64 || max_phonemes > MAX_PHONEME_LENGTH {
+        MAX_PHONEME_LENGTH
+    } else {
+        max_phonemes
+    }
+    let chunks: Vec<str> = Vec.with_capacity<str>(4u64)
+    let raw = std.bytes.of_str(text)
+    let n = raw.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && is_ascii_space(raw[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let sent_start = i
+        while i < n && !is_sentence_end_punct(raw[i]) {
+            i += 1u64
+        }
+        if i < n {
+            i += 1u64
+        }
+        let sent = slice_to_str(raw, sent_start, i)
+        if sent.is_empty() {
+            continue
+        }
+        let ipa_len = text_to_ipa(sent).len()
+        if ipa_len <= limit {
+            chunks.push(sent)
+        } else {
+            // Fall back to word-boundary splitting for very long sentences.
+            let sraw = std.bytes.of_str(sent)
+            let sn = sraw.len()
+            let pos: u64 = 0u64
+            let cur = std.bytes.Bytes.with_capacity(limit + 32u64)
+            while pos < sn {
+                while pos < sn && is_ascii_space(sraw[pos]) {
+                    pos += 1u64
+                }
+                if pos >= sn {
+                    break
+                }
+                let wstart = pos
+                while pos < sn && !is_ascii_space(sraw[pos]) {
+                    pos += 1u64
+                }
+                let w = slice_to_str(sraw, wstart, pos)
+                let cur_str = cur.to_str() ?? ""
+                let next_est = cur_str.len() + w.len() + 1u64
+                if cur.len() > 0u64 && next_est > limit {
+                    chunks.push(cur_str)
+                    cur = std.bytes.Bytes.with_capacity(limit + 32u64)
+                }
+                push_space_if_needed(mut cur)
+                push_str(mut cur, w)
+            }
+            if cur.len() > 0u64 {
+                chunks.push(cur.to_str() ?? "")
+            }
+        }
+    }
+    chunks
+}

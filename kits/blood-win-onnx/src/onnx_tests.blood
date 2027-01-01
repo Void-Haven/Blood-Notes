@@ -182,3 +182,57 @@ test "synthetic store-zip eocd cd and local header parsing" {
         Option.None => assert(false),
     }
 }
+
+test "ppocrv6 foreign script detection" {
+    let en = detect_foreign_script("Hello world", "en")
+    assert(!en.foreign)
+
+    let ja = detect_foreign_script("こんにちは世界", "en")
+    assert(ja.foreign)
+
+    let ru = detect_foreign_script("Привет мир", "en")
+    assert(ru.foreign)
+}
+
+test "ppocrv6 ctc greedy decode collapses blanks and repeats" {
+    let dict = parse_dict_text("a\nb\n")
+    // Classes: 0=blank, 1='a', 2='b' (stride=3)
+    // Steps: 0(blank), 1('a'), 1('a'), 0(blank), 1('a'), 2('b') -> "aab"
+    let logits: Vec<f32> = [
+        0.9f32, 0.1f32, 0.0f32,
+        0.1f32, 0.9f32, 0.0f32,
+        0.1f32, 0.8f32, 0.1f32,
+        0.9f32, 0.1f32, 0.0f32,
+        0.0f32, 0.9f32, 0.1f32,
+        0.0f32, 0.1f32, 0.9f32,
+    ]
+    let res = ctc_greedy_decode(logits.view_of(), 6u64, 3u64, dict)
+    assert(res.text == "aab")
+    assert(res.score > 0.5f32)
+}
+
+test "kokoro audio pcm16le and rms silence trim" {
+    let samples: Vec<f32> = [0.0f32, 0.0f32, 0.5f32, -0.5f32, 0.0f32, 0.0f32]
+    let pcm = f32_to_pcm16le(samples.view_of())
+    assert(pcm.len() == 12u64)
+
+    let trimmed = trim_silence_rms(samples.view_of(), 2u64, 0.01f32)
+    assert(trimmed.len() > 0u64)
+    assert(trimmed.len() <= samples.len())
+}
+
+test "moonshine 16k pcm16le framing and model paths" {
+    let pcm: Vec<u8> = [0x00u8, 0x00u8, 0xFFu8, 0x7Fu8, 0x00u8, 0x80u8, 0x00u8, 0x00u8]
+    let f32s = pcm16le_to_f32_16k(pcm.view_of())
+    assert(f32s.len() == 4u64)
+    assert(f32s[0u64] == 0.0f32)
+    assert(f32s[1u64] > 0.9f32)
+    assert(f32s[2u64] <= -0.9f32)
+
+    let frames = frame_audio_samples(f32s.view_of(), 2u64, 2u64)
+    assert(frames.len() == 2u64)
+
+    let paths = resolve_moonshine_model_paths("models/moonshine")
+    assert(paths.encoder_path.len() > 0u64)
+    assert(paths.decoder_path.len() > 0u64)
+}

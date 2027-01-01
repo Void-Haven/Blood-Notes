@@ -1,0 +1,229 @@
+/// Pure Blood 0.0.26 perspective homography solver and bilinear RGB crop.
+namespace blood_win_onnx
+
+fn warp_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn warp_sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x > 1.0 { x } else { 1.0 }
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let next = 0.5 * (g + x / g)
+        if warp_abs_f64(next - g) <= 1e-12 * g {
+            return next
+        }
+        g = next
+        i = i + 1u64
+    }
+    g
+}
+
+fn dist_f64(a: Point2f, b: Point2f) -> f64 {
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    warp_sqrt_f64(dx * dx + dy * dy)
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn warp_clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+}
+
+/// Solves 3x3 homography H mapping `src[i]` -> `dst[i]` (`h[8] = 1.0`)
+/// using 8x8 Gaussian elimination with partial pivoting.
+pub fn solve_homography(src: [Point2f; 4], dst: [Point2f; 4]) -> Option<[f64; 9]> {
+    let a: [f64; 72] = [0.0; 72]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let sx = src[i].x.to_f64()
+        let sy = src[i].y.to_f64()
+        let dx = dst[i].x.to_f64()
+        let dy = dst[i].y.to_f64()
+
+        let r0 = (i * 2u64) * 9u64
+        a[r0 + 0u64] = sx
+        a[r0 + 1u64] = sy
+        a[r0 + 2u64] = 1.0
+        a[r0 + 3u64] = 0.0
+        a[r0 + 4u64] = 0.0
+        a[r0 + 5u64] = 0.0
+        a[r0 + 6u64] = 0.0 - dx * sx
+        a[r0 + 7u64] = 0.0 - dx * sy
+        a[r0 + 8u64] = dx
+
+        let r1 = (i * 2u64 + 1u64) * 9u64
+        a[r1 + 0u64] = 0.0
+        a[r1 + 1u64] = 0.0
+        a[r1 + 2u64] = 0.0
+        a[r1 + 3u64] = sx
+        a[r1 + 4u64] = sy
+        a[r1 + 5u64] = 1.0
+        a[r1 + 6u64] = 0.0 - dy * sx
+        a[r1 + 7u64] = 0.0 - dy * sy
+        a[r1 + 8u64] = dy
+
+        i = i + 1u64
+    }
+
+    let col: u64 = 0u64
+    while col < 8u64 {
+        let pivot_row = col
+        let max_val = warp_abs_f64(a[col * 9u64 + col])
+        let r = col + 1u64
+        while r < 8u64 {
+            let v = warp_abs_f64(a[r * 9u64 + col])
+            if v > max_val {
+                max_val = v
+                pivot_row = r
+            }
+            r = r + 1u64
+        }
+        if max_val < 1e-12 {
+            return Option.None
+        }
+        if pivot_row != col {
+            let c: u64 = col
+            while c < 9u64 {
+                let tmp = a[col * 9u64 + c]
+                a[col * 9u64 + c] = a[pivot_row * 9u64 + c]
+                a[pivot_row * 9u64 + c] = tmp
+                c = c + 1u64
+            }
+        }
+        let piv = a[col * 9u64 + col]
+        let r2 = col + 1u64
+        while r2 < 8u64 {
+            let factor = a[r2 * 9u64 + col] / piv
+            a[r2 * 9u64 + col] = 0.0
+            let c2 = col + 1u64
+            while c2 < 9u64 {
+                a[r2 * 9u64 + c2] = a[r2 * 9u64 + c2] - factor * a[col * 9u64 + c2]
+                c2 = c2 + 1u64
+            }
+            r2 = r2 + 1u64
+        }
+        col = col + 1u64
+    }
+
+    let x: [f64; 8] = [0.0; 8]
+    let rr: u64 = 8u64
+    while rr > 0u64 {
+        rr = rr - 1u64
+        let sum = a[rr * 9u64 + 8u64]
+        let c3 = rr + 1u64
+        while c3 < 8u64 {
+            sum = sum - a[rr * 9u64 + c3] * x[c3]
+            c3 = c3 + 1u64
+        }
+        x[rr] = sum / a[rr * 9u64 + rr]
+    }
+
+    Option.Some([x[0u64], x[1u64], x[2u64], x[3u64], x[4u64], x[5u64], x[6u64], x[7u64], 1.0])
+}
+
+/// Bilinearly warps an RGB8 quad crop to height `dst_h` (e.g. 48px),
+/// preserving aspect ratio with width clamped to `[dst_h, max_w]`.
+pub fn warp_perspective_rgb(
+    img: [u8],
+    img_w: u64,
+    img_h: u64,
+    quad: [Point2f; 4],
+    dst_h: u64,
+    max_w: u64,
+) -> (Vec<u8>, u64, u64) {
+    let out: Vec<u8> = Vec.new<u8>()
+    if img_w == 0u64 || img_h == 0u64 || dst_h == 0u64 || max_w == 0u64 {
+        return (out, 0u64, 0u64)
+    }
+
+    let w_top = dist_f64(quad[0u64], quad[1u64])
+    let w_bot = dist_f64(quad[3u64], quad[2u64])
+    let h_left = dist_f64(quad[0u64], quad[3u64])
+    let h_right = dist_f64(quad[1u64], quad[2u64])
+
+    let src_w = if w_top > w_bot { w_top } else { w_bot }
+    let src_h = if h_left > h_right { h_left } else { h_right }
+    if src_h < 1e-6 || src_w < 1e-6 {
+        return (out, 0u64, 0u64)
+    }
+
+    let dst_w = ((src_w / src_h) * dst_h.to_f64() + 0.5).to_u64()
+    if dst_w < dst_h {
+        dst_w = dst_h
+    }
+    if dst_w > max_w {
+        dst_w = max_w
+    }
+
+    let dst_quad: [Point2f; 4] = [
+        Point2f { x: 0.0, y: 0.0 },
+        Point2f { x: (dst_w - 1u64).to_f32(), y: 0.0 },
+        Point2f { x: (dst_w - 1u64).to_f32(), y: (dst_h - 1u64).to_f32() },
+        Point2f { x: 0.0, y: (dst_h - 1u64).to_f32() },
+    ]
+
+    let h_opt = solve_homography(dst_quad, quad)
+    if h_opt.is_none() {
+        return (out, 0u64, 0u64)
+    }
+    let h = h_opt ?? [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+    let max_x = (img_w - 1u64).to_f64()
+    let max_y = (img_h - 1u64).to_f64()
+
+    let dy: u64 = 0u64
+    while dy < dst_h {
+        let dx: u64 = 0u64
+        while dx < dst_w {
+            let fx = dx.to_f64()
+            let fy = dy.to_f64()
+            let denom = h[6u64] * fx + h[7u64] * fy + h[8u64]
+            let sx = if warp_abs_f64(denom) > 1e-12 {
+                clamp_f64((h[0u64] * fx + h[1u64] * fy + h[2u64]) / denom, 0.0, max_x)
+            } else {
+                0.0
+            }
+            let sy = if warp_abs_f64(denom) > 1e-12 {
+                clamp_f64((h[3u64] * fx + h[4u64] * fy + h[5u64]) / denom, 0.0, max_y)
+            } else {
+                0.0
+            }
+
+            let x0 = sx.to_u64()
+            let y0 = sy.to_u64()
+            let x1 = if x0 + 1u64 < img_w { x0 + 1u64 } else { x0 }
+            let y1 = if y0 + 1u64 < img_h { y0 + 1u64 } else { y0 }
+            let wx = sx - x0.to_f64()
+            let wy = sy - y0.to_f64()
+
+            let i00 = (y0 * img_w + x0) * 3u64
+            let i10 = (y0 * img_w + x1) * 3u64
+            let i01 = (y1 * img_w + x0) * 3u64
+            let i11 = (y1 * img_w + x1) * 3u64
+
+            let c: u64 = 0u64
+            while c < 3u64 {
+                let p00 = img[i00 + c].to_f64()
+                let p10 = img[i10 + c].to_f64()
+                let p01 = img[i01 + c].to_f64()
+                let p11 = img[i11 + c].to_f64()
+                let top = p00 + (p10 - p00) * wx
+                let bot = p01 + (p11 - p01) * wx
+                let val = top + (bot - top) * wy
+                out.push(warp_clamp_u8(val))
+                c = c + 1u64
+            }
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
+    }
+
+    (out, dst_w, dst_h)
+}

@@ -9,6 +9,10 @@ Package {
         windows: Link {
             libs: [
                 "kernel32",
+                "winmm",
+                "bcrypt",
+                "ole32",
+                "winhttp",
             ],
         },
     },

@@ -1,0 +1,311 @@
+/// Pure-Blood Kokoro audio processing (RMS silence trim, `f32 -> i16` PCM16LE,
+/// WAV encoding) and 24 kHz mono PCM16LE `waveOut` 24-slot ring playback via `winmm.dll`.
+namespace blood_win_onnx
+
+pub const KOKORO_AUDIO_SAMPLE_RATE: u32 = 24000u32
+pub const WAVEOUT_RING_SLOTS: u64 = 24u64
+
+const WAVE_MAPPER: u32 = 0xFFFFFFFFu32
+const WAVE_FORMAT_PCM: u16 = 1u16
+const MMSYSERR_NOERROR: u32 = 0u32
+const WHDR_DONE: u32 = 0x00000001u32
+const CALLBACK_NULL: u32 = 0u32
+
+// ---------------------------------------------------------------------------
+// 1. Pure-Blood PCM16LE conversion, RMS silence trim, and WAV encoder
+// ---------------------------------------------------------------------------
+
+/// Convert a normalized float32 audio sample in `[-1.0, 1.0]` to signed 16-bit PCM.
+pub fn f32_to_pcm16(sample: f32) -> i16 {
+    let clamped = if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else {
+        sample
+    }
+    let scaled = clamped * 32767.0f32
+    if scaled >= 32767.0f32 {
+        32767i16
+    } else if scaled <= -32768.0f32 {
+        -32768i16
+    } else {
+        scaled.to_i32().to_i16()
+    }
+}
+
+/// Convert mono `f32` audio samples into little-endian signed 16-bit PCM bytes.
+pub fn f32_to_pcm16le(samples: [f32]) -> Vec<u8> {
+    let n = samples.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let pcm = f32_to_pcm16(samples[i])
+        out.push_u16_le(pcm.to_u16())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Trim leading and trailing silence using a windowed mean-square energy threshold
+/// equivalent to `rms >= threshold_rms` (pure Blood, no `sqrt` required).
+pub fn trim_silence_rms(samples: [f32], window_size: u64, threshold_rms: f32) -> Vec<f32> {
+    let n = samples.len()
+    if n == 0u64 {
+        return Vec.with_capacity<f32>(0u64)
+    }
+    let win = if window_size == 0u64 { 240u64 } else { window_size }
+    let thresh_sq = if threshold_rms <= 0.0f32 {
+        0.0f32
+    } else {
+        threshold_rms * threshold_rms
+    }
+
+    let start: u64 = 0u64
+    let found_start = false
+    while start < n {
+        let end = if start + win < n { start + win } else { n }
+        let sum_sq: f32 = 0.0f32
+        let i = start
+        while i < end {
+            let s = samples[i]
+            sum_sq = sum_sq + s * s
+            i += 1u64
+        }
+        let count = (end - start).to_f32()
+        if sum_sq / count >= thresh_sq {
+            found_start = true
+            break
+        }
+        start = end
+    }
+
+    if !found_start {
+        return Vec.with_capacity<f32>(0u64)
+    }
+
+    let trim_end: u64 = n
+    while trim_end > start {
+        let wstart = if trim_end > win { trim_end - win } else { start }
+        let sum_sq: f32 = 0.0f32
+        let i = wstart
+        while i < trim_end {
+            let s = samples[i]
+            sum_sq = sum_sq + s * s
+            i += 1u64
+        }
+        let count = (trim_end - wstart).to_f32()
+        if sum_sq / count >= thresh_sq {
+            break
+        }
+        trim_end = wstart
+    }
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(trim_end - start)
+    let j = start
+    while j < trim_end {
+        out.push(samples[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Encode mono float32 samples into a standard RIFF WAVE PCM16LE byte buffer.
+pub fn encode_wav_pcm16(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let num_samples = samples.len()
+    let data_bytes = (num_samples * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let byte_rate = sample_rate * 2u32
+    let out = std.bytes.Bytes.with_capacity(44u64 + num_samples * 2u64)
+
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(WAVE_FORMAT_PCM)
+    out.push_u16_le(1u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(2u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..num_samples {
+        let pcm = f32_to_pcm16(samples[i])
+        out.push_u16_le(pcm.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Win32 `winmm.dll` 24 kHz mono PCM16LE `waveOut` 24-slot ring playback
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+pub struct WaveFormatEx {
+    pub w_format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub w_bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+@repr(C) @derive(Copy)
+pub struct WaveHdr {
+    pub lp_data: u64,
+    pub dw_buffer_length: u32,
+    pub dw_bytes_recorded: u32,
+    pub dw_user: u64,
+    pub dw_flags: u32,
+    pub dw_loops: u32,
+    pub lp_next: u64,
+    pub reserved: u64,
+}
+
+// Strictly non-@indirect Win32 winmm.dll imports.
+extern service WinmmWaveOut {
+    fn waveOutOpen(
+        mut phwo: u64,
+        u_device_id: u32,
+        pwfx: WaveFormatEx,
+        dw_callback: u64,
+        dw_instance: u64,
+        fdw_open: u32,
+    ) -> u32 = "waveOutOpen"
+    fn waveOutPrepareHeader(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutPrepareHeader"
+    fn waveOutWrite(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutWrite"
+    fn waveOutUnprepareHeader(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutUnprepareHeader"
+    fn waveOutReset(hwo: u64) -> u32 = "waveOutReset"
+    fn waveOutClose(hwo: u64) -> u32 = "waveOutClose"
+}
+
+/// Build a standard `WAVEFORMATEX` for 24 kHz mono 16-bit PCM.
+pub fn kokoro_wave_format_24k_mono_pcm16() -> WaveFormatEx {
+    WaveFormatEx {
+        w_format_tag: WAVE_FORMAT_PCM,
+        n_channels: 1u16,
+        n_samples_per_sec: KOKORO_AUDIO_SAMPLE_RATE,
+        n_avg_bytes_per_sec: KOKORO_AUDIO_SAMPLE_RATE * 2u32,
+        n_block_align: 2u16,
+        w_bits_per_sample: 16u16,
+        cb_size: 0u16,
+    }
+}
+
+/// Play 24 kHz mono PCM16LE audio using a 24-slot `waveOut` ring buffer.
+/// Returns `Ok(true)` on completion or `Ok(false)` if cancelled via `cancel`.
+pub fn waveout_play_pcm16le_24k_ring(
+    pcm16le: [u8],
+    slot_bytes: u64,
+    mut cancel: bool,
+) -> Result<bool, str> needs { WinmmWaveOut } {
+    if pcm16le.len() == 0u64 {
+        return Result.Ok(true)
+    }
+    let chunk_size = if slot_bytes == 0u64 { 4096u64 } else { slot_bytes }
+    let hwo: u64 = 0u64
+    let wfx = kokoro_wave_format_24k_mono_pcm16()
+    let open_rc = WinmmWaveOut.waveOutOpen(mut hwo, WAVE_MAPPER, wfx, 0u64, 0u64, CALLBACK_NULL)
+    if open_rc != MMSYSERR_NOERROR || hwo == 0u64 {
+        return Result.Err("waveOutOpen failed")
+    }
+
+    let hdr_size: u32 = 48u32
+    let hdrs: Vec<WaveHdr> = Vec.with_capacity<WaveHdr>(WAVEOUT_RING_SLOTS)
+    let active: Vec<bool> = Vec.with_capacity<bool>(WAVEOUT_RING_SLOTS)
+    let s: u64 = 0u64
+    while s < WAVEOUT_RING_SLOTS {
+        hdrs.push(WaveHdr {
+            lp_data: 0u64,
+            dw_buffer_length: 0u32,
+            dw_bytes_recorded: 0u32,
+            dw_user: 0u64,
+            dw_flags: 0u32,
+            dw_loops: 0u32,
+            lp_next: 0u64,
+            reserved: 0u64,
+        })
+        active.push(false)
+        s += 1u64
+    }
+
+    let offset: u64 = 0u64
+    let slot: u64 = 0u64
+    let total = pcm16le.len()
+    let cancelled = false
+
+    while offset < total {
+        if cancel {
+            cancelled = true
+            let _ = WinmmWaveOut.waveOutReset(hwo)
+            break
+        }
+        if active[slot] {
+            while (hdrs[slot].dw_flags & WHDR_DONE) == 0u32 {
+                if cancel {
+                    cancelled = true
+                    let _ = WinmmWaveOut.waveOutReset(hwo)
+                    break
+                }
+            }
+            let _ = WinmmWaveOut.waveOutUnprepareHeader(hwo, mut hdrs[slot], hdr_size)
+            active[slot] = false
+            if cancelled {
+                break
+            }
+        }
+
+        let rem = total - offset
+        let len = if rem < chunk_size { rem } else { chunk_size }
+        let slice_ptr: u64 = 0u64
+        hdrs[slot] = WaveHdr {
+            lp_data: slice_ptr,
+            dw_buffer_length: len.to_u32(),
+            dw_bytes_recorded: 0u32,
+            dw_user: 0u64,
+            dw_flags: 0u32,
+            dw_loops: 0u32,
+            lp_next: 0u64,
+            reserved: 0u64,
+        }
+        let prep_rc = WinmmWaveOut.waveOutPrepareHeader(hwo, mut hdrs[slot], hdr_size)
+        if prep_rc != MMSYSERR_NOERROR {
+            let _ = WinmmWaveOut.waveOutReset(hwo)
+            let _ = WinmmWaveOut.waveOutClose(hwo)
+            return Result.Err("waveOutPrepareHeader failed")
+        }
+        let write_rc = WinmmWaveOut.waveOutWrite(hwo, mut hdrs[slot], hdr_size)
+        if write_rc != MMSYSERR_NOERROR {
+            let _ = WinmmWaveOut.waveOutUnprepareHeader(hwo, mut hdrs[slot], hdr_size)
+            let _ = WinmmWaveOut.waveOutReset(hwo)
+            let _ = WinmmWaveOut.waveOutClose(hwo)
+            return Result.Err("waveOutWrite failed")
+        }
+        active[slot] = true
+        offset += len
+        slot = (slot + 1u64) % WAVEOUT_RING_SLOTS
+    }
+
+    // Drain all remaining active slots.
+    let d: u64 = 0u64
+    while d < WAVEOUT_RING_SLOTS {
+        if active[d] {
+            while !cancelled && (hdrs[d].dw_flags & WHDR_DONE) == 0u32 {
+                if cancel {
+                    cancelled = true
+                    let _ = WinmmWaveOut.waveOutReset(hwo)
+                    break
+                }
+            }
+            let _ = WinmmWaveOut.waveOutUnprepareHeader(hwo, mut hdrs[d], hdr_size)
+            active[d] = false
+        }
+        d += 1u64
+    }
+
+    let _ = WinmmWaveOut.waveOutClose(hwo)
+    Result.Ok(!cancelled)
+}
