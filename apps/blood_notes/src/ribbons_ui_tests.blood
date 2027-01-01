@@ -75,6 +75,7 @@ test "settings_popover_layout_and_hit_testing" {
 
     assert(hit_test_settings_popover(pop, pop.theme_row_rect.x + 10i32, pop.theme_row_rect.y + 10i32) == .ToggleTheme)
     assert(hit_test_settings_popover(pop, pop.replay_row_rect.x + 10i32, pop.replay_row_rect.y + 10i32) == .ToggleReplay)
+    assert(hit_test_settings_popover(pop, pop.voice_cmds_row_rect.x + 10i32, pop.voice_cmds_row_rect.y + 10i32) == .ToggleVoiceCommands)
     assert(hit_test_settings_popover(pop, pop.voice_status_rect.x + 10i32, pop.voice_status_rect.y + 10i32) == .None)
     assert(hit_test_settings_popover(pop, 4i32, 4i32) == .ClosePopover)
 }

@@ -1467,12 +1467,16 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
         let pop = compute_settings_popover(layout.toolbar)
         let sapi_lbl = if ui.app.shell.mic_kill_switch_active {
             "Muted"
+        } else if ui.app.shell.voice_commands_enabled && ui.app.shell.dictation_active {
+            "Cmds Live + Dictate"
+        } else if ui.app.shell.voice_commands_enabled {
+            "Cmds Live"
         } else if ui.app.shell.dictation_active {
-            "Listening"
+            "Dictate Only"
         } else {
-            "Ready (inproc)"
+            "OFF"
         }
-        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
+        draw_settings_popover(hdc, cache, colors, pop, is_dark, ui.app.media.replay_armed, ui.app.shell.voice_commands_enabled, sapi_lbl, ui.onnx_status_label)
     }
     // 11. Fullscreen Lightbox Overlay (double-clicked ImageCard / VideoClipCard)
     if ui.fullscreen_card_id != "" {
