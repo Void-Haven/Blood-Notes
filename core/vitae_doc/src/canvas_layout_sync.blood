@@ -195,6 +195,11 @@ pub fn canvas_from_note_json(note: NoteJson) -> CanvasBoard {
                         video_volume: 1.0,
                         video_muted: false,
                         video_loop: false,
+                        youtube_id: "",
+                        youtube_url: "",
+                        youtube_author: "",
+                        youtube_start_sec: 0u32,
+                        youtube_thumb_path: "",
                     })
                     let _ = id
                 }
@@ -203,6 +208,42 @@ pub fn canvas_from_note_json(note: NoteJson) -> CanvasBoard {
                     let _c = canvas_add_connector(mut board, e.from_id, e.to_id, e.label)
                 }
                 cur_y += DEFAULT_FLOW_NODE_H + gap_y
+            }
+            .YouTubeEmbed(yt) => {
+                let eff_w = if yt.w > 1.0 { yt.w } else { DEFAULT_YOUTUBE_CARD_W }
+                let eff_h = if yt.h > 1.0 { yt.h } else { DEFAULT_YOUTUBE_CARD_H }
+                board.cards.push(CanvasCard {
+                    id: yt.id.clone(),
+                    kind: CanvasCardKind.VideoClipCard,
+                    x: yt.x,
+                    y: yt.y,
+                    w: eff_w,
+                    h: eff_h,
+                    aspect_locked: true,
+                    aspect_ratio: eff_w / eff_h,
+                    title: yt.title.clone(),
+                    body: "",
+                    notes: "",
+                    link: yt.canonical_url.clone(),
+                    asset_sha256: "",
+                    thumb_sha256: "",
+                    source_text: "",
+                    target_text: "",
+                    duration_ms: 0u64,
+                    img_zoom: 1.0,
+                    img_pan_x: 0.0,
+                    img_pan_y: 0.0,
+                    video_pos_ms: 0u64,
+                    video_volume: 1.0,
+                    video_muted: false,
+                    video_loop: false,
+                    youtube_id: yt.video_id.clone(),
+                    youtube_url: yt.canonical_url.clone(),
+                    youtube_author: yt.author.clone(),
+                    youtube_start_sec: yt.start_seconds,
+                    youtube_thumb_path: yt.thumb_path.clone(),
+                })
+                cur_y += eff_h + gap_y
             }
             .Drawing(_) => {}
         }
@@ -246,13 +287,29 @@ pub fn canvas_sync_to_note_json(board: CanvasBoard, existing: NoteJson) -> NoteJ
                     }))
                 }
                 .VideoClipCard => {
-                    blocks.push(Block.VideoClip(VideoClipData {
-                        id: c.id.clone(),
-                        duration_ms: c.duration_ms,
-                        thumb_sha256: c.thumb_sha256.clone(),
-                        asset_sha256: c.asset_sha256.clone(),
-                        caption: c.title.clone(),
-                    }))
+                    if canvas_card_is_youtube(c) {
+                        blocks.push(Block.YouTubeEmbed(YouTubeEmbedBlockData {
+                            id: c.id.clone(),
+                            video_id: c.youtube_id.clone(),
+                            canonical_url: c.youtube_url.clone(),
+                            title: c.title.clone(),
+                            author: c.youtube_author.clone(),
+                            start_seconds: c.youtube_start_sec,
+                            thumb_path: c.youtube_thumb_path.clone(),
+                            x: c.x,
+                            y: c.y,
+                            w: c.w,
+                            h: c.h,
+                        }))
+                    } else {
+                        blocks.push(Block.VideoClip(VideoClipData {
+                            id: c.id.clone(),
+                            duration_ms: c.duration_ms,
+                            thumb_sha256: c.thumb_sha256.clone(),
+                            asset_sha256: c.asset_sha256.clone(),
+                            caption: c.title.clone(),
+                        }))
+                    }
                 }
                 .TranslationCard => {
                     blocks.push(Block.TranslationPair(TranslationPairData {

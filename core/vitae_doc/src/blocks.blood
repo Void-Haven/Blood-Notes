@@ -85,6 +85,21 @@ pub struct DrawingBlockData {
 }
 
 @derive(std.Json)
+pub struct YouTubeEmbedBlockData {
+    pub id: str
+    pub video_id: str
+    pub canonical_url: str
+    pub title: str
+    pub author: str
+    pub start_seconds: u32
+    pub thumb_path: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+@derive(std.Json)
 pub enum Block {
     Text(TextBlockData)
     Image(ImageBlockData)
@@ -92,6 +107,7 @@ pub enum Block {
     VideoClip(VideoClipData)
     Flowchart(FlowchartBlockData)
     Drawing(DrawingBlockData)
+    YouTubeEmbed(YouTubeEmbedBlockData)
 }
 
 @derive(std.Json)

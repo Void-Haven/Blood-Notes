@@ -110,6 +110,12 @@ pub fn search_index_build(blocks: [Block]) -> SearchIndex {
                     index_text_into_map(mut postings, node.notes, i)
                 }
             }
+            .YouTubeEmbed(yt) => {
+                index_text_into_map(mut postings, yt.title, i)
+                index_text_into_map(mut postings, yt.author, i)
+                index_text_into_map(mut postings, yt.video_id, i)
+                index_text_into_map(mut postings, yt.canonical_url, i)
+            }
             _ => {}
         }
     }

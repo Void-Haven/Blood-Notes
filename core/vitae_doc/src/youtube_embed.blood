@@ -1,0 +1,815 @@
+namespace vitae_doc
+
+@derive(std.Json)
+pub struct YouTubeLinkInfo {
+    pub video_id: str
+    pub start_seconds: u32
+    pub canonical_url: str
+    pub embed_url: str
+    pub thumbnail_url: str
+    pub oembed_url: str
+}
+
+priv struct YtJsonStr {
+    value: str
+    next: u64
+}
+
+priv fn yt_oembed_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x79u8, 0x6Fu8, 0x75u8, 0x74u8, 0x75u8, 0x62u8, 0x65u8, 0x5Fu8,
+        0x6Fu8, 0x65u8, 0x6Du8, 0x62u8, 0x65u8, 0x64u8, 0x31u8, 0x35u8,
+    ])
+}
+
+priv fn yt_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn yt_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn yt_is_trim_char(b: u8) -> bool {
+    yt_is_ws(b) || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8
+}
+
+priv fn yt_is_unsafe_url_char(b: u8) -> bool {
+    b < 32u8
+        || b == 127u8
+        || b == 32u8
+        || b == 60u8
+        || b == 62u8
+        || b == 34u8
+        || b == 39u8
+        || b == 92u8
+        || b == 96u8
+}
+
+priv fn yt_is_id_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn yt_slice_to_str(b: [u8], start: u64, end: u64) -> Option<str> {
+    if end < start || end > b.len() {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(b[start..end])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn yt_ascii_lower_str(b: [u8], start: u64, end: u64) -> Option<str> {
+    if end < start || end > b.len() {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        out.push(yt_ascii_lower(b[i]))
+    }
+    try {
+        .Some(std.text.from_utf8_slice(out.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn yt_starts_with_bytes(b: [u8], start: u64, end: u64, prefix: str) -> bool {
+    let p_raw = std.bytes.of_str(prefix)
+    let p = p_raw.view_of()
+    let pn = p.len()
+    if end < start || (end - start) < pn {
+        return false
+    }
+    for i in 0u64..pn {
+        if b[start + i] != p[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yt_equals_bytes(b: [u8], start: u64, end: u64, expected: str) -> bool {
+    let e_raw = std.bytes.of_str(expected)
+    let e = e_raw.view_of()
+    let en = e.len()
+    if end < start || (end - start) != en {
+        return false
+    }
+    for i in 0u64..en {
+        if b[start + i] != e[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yt_is_allowed_youtube_host(host: str) -> bool {
+    host == "youtube.com"
+        || host == "www.youtube.com"
+        || host == "m.youtube.com"
+        || host == "music.youtube.com"
+        || host == "youtu.be"
+        || host == "www.youtu.be"
+        || host == "youtube-nocookie.com"
+        || host == "www.youtube-nocookie.com"
+}
+
+priv fn yt_is_short_host(host: str) -> bool {
+    host == "youtu.be" || host == "www.youtu.be"
+}
+
+priv fn yt_is_nocookie_host(host: str) -> bool {
+    host == "youtube-nocookie.com" || host == "www.youtube-nocookie.com"
+}
+
+priv fn yt_strip_default_port(host_bytes: [u8], start: u64, end: u64) -> Option<str> {
+    let colon_pos = end
+    let found_colon = false
+    for i in start..end {
+        if host_bytes[i] == 58u8 {
+            if found_colon {
+                return .None
+            }
+            colon_pos = i
+            found_colon = true
+        }
+    }
+    if found_colon {
+        let port_start = colon_pos + 1u64
+        let is_80 = (end - port_start) == 2u64
+            && host_bytes[port_start] == 56u8
+            && host_bytes[port_start + 1u64] == 48u8
+        let is_443 = (end - port_start) == 3u64
+            && host_bytes[port_start] == 52u8
+            && host_bytes[port_start + 1u64] == 52u8
+            && host_bytes[port_start + 2u64] == 51u8
+        if !is_80 && !is_443 {
+            return .None
+        }
+        return yt_ascii_lower_str(host_bytes, start, colon_pos)
+    }
+    yt_ascii_lower_str(host_bytes, start, end)
+}
+
+priv fn yt_extract_query_param(b: [u8], q_start: u64, q_end: u64, key: str) -> Option<str> {
+    let i = q_start
+    while i < q_end {
+        let amp = i
+        while amp < q_end && b[amp] != 38u8 {
+            amp = amp + 1u64
+        }
+        let eq = i
+        let has_eq = false
+        while eq < amp {
+            if b[eq] == 61u8 {
+                has_eq = true
+                break
+            }
+            eq = eq + 1u64
+        }
+        if has_eq && yt_equals_bytes(b, i, eq, key) {
+            return yt_slice_to_str(b, eq + 1u64, amp)
+        }
+        i = if amp < q_end { amp + 1u64 } else { q_end }
+    }
+    .None
+}
+
+priv fn yt_extract_path_id(b: [u8], start: u64, path_end: u64) -> Option<str> {
+    if start >= path_end {
+        return .None
+    }
+    let id_end = start
+    while id_end < path_end && b[id_end] != 47u8 {
+        id_end = id_end + 1u64
+    }
+    if id_end < path_end {
+        if id_end + 1u64 != path_end {
+            return .None
+        }
+    }
+    yt_slice_to_str(b, start, id_end)
+}
+
+pub fn is_valid_youtube_video_id(id: str) -> bool {
+    let raw = std.bytes.of_str(id)
+    let b = raw.view_of()
+    if b.len() != 11u64 {
+        return false
+    }
+    for i in 0u64..11u64 {
+        if !yt_is_id_char(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_youtube_timestamp_str(raw: str) -> u32 {
+    let bytes_vec = std.bytes.of_str(raw)
+    let b = bytes_vec.view_of()
+    let n = b.len()
+    if n == 0u64 {
+        return 0u32
+    }
+
+    let max_u32: u64 = 4294967295u64
+    let i: u64 = 0u64
+    let total: u64 = 0u64
+    let any_digits = false
+    let has_unit = false
+    let seen_h = false
+    let seen_m = false
+    let seen_s = false
+
+    while i < n {
+        let val: u64 = 0u64
+        let seg_digits = false
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            let d = (b[i] - 48u8).to_u64()
+            if val > (max_u32 - d) / 10u64 {
+                return 0u32
+            }
+            val = val * 10u64 + d
+            seg_digits = true
+            any_digits = true
+            i = i + 1u64
+        }
+        if !seg_digits {
+            return 0u32
+        }
+        if i < n {
+            let u = yt_ascii_lower(b[i])
+            let mult: u64 = 0u64
+            if u == 104u8 {
+                if seen_h {
+                    return 0u32
+                }
+                seen_h = true
+                mult = 3600u64
+            } else if u == 109u8 {
+                if seen_m {
+                    return 0u32
+                }
+                seen_m = true
+                mult = 60u64
+            } else if u == 115u8 {
+                if seen_s {
+                    return 0u32
+                }
+                seen_s = true
+                mult = 1u64
+            } else {
+                return 0u32
+            }
+            has_unit = true
+            if val > max_u32 / mult {
+                return 0u32
+            }
+            let add = val * mult
+            if total > max_u32 - add {
+                return 0u32
+            }
+            total = total + add
+            i = i + 1u64
+        } else {
+            if has_unit {
+                return 0u32
+            }
+            total = val
+        }
+    }
+
+    if !any_digits {
+        return 0u32
+    }
+    total.to_u32()
+}
+
+pub fn parse_youtube_url(raw: str) -> Option<YouTubeLinkInfo> {
+    let raw_bytes = std.bytes.of_str(raw)
+    let b = raw_bytes.view_of()
+    let n = b.len()
+
+    let start: u64 = 0u64
+    let end: u64 = n
+    while start < end && yt_is_trim_char(b[start]) {
+        start = start + 1u64
+    }
+    while end > start && yt_is_trim_char(b[end - 1u64]) {
+        end = end - 1u64
+    }
+    if start >= end {
+        return .None
+    }
+
+    for i in start..end {
+        if yt_is_unsafe_url_char(b[i]) {
+            return .None
+        }
+    }
+
+    // Require http:// or https:// (case-insensitive)
+    let after_scheme: u64 = start
+    if (end - start) >= 8u64
+        && yt_ascii_lower(b[start]) == 104u8
+        && yt_ascii_lower(b[start + 1u64]) == 116u8
+        && yt_ascii_lower(b[start + 2u64]) == 116u8
+        && yt_ascii_lower(b[start + 3u64]) == 112u8
+        && yt_ascii_lower(b[start + 4u64]) == 115u8
+        && b[start + 5u64] == 58u8
+        && b[start + 6u64] == 47u8
+        && b[start + 7u64] == 47u8
+    {
+        after_scheme = start + 8u64
+    } else if (end - start) >= 7u64
+        && yt_ascii_lower(b[start]) == 104u8
+        && yt_ascii_lower(b[start + 1u64]) == 116u8
+        && yt_ascii_lower(b[start + 2u64]) == 116u8
+        && yt_ascii_lower(b[start + 3u64]) == 112u8
+        && b[start + 4u64] == 58u8
+        && b[start + 5u64] == 47u8
+        && b[start + 6u64] == 47u8
+    {
+        after_scheme = start + 7u64
+    } else {
+        return .None
+    }
+
+    // Extract authority up to '/', '?', '#', or end
+    let auth_end = after_scheme
+    while auth_end < end && b[auth_end] != 47u8 && b[auth_end] != 63u8 && b[auth_end] != 35u8 {
+        if b[auth_end] == 64u8 {
+            return .None
+        }
+        auth_end = auth_end + 1u64
+    }
+    if auth_end == after_scheme {
+        return .None
+    }
+
+    let host = match yt_strip_default_port(b, after_scheme, auth_end) {
+        .Some(h) => h
+        .None => return .None
+    }
+    if !yt_is_allowed_youtube_host(host) {
+        return .None
+    }
+
+    // Split path, query, fragment
+    let path_start = auth_end
+    let path_end = path_start
+    while path_end < end && b[path_end] != 63u8 && b[path_end] != 35u8 {
+        path_end = path_end + 1u64
+    }
+
+    let query_start = path_end
+    let query_end = path_end
+    if path_end < end && b[path_end] == 63u8 {
+        query_start = path_end + 1u64
+        query_end = query_start
+        while query_end < end && b[query_end] != 35u8 {
+            query_end = query_end + 1u64
+        }
+    }
+
+    let frag_start = end
+    let frag_end = end
+    if query_end < end && b[query_end] == 35u8 {
+        frag_start = query_end + 1u64
+        frag_end = end
+    }
+
+    let video_id_opt: Option<str> = .None
+    if yt_is_short_host(host) {
+        if path_start < path_end && b[path_start] == 47u8 {
+            video_id_opt = yt_extract_path_id(b, path_start + 1u64, path_end)
+        }
+    } else if yt_is_nocookie_host(host) {
+        if yt_starts_with_bytes(b, path_start, path_end, "/embed/") {
+            video_id_opt = yt_extract_path_id(b, path_start + 7u64, path_end)
+        }
+    } else {
+        if yt_equals_bytes(b, path_start, path_end, "/watch") {
+            video_id_opt = yt_extract_query_param(b, query_start, query_end, "v")
+        } else if yt_starts_with_bytes(b, path_start, path_end, "/shorts/") {
+            video_id_opt = yt_extract_path_id(b, path_start + 8u64, path_end)
+        } else if yt_starts_with_bytes(b, path_start, path_end, "/live/") {
+            video_id_opt = yt_extract_path_id(b, path_start + 6u64, path_end)
+        } else if yt_starts_with_bytes(b, path_start, path_end, "/embed/") {
+            video_id_opt = yt_extract_path_id(b, path_start + 7u64, path_end)
+        }
+    }
+
+    let vid = match video_id_opt {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !is_valid_youtube_video_id(vid) {
+        return .None
+    }
+
+    let start_sec: u32 = 0u32
+    match yt_extract_query_param(b, query_start, query_end, "t") {
+        .Some(ts) => {
+            start_sec = parse_youtube_timestamp_str(ts)
+        }
+        .None => {}
+    }
+    if start_sec == 0u32 {
+        match yt_extract_query_param(b, query_start, query_end, "start") {
+            .Some(ts) => {
+                start_sec = parse_youtube_timestamp_str(ts)
+            }
+            .None => {}
+        }
+    }
+    if start_sec == 0u32 && frag_start < frag_end {
+        match yt_extract_query_param(b, frag_start, frag_end, "t") {
+            .Some(ts) => {
+                start_sec = parse_youtube_timestamp_str(ts)
+            }
+            .None => {}
+        }
+    }
+
+    let canonical_url = if start_sec > 0u32 {
+        "https://www.youtube.com/watch?v=${vid}&t=${start_sec}"
+    } else {
+        "https://www.youtube.com/watch?v=${vid}"
+    }
+    let embed_url = if start_sec > 0u32 {
+        "https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&rel=0&start=${start_sec}"
+    } else {
+        "https://www.youtube-nocookie.com/embed/${vid}?autoplay=1&rel=0"
+    }
+    let thumbnail_url = "https://i.ytimg.com/vi/${vid}/hqdefault.jpg"
+    let oembed_url = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${vid}&format=json"
+
+    .Some(YouTubeLinkInfo {
+        video_id: vid,
+        start_seconds: start_sec,
+        canonical_url: canonical_url,
+        embed_url: embed_url,
+        thumbnail_url: thumbnail_url,
+        oembed_url: oembed_url,
+    })
+}
+
+priv fn yt_skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = b.len()
+    while i < n && yt_is_ws(b[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn yt_hex_val(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some((c - 48u8).to_u32())
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some((c - 55u8).to_u32())
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some((c - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn yt_parse_hex4(b: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > b.len() {
+        return .None
+    }
+    let d0 = match yt_hex_val(b[pos]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let d1 = match yt_hex_val(b[pos + 1u64]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let d2 = match yt_hex_val(b[pos + 2u64]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let d3 = match yt_hex_val(b[pos + 3u64]) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+priv fn yt_push_utf8_codepoint(mut out: Vec<u8>, cp: u32) -> bool {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+        true
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        false
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn yt_parse_json_string(b: [u8], start: u64) -> Option<YtJsonStr> {
+    let n = b.len()
+    if start >= n || b[start] != 34u8 {
+        return .None
+    }
+    let out = Vec.new<u8>()
+    let i = start + 1u64
+    while i < n {
+        let c = b[i]
+        if c == 34u8 {
+            let s = try {
+                std.text.from_utf8_slice(out.view_of())?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(YtJsonStr { value: s, next: i + 1u64 })
+        }
+        if c < 0x20u8 {
+            return .None
+        }
+        if c == 92u8 {
+            i = i + 1u64
+            if i >= n {
+                return .None
+            }
+            let esc = b[i]
+            if esc == 34u8 {
+                out.push(34u8)
+                i = i + 1u64
+            } else if esc == 92u8 {
+                out.push(92u8)
+                i = i + 1u64
+            } else if esc == 47u8 {
+                out.push(47u8)
+                i = i + 1u64
+            } else if esc == 98u8 {
+                out.push(8u8)
+                i = i + 1u64
+            } else if esc == 102u8 {
+                out.push(12u8)
+                i = i + 1u64
+            } else if esc == 110u8 {
+                out.push(10u8)
+                i = i + 1u64
+            } else if esc == 114u8 {
+                out.push(13u8)
+                i = i + 1u64
+            } else if esc == 116u8 {
+                out.push(9u8)
+                i = i + 1u64
+            } else if esc == 117u8 {
+                let u1 = match yt_parse_hex4(b, i + 1u64) {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                i = i + 5u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if i + 6u64 > n || b[i] != 92u8 || b[i + 1u64] != 117u8 {
+                        return .None
+                    }
+                    let u2 = match yt_parse_hex4(b, i + 2u64) {
+                        .Some(v) => v
+                        .None => return .None
+                    }
+                    if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                        return .None
+                    }
+                    let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+                    if !yt_push_utf8_codepoint(mut out, cp) {
+                        return .None
+                    }
+                    i = i + 6u64
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    return .None
+                } else {
+                    if !yt_push_utf8_codepoint(mut out, u1) {
+                        return .None
+                    }
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push(c)
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn yt_skip_json_string(b: [u8], start: u64) -> Option<u64> {
+    match yt_parse_json_string(b, start) {
+        .Some(ps) => .Some(ps.next)
+        .None => .None
+    }
+}
+
+priv fn yt_skip_json_value(b: [u8], start: u64) -> Option<u64> {
+    let n = b.len()
+    let i = yt_skip_ws(b, start)
+    if i >= n {
+        return .None
+    }
+    let c = b[i]
+    if c == 34u8 {
+        return yt_skip_json_string(b, i)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1u64
+        i = i + 1u64
+        while i < n && depth > 0u64 {
+            let ch = b[i]
+            if ch == 34u8 {
+                i = match yt_skip_json_string(b, i) {
+                    .Some(next_i) => next_i
+                    .None => return .None
+                }
+            } else if ch == 123u8 || ch == 91u8 {
+                depth = depth + 1u64
+                i = i + 1u64
+            } else if ch == 125u8 || ch == 93u8 {
+                depth = depth - 1u64
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        if depth != 0u64 {
+            return .None
+        }
+        return .Some(i)
+    }
+    if yt_starts_with_bytes(b, i, n, "true") {
+        return .Some(i + 4u64)
+    }
+    if yt_starts_with_bytes(b, i, n, "false") {
+        return .Some(i + 5u64)
+    }
+    if yt_starts_with_bytes(b, i, n, "null") {
+        return .Some(i + 4u64)
+    }
+    // Number
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        if b[i] == 45u8 {
+            i = i + 1u64
+            if i >= n || b[i] < 48u8 || b[i] > 57u8 {
+                return .None
+            }
+        }
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            i = i + 1u64
+        }
+        if i < n && b[i] == 46u8 {
+            i = i + 1u64
+            if i >= n || b[i] < 48u8 || b[i] > 57u8 {
+                return .None
+            }
+            while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+                i = i + 1u64
+            }
+        }
+        if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+            i = i + 1u64
+            if i < n && (b[i] == 43u8 || b[i] == 45u8) {
+                i = i + 1u64
+            }
+            if i >= n || b[i] < 48u8 || b[i] > 57u8 {
+                return .None
+            }
+            while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+                i = i + 1u64
+            }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn parse_youtube_oembed_json(json: str) -> Option<(str, str)> {
+    let raw = std.bytes.of_str(json)
+    let b = raw.view_of()
+    let n = b.len()
+    let i = yt_skip_ws(b, 0u64)
+    if i >= n || b[i] != 123u8 {
+        return .None
+    }
+    i = yt_skip_ws(b, i + 1u64)
+    if i >= n {
+        return .None
+    }
+    if b[i] == 125u8 {
+        return .None
+    }
+
+    let fields = std.SecureMap.with_key<str, str>(yt_oembed_sip_key())
+    while i < n {
+        i = yt_skip_ws(b, i)
+        if i >= n || b[i] != 34u8 {
+            return .None
+        }
+        let key_ps = match yt_parse_json_string(b, i) {
+            .Some(ps) => ps
+            .None => return .None
+        }
+        i = yt_skip_ws(b, key_ps.next)
+        if i >= n || b[i] != 58u8 {
+            return .None
+        }
+        i = yt_skip_ws(b, i + 1u64)
+        if i >= n {
+            return .None
+        }
+        if b[i] == 34u8 {
+            let val_ps = match yt_parse_json_string(b, i) {
+                .Some(ps) => ps
+                .None => return .None
+            }
+            fields.insert(key_ps.value, val_ps.value)
+            i = val_ps.next
+        } else {
+            i = match yt_skip_json_value(b, i) {
+                .Some(next_i) => next_i
+                .None => return .None
+            }
+        }
+        i = yt_skip_ws(b, i)
+        if i >= n {
+            return .None
+        }
+        if b[i] == 44u8 {
+            i = i + 1u64
+        } else if b[i] == 125u8 {
+            let tail = yt_skip_ws(b, i + 1u64)
+            if tail != n {
+                return .None
+            }
+            let title = try {
+                fields.get("title")?.clone()
+            } catch {
+                std.NotFound { .. } => return .None
+            }
+            let author = try {
+                fields.get("author_name")?.clone()
+            } catch {
+                std.NotFound { .. } => return .None
+            }
+            if title == "" || author == "" {
+                return .None
+            }
+            return .Some((title, author))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn yt_pad2(v: u32) -> str {
+    if v < 10u32 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+pub fn format_youtube_timestamp(sec: u32) -> str {
+    let h = sec / 3600u32
+    let rem = sec % 3600u32
+    let m = rem / 60u32
+    let s = rem % 60u32
+    if h > 0u32 {
+        "${h}:${yt_pad2(m)}:${yt_pad2(s)}"
+    } else {
+        "${m}:${yt_pad2(s)}"
+    }
+}
