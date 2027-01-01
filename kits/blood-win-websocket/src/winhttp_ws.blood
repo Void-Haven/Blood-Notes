@@ -315,7 +315,7 @@ pub fn WinHttpWsHandle.connect(
     url: WsUrl,
     headers: std.SecureMap<str, str>,
     timeout_ms: i32
-) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs } {
+) -> Result<std.SecureMap<str, str>, WsError> needs { WinHttpWs, tls.Tls } {
     if h.connected {
         return .Err(.AlreadyConnected)
     }
