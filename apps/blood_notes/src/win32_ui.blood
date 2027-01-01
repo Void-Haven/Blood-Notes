@@ -8,11 +8,15 @@ pub const BN_WM_PAINT: u32         = 0x000Fu32
 pub const BN_WM_CLOSE: u32         = 0x0010u32
 pub const BN_WM_ERASEBKGND: u32    = 0x0014u32
 pub const BN_WM_KEYDOWN: u32       = 0x0100u32
+pub const BN_WM_KEYUP: u32         = 0x0101u32
 pub const BN_WM_CHAR: u32          = 0x0102u32
 pub const BN_WM_MOUSEMOVE: u32     = 0x0200u32
 pub const BN_WM_LBUTTONDOWN: u32   = 0x0201u32
 pub const BN_WM_LBUTTONUP: u32     = 0x0202u32
 pub const BN_WM_RBUTTONDOWN: u32   = 0x0204u32
+pub const BN_WM_RBUTTONUP: u32     = 0x0205u32
+pub const BN_WM_MBUTTONDOWN: u32   = 0x0207u32
+pub const BN_WM_MBUTTONUP: u32     = 0x0208u32
 pub const BN_WM_MOUSEWHEEL: u32    = 0x020Au32
 pub const BN_WM_DROPFILES: u32     = 0x0233u32
 pub const BN_WM_HOTKEY: u32        = 0x0312u32
@@ -84,6 +88,7 @@ pub const BN_ACTION_GLOBAL_INSIGHT: i32 = 18i32 // Ctrl+Shift+I
 pub const BN_ACTION_GLOBAL_SEARCH: i32  = 19i32 // Ctrl+Shift+S
 pub const BN_ACTION_GLOBAL_OPEN: i32    = 20i32 // Ctrl+Shift+O
 pub const BN_ACTION_COPY: i32          = 21i32 // Ctrl+C
+pub const BN_ACTION_TOGGLE_VIEW_MODE: i32 = 22i32 // Ctrl+Shift+V
 
 // ---- Mailbox Layout (HeapAlloc zeroed block stored in GWLP_USERDATA) ----
 // Zero Blood heap allocations or struct aliasing inside @export WndProc.
@@ -112,6 +117,10 @@ priv const BN_EV_MOUSEWHEEL: u64   = 8u64
 priv const BN_EV_HOTKEY: u64       = 9u64
 priv const BN_EV_DROPFILES: u64    = 10u64
 priv const BN_EV_VOICE: u64        = 11u64
+priv const BN_EV_KEYUP: u64        = 12u64
+priv const BN_EV_MBUTTONDOWN: u64  = 13u64
+priv const BN_EV_MBUTTONUP: u64    = 14u64
+priv const BN_EV_RBUTTONUP: u64    = 15u64
 
 // ---- Separate @indirect Service for Dynamic DXGI Trim (Hazard Guard #2) ----
 extern service BnDxgiTrimVtbl {
@@ -325,13 +334,18 @@ pub fn blood_notes_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i6
                 mb_push_event(hwnd, mb, BN_EV_KEYDOWN, wparam, lparam, ctrl_down | shift_down)
                 return 0i64
             }
+            if msg == BN_WM_KEYUP {
+                mb_push_event(hwnd, mb, BN_EV_KEYUP, wparam, lparam, 0u64)
+                return 0i64
+            }
             if msg == BN_WM_LBUTTONDOWN {
                 let _ = BnWin32Ui.SetFocus(hwnd)
                 mb_push_event(hwnd, mb, BN_EV_LBUTTONDOWN, wparam, lparam, 0u64)
                 return 0i64
             }
             if msg == BN_WM_MOUSEMOVE {
-                mb_push_event(hwnd, mb, BN_EV_MOUSEMOVE, wparam, lparam, 0u64)
+                let shift_down: u64 = if (BnWin32Ui.GetKeyState(BN_VK_SHIFT).to_i32() & 0x8000i32) != 0i32 { 2u64 } else { 0u64 }
+                mb_push_event(hwnd, mb, BN_EV_MOUSEMOVE, wparam, lparam, shift_down)
                 return 0i64
             }
             if msg == BN_WM_LBUTTONUP {
@@ -342,8 +356,22 @@ pub fn blood_notes_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i6
                 mb_push_event(hwnd, mb, BN_EV_RBUTTONDOWN, wparam, lparam, 0u64)
                 return 0i64
             }
+            if msg == BN_WM_RBUTTONUP {
+                mb_push_event(hwnd, mb, BN_EV_RBUTTONUP, wparam, lparam, 0u64)
+                return 0i64
+            }
+            if msg == BN_WM_MBUTTONDOWN {
+                let _ = BnWin32Ui.SetFocus(hwnd)
+                mb_push_event(hwnd, mb, BN_EV_MBUTTONDOWN, wparam, lparam, 0u64)
+                return 0i64
+            }
+            if msg == BN_WM_MBUTTONUP {
+                mb_push_event(hwnd, mb, BN_EV_MBUTTONUP, wparam, lparam, 0u64)
+                return 0i64
+            }
             if msg == BN_WM_MOUSEWHEEL {
-                mb_push_event(hwnd, mb, BN_EV_MOUSEWHEEL, wparam, lparam, 0u64)
+                let ctrl_down: u64 = if (BnWin32Ui.GetKeyState(BN_VK_CONTROL).to_i32() & 0x8000i32) != 0i32 { 1u64 } else { 0u64 }
+                mb_push_event(hwnd, mb, BN_EV_MOUSEWHEEL, wparam, lparam, ctrl_down)
                 return 0i64
             }
             if msg == BN_WM_HOTKEY {
@@ -378,6 +406,7 @@ priv fn map_keyboard_shortcut(vk: u64, ctrl: bool, shift: bool) -> i32 {
         if vk == BN_VK_I { return BN_ACTION_GLOBAL_INSIGHT }
         if vk == BN_VK_T { return BN_ACTION_TOGGLE_THEME }
         if vk == BN_VK_E { return BN_ACTION_EXPORT_MD }
+        if vk == BN_VK_V { return BN_ACTION_TOGGLE_VIEW_MODE }
         return BN_ACTION_NONE
     }
     if vk == BN_VK_N { return BN_ACTION_NEW_TAB }
@@ -573,7 +602,14 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
             action_dispatch(hwnd, mut ui, ACTION_STOP_READING)
         } else if action == BN_ACTION_GLOBAL_INSIGHT {
             action_dispatch(hwnd, mut ui, ACTION_TOGGLE_INK)
+        } else if action == BN_ACTION_TOGGLE_VIEW_MODE {
+            action_dispatch(hwnd, mut ui, ACTION_TOGGLE_VIEW_MODE)
         }
+        return
+    }
+
+    if vk == BN_VK_SPACE && ui_is_canvas_mode(ui) && ui.selected_card_id == "" && !ui.find_focused && !ui.replace_focused {
+        ui.space_held = true
         return
     }
 
@@ -640,6 +676,10 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
         } else if kind == BN_EV_KEYDOWN {
             dispatch_keydown_event(hwnd, mut ui, wp, extra)
             dirty = true
+        } else if kind == BN_EV_KEYUP {
+            if wp == BN_VK_SPACE {
+                ui.space_held = false
+            }
         } else if kind == BN_EV_LBUTTONDOWN {
             let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
             let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
@@ -664,25 +704,32 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
                 }
             }
         } else if kind == BN_EV_MOUSEMOVE {
-            if ui.ink_dragging {
-                let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
-                let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
-                ui_ink_move(mut ui, mx, my)
+            let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
+            let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
+            let shift_held = (extra & 2u64) != 0u64
+            if ui_canvas_pointer_move(mut ui, mx, my, shift_held) {
                 dirty = true
             }
-        } else if kind == BN_EV_LBUTTONUP {
-            if ui.ink_dragging {
-                ui_ink_end(mut ui)
-                dirty = true
-            }
+        } else if kind == BN_EV_LBUTTONUP || kind == BN_EV_MBUTTONUP || kind == BN_EV_RBUTTONUP {
+            ui_canvas_pointer_up(mut ui)
+            dirty = true
+        } else if kind == BN_EV_MBUTTONDOWN {
+            let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
+            let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
+            ui_canvas_pan_begin(mut ui, mx, my)
+            dirty = true
         } else if kind == BN_EV_RBUTTONDOWN {
             let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
             let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
-            let _ = ui_ink_erase_at(mut ui, mx, my)
-            dirty = true
+            if ui_canvas_rbuttondown(mut ui, mx, my) {
+                dirty = true
+            }
         } else if kind == BN_EV_MOUSEWHEEL {
             let delta = ((wp >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
-            ui_scroll_wheel(mut ui, delta)
+            let mx = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i32()
+            let my = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i32()
+            let ctrl_held = (extra & 1u64) != 0u64
+            ui_canvas_wheel(mut ui, delta, mx, my, ctrl_held)
             dirty = true
         } else if kind == BN_EV_HOTKEY {
             dispatch_hotkey_event(hwnd, mut ui, wp)
@@ -719,7 +766,7 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
     dirty
 }
 
-priv fn sync_mailbox_render(hwnd: u64, mb: u64, mut gdi: GdiRenderCache, mut ui: RuntimeUiState) needs { BnWin32Ui, BnGdiWin32, std.Unsafe } {
+priv fn sync_mailbox_render(hwnd: u64, mb: u64, mut gdi: GdiRenderCache, mut ui: RuntimeUiState) needs { BnWin32Ui, BnGdiWin32, BnRibbonGdi, std.Unsafe } {
     gdi_render_frame(hwnd, mut gdi, mut ui)
     let colors = chrome_colors_for_theme(ui_is_dark(ui))
     mb_wr_u64(mb + BN_MB_OFF_BACK_DC, gdi.mem_dc)
@@ -742,7 +789,7 @@ pub fn run_message_loop() -> i32 needs { BnWin32Ui } {
 
 // Full interactive GUI runner with attached RuntimeUiState, double-buffered GDI rendering, and live kit dispatch.
 pub fn run_interactive_gui() -> u8 needs {
-    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnActionWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnRibbonGdi, BnActionWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
 } {
     let ui = runtime_ui_state_new()
     action_refresh_vault_sidebar(mut ui)
