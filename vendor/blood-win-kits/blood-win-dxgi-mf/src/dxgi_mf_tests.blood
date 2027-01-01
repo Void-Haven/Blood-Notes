@@ -1,0 +1,536 @@
+namespace blood_win_dxgi_mf
+
+// ============================================================================
+// Unit, ABI Layout & Safe Read-Only Probe Tests for blood_win_dxgi_mf
+//
+// Zero mock-tautologies. Covers:
+//   - Pure-Blood video & audio kernels (BT.601 BGRA->NV12, float32->i16,
+//     parameter normalization, mode formatting)
+//   - Win64 COM / ABI struct layouts (MediaGuid, MediaVariant,
+//     MediaMftRegisterTypeInfo) and verified SDK GUID / vtable constants
+//   - DXGI overflow-safe helpers and zero-initialized pipeline structs
+//   - Media Foundation public event/error constants
+//   - Safe read-only CreateDXGIFactory1 + com_release and MFStartup +
+//     MFShutdown probes (no display changes, no capture/encode sessions)
+// ============================================================================
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn make_solid_bgra(w: i32, h: i32, b: u8, g: u8, r: u8, a: u8) -> Vec<u8> {
+    let total = (w * h * 4i32).to_u64()
+    let buf = Vec.filled<u8>(total, 0u8)
+    let count = (w * h).to_u64()
+    for i in 0u64..count {
+        let off = i * 4u64
+        buf[off] = b
+        buf[off + 1u64] = g
+        buf[off + 2u64] = r
+        buf[off + 3u64] = a
+    }
+    buf
+}
+
+priv fn guid_eq(a: MediaGuid, b: MediaGuid) -> bool {
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 {
+        return false
+    }
+    for i in 0u64..8u64 {
+        if a.data4[i] != b.data4[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---- 1. Pure-Blood BGRA -> NV12 Conversion & Scaling ----
+
+test "bgra_to_nv12_scale BT.601 accuracy for black white red green blue and gray" {
+    let w = 2i32
+    let h = 2i32
+    let pitch = w * 4i32
+    let nv12_len = 6u64
+    let out = Vec.filled<u8>(nv12_len, 0u8)
+
+    // Black (B=0, G=0, R=0) -> Y=16, U=128, V=128
+    let black = make_solid_bgra(w, h, 0u8, 0u8, 0u8, 255u8)
+    bgra_to_nv12_scale(black.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 16u8 }
+    assert out[4] == 128u8
+    assert out[5] == 128u8
+
+    // White (B=255, G=255, R=255) -> Y=235, U=128, V=128
+    let white = make_solid_bgra(w, h, 255u8, 255u8, 255u8, 255u8)
+    bgra_to_nv12_scale(white.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 235u8 }
+    assert out[4] == 128u8
+    assert out[5] == 128u8
+
+    // Pure Red (B=0, G=0, R=255) -> Y=82, U=90, V=240
+    let red = make_solid_bgra(w, h, 0u8, 0u8, 255u8, 255u8)
+    bgra_to_nv12_scale(red.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 82u8 }
+    assert out[4] == 90u8
+    assert out[5] == 240u8
+
+    // Pure Green (B=0, G=255, R=0) -> Y=144, U=54, V=34
+    let green = make_solid_bgra(w, h, 0u8, 255u8, 0u8, 255u8)
+    bgra_to_nv12_scale(green.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 144u8 }
+    assert out[4] == 54u8
+    assert out[5] == 34u8
+
+    // Pure Blue (B=255, G=0, R=0) -> Y=41, U=240, V=110
+    let blue = make_solid_bgra(w, h, 255u8, 0u8, 0u8, 255u8)
+    bgra_to_nv12_scale(blue.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 41u8 }
+    assert out[4] == 240u8
+    assert out[5] == 110u8
+
+    // Mid Gray (B=128, G=128, R=128) -> Y=126, U=128, V=128
+    let gray = make_solid_bgra(w, h, 128u8, 128u8, 128u8, 255u8)
+    bgra_to_nv12_scale(gray.view_of(), w, h, pitch, mut out.items.slice_mut(0u64, nv12_len), w, h)
+    for i in 0u64..4u64 { assert out[i] == 126u8 }
+    assert out[4] == 128u8
+    assert out[5] == 128u8
+}
+
+test "bgra_to_nv12_scale downscale with stride greater than width times 4" {
+    let src_w = 6i32
+    let src_h = 4i32
+    let pitch = 32i32 // > 6 * 4 = 24
+    let dst_w = 4i32
+    let dst_h = 2i32
+    let src = Vec.filled<u8>((src_h * pitch).to_u64(), 0xAAu8)
+    for y in 0i32..src_h {
+        for x in 0i32..src_w {
+            let off = (y * pitch + x * 4i32).to_u64()
+            src[off] = ((x * 37i32 + y * 51i32) & 255i32).to_u8()
+            src[off + 1u64] = ((x * 73i32 + y * 19i32) & 255i32).to_u8()
+            src[off + 2u64] = ((x * 11i32 + y * 97i32) & 255i32).to_u8()
+            src[off + 3u64] = 255u8
+        }
+    }
+    let nv12_size = (dst_w * dst_h + (dst_h / 2i32) * dst_w).to_u64()
+    let out = Vec.filled<u8>(nv12_size, 0x55u8)
+
+    bgra_to_nv12_scale(
+        src.view_of(),
+        src_w,
+        src_h,
+        pitch,
+        mut out.items.slice_mut(0u64, nv12_size),
+        dst_w,
+        dst_h
+    )
+
+    // Top-left pixel (0,0) is pure black -> Y=16, U=128, V=128
+    assert out[0] == 16u8
+    assert out[(dst_w * dst_h).to_u64()] == 128u8
+    assert out[(dst_w * dst_h).to_u64() + 1u64] == 128u8
+    // Every byte should have been overwritten (no 0x55 sentinel left untouched in Y plane for non-matching pixels)
+    assert out[1] != 0x55u8 || out[2] != 0x55u8
+}
+
+test "bgra_to_nv12_scale upscales 2x2 to 4x4 with quadrant color mapping" {
+    let src_w = 2i32
+    let src_h = 2i32
+    let src = Vec.filled<u8>(16u64, 0u8)
+    // (0,0) = black, (1,0) = white, (0,1) = red, (1,1) = blue
+    src[0] = 0u8
+    src[1] = 0u8
+    src[2] = 0u8
+    src[3] = 255u8
+
+    src[4] = 255u8
+    src[5] = 255u8
+    src[6] = 255u8
+    src[7] = 255u8
+
+    src[8] = 0u8
+    src[9] = 0u8
+    src[10] = 255u8
+    src[11] = 255u8
+
+    src[12] = 255u8
+    src[13] = 0u8
+    src[14] = 0u8
+    src[15] = 255u8
+
+    let dst_w = 4i32
+    let dst_h = 4i32
+    let dst_size = 24u64
+    let out = Vec.filled<u8>(dst_size, 0u8)
+    bgra_to_nv12_scale(
+        src.view_of(),
+        src_w,
+        src_h,
+        8i32,
+        mut out.items.slice_mut(0u64, dst_size),
+        dst_w,
+        dst_h
+    )
+
+    // Row 0: black, black, white, white
+    assert out[0] == 16u8 && out[1] == 16u8 && out[2] == 235u8 && out[3] == 235u8
+    // Row 2: red, red, blue, blue
+    assert out[8] == 82u8 && out[9] == 82u8 && out[10] == 41u8 && out[11] == 41u8
+    // UV row 0: (0,0) black (128,128), (1,0) white (128,128)
+    assert out[16] == 128u8 && out[17] == 128u8 && out[18] == 128u8 && out[19] == 128u8
+    // UV row 1: (0,1) red (90,240), (1,1) blue (240,110)
+    assert out[20] == 90u8 && out[21] == 240u8 && out[22] == 240u8 && out[23] == 110u8
+}
+
+test "bgra_to_nv12_scale handles odd source dimensions safely" {
+    let src = make_solid_bgra(3i32, 3i32, 0u8, 255u8, 0u8, 255u8)
+    let out = Vec.filled<u8>(6u64, 0u8)
+    bgra_to_nv12_scale(src.view_of(), 3i32, 3i32, 12i32, mut out.items.slice_mut(0u64, 6u64), 2i32, 2i32)
+    for i in 0u64..4u64 { assert out[i] == 144u8 }
+    assert out[4] == 54u8 && out[5] == 34u8
+
+    let src53 = make_solid_bgra(5i32, 3i32, 255u8, 0u8, 0u8, 255u8)
+    let out42 = Vec.filled<u8>(12u64, 0u8)
+    bgra_to_nv12_scale(src53.view_of(), 5i32, 3i32, 20i32, mut out42.items.slice_mut(0u64, 12u64), 4i32, 2i32)
+    for i in 0u64..8u64 { assert out42[i] == 41u8 }
+    assert out42[8] == 240u8 && out42[9] == 110u8
+    assert out42[10] == 240u8 && out42[11] == 110u8
+}
+
+test "bgra_to_nv12_scale rejects zero negative odd overflow pitch and short buffers" {
+    let src = make_solid_bgra(4i32, 4i32, 255u8, 255u8, 255u8, 255u8)
+    let sentinel: u8 = 0xCCu8
+    let out = Vec.filled<u8>(24u64, sentinel)
+
+    // Zero / negative source dimensions
+    bgra_to_nv12_scale(src.view_of(), 0i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 2i32)
+    bgra_to_nv12_scale(src.view_of(), 4i32, -2i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 2i32)
+    // Odd / undersized / oversized dst dimensions
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 3i32, 2i32)
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 3i32)
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 1i32, 2i32)
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 24u64), 16386i32, 2i32)
+    // Src overflow / > VIDEO_MAX_DIM
+    bgra_to_nv12_scale(src.view_of(), 16386i32, 4i32, 65544i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 2i32)
+    // Pitch < src_w * 4
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 12i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 2i32)
+    // Insufficient source buffer
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 32i32, mut out.items.slice_mut(0u64, 24u64), 2i32, 2i32)
+    // Insufficient destination buffer (needs 24 for 4x4, give 23)
+    bgra_to_nv12_scale(src.view_of(), 4i32, 4i32, 16i32, mut out.items.slice_mut(0u64, 23u64), 4i32, 4i32)
+
+    for i in 0u64..24u64 {
+        assert out[i] == sentinel
+    }
+}
+
+// ---- 2. Pure-Blood float32 -> i16 Stereo PCM Kernel ----
+
+test "float32_to_i16_stereo clamping NaN Inf interleaving mono and 6ch" {
+    let src2 = Vec.new<u8>()
+    push_u32_le(mut src2, (0.0f32).to_bits())
+    push_u32_le(mut src2, (0.5f32).to_bits())
+    push_u32_le(mut src2, (-0.5f32).to_bits())
+    push_u32_le(mut src2, (1.5f32).to_bits())
+    push_u32_le(mut src2, (-1.5f32).to_bits())
+    push_u32_le(mut src2, (1.0f32).to_bits())
+
+    let dst2 = Vec.filled<i16>(6u64, 0i16)
+    let n2 = float32_to_i16_stereo(src2.view_of(), 3i32, 2i32, mut dst2.items.slice_mut(0u64, 6u64))
+    assert n2 == 6i32
+    assert dst2[0] == 0i16
+    assert dst2[1] == 16383i16
+    assert dst2[2] == -16383i16
+    assert dst2[3] == 32767i16
+    assert dst2[4] == -32767i16
+    assert dst2[5] == 32767i16
+
+    // Mono duplicates single sample to both L and R
+    let src1 = Vec.new<u8>()
+    push_u32_le(mut src1, (0.25f32).to_bits())
+    push_u32_le(mut src1, (-1.0f32).to_bits())
+    let dst1 = Vec.filled<i16>(4u64, 0i16)
+    let n1 = float32_to_i16_stereo(src1.view_of(), 2i32, 1i32, mut dst1.items.slice_mut(0u64, 4u64))
+    assert n1 == 4i32
+    assert dst1[0] == 8191i16 && dst1[1] == 8191i16
+    assert dst1[2] == -32767i16 && dst1[3] == -32767i16
+
+    // 6-channel 5.1 extracts front L/R
+    let src6 = Vec.new<u8>()
+    push_u32_le(mut src6, (0.25f32).to_bits())
+    push_u32_le(mut src6, (-0.25f32).to_bits())
+    push_u32_le(mut src6, (0.9f32).to_bits())
+    push_u32_le(mut src6, (0.8f32).to_bits())
+    push_u32_le(mut src6, (0.7f32).to_bits())
+    push_u32_le(mut src6, (0.6f32).to_bits())
+    let dst6 = Vec.filled<i16>(2u64, 0i16)
+    let n6 = float32_to_i16_stereo(src6.view_of(), 1i32, 6i32, mut dst6.items.slice_mut(0u64, 2u64))
+    assert n6 == 2i32
+    assert dst6[0] == 8191i16 && dst6[1] == -8191i16
+
+    // NaN, +Inf, -Inf, -NaN
+    let src_spec = Vec.new<u8>()
+    push_u32_le(mut src_spec, 0x7FC00000u32) // quiet NaN
+    push_u32_le(mut src_spec, 0x7F800000u32) // +Inf
+    push_u32_le(mut src_spec, 0xFF800000u32) // -Inf
+    push_u32_le(mut src_spec, 0xFFC00001u32) // -NaN
+    let dst_spec = Vec.filled<i16>(4u64, 99i16)
+    let n_spec = float32_to_i16_stereo(src_spec.view_of(), 2i32, 2i32, mut dst_spec.items.slice_mut(0u64, 4u64))
+    assert n_spec == 4i32
+    assert dst_spec[0] == 0i16
+    assert dst_spec[1] == 32767i16
+    assert dst_spec[2] == -32767i16
+    assert dst_spec[3] == 0i16
+}
+
+test "float32_to_i16_stereo zero frames zero channels and buffer bounds" {
+    let src = Vec.new<u8>()
+    push_u32_le(mut src, (0.5f32).to_bits())
+    push_u32_le(mut src, (-0.5f32).to_bits())
+    push_u32_le(mut src, (0.25f32).to_bits())
+    push_u32_le(mut src, (-0.25f32).to_bits())
+
+    let dst = Vec.filled<i16>(4u64, 77i16)
+    assert float32_to_i16_stereo(src.view_of(), 0i32, 2i32, mut dst.items.slice_mut(0u64, 4u64)) == 0i32
+    assert float32_to_i16_stereo(src.view_of(), -1i32, 2i32, mut dst.items.slice_mut(0u64, 4u64)) == 0i32
+    assert float32_to_i16_stereo(src.view_of(), 2i32, 0i32, mut dst.items.slice_mut(0u64, 4u64)) == 0i32
+    assert float32_to_i16_stereo(src.view_of(), 2i32, -2i32, mut dst.items.slice_mut(0u64, 4u64)) == 0i32
+    assert float32_to_i16_stereo(src.view_of(), 2i32, 2i32, mut dst.items.slice_mut(0u64, 0u64)) == 0i32
+    assert float32_to_i16_stereo(src.view_of(), 2i32, 2i32, mut dst.items.slice_mut(0u64, 1u64)) == 0i32
+    assert dst[0] == 77i16
+
+    // Source shorter than requested frames -> clamps to available src frames
+    let n_short = float32_to_i16_stereo(src.view_of(), 100i32, 2i32, mut dst.items.slice_mut(0u64, 4u64))
+    assert n_short == 4i32
+    assert dst[0] == 16383i16 && dst[1] == -16383i16
+
+    // Destination shorter than requested frames -> clamps to dst capacity (1 frame = 2 samples)
+    let dst_one = Vec.filled<i16>(2u64, 0i16)
+    let n_dst = float32_to_i16_stereo(src.view_of(), 2i32, 2i32, mut dst_one.items.slice_mut(0u64, 2u64))
+    assert n_dst == 2i32
+    assert dst_one[0] == 16383i16 && dst_one[1] == -16383i16
+}
+
+// ---- 3. Video Parameter Normalization & Mode Formatting ----
+
+test "normalize_video_params rounds odd dims clamps min max and applies defaults" {
+    assert VIDEO_MIN_DIM == 2i32
+    assert VIDEO_MAX_DIM == 16384i32
+    assert VIDEO_DEFAULT_FPS == 60i32
+    assert VIDEO_DEFAULT_BITRATE_BPS == 8000000i32
+
+    // Min clamp before even rounding
+    let (w0, h0, f0, b0) = normalize_video_params(1i32, 1i32, 0i32, 0i32)
+    assert w0 == 2i32 && h0 == 2i32 && f0 == 60i32 && b0 == 8000000i32
+
+    let (w1, h1, f1, b1) = normalize_video_params(-100i32, 0i32, -5i32, -1i32)
+    assert w1 == 2i32 && h1 == 2i32 && f1 == 60i32 && b1 == 8000000i32
+
+    // Odd -> even round-down
+    let (w2, h2, f2, b2) = normalize_video_params(1919i32, 1079i32, 120i32, 12000000i32)
+    assert w2 == 1918i32 && h2 == 1078i32 && f2 == 120i32 && b2 == 12000000i32
+
+    // Max clamp
+    let (w3, h3, f3, b3) = normalize_video_params(16385i32, 32768i32, 30i32, 4000000i32)
+    assert w3 == 16384i32 && h3 == 16384i32 && f3 == 30i32 && b3 == 4000000i32
+}
+
+test "format_video_mode covers all HW SW DXGI GPU-VP DoNotWait and GDI flag combinations" {
+    assert format_video_mode(true, true, true, 1920i32, 1080i32, 60i32) == "NVENC H.264 MFT + DXGI GPU-Direct (1920x1080@60)"
+    assert format_video_mode(true, true, false, 1280i32, 720i32, 30i32) == "NVENC H.264 MFT + DXGI DoNotWait (1280x720@30)"
+    assert format_video_mode(true, false, true, 1920i32, 1080i32, 60i32) == "NVENC H.264 MFT + GDI Fallback (1920x1080@60)"
+    assert format_video_mode(true, false, false, 1920i32, 1080i32, 60i32) == "NVENC H.264 MFT + GDI Fallback (1920x1080@60)"
+    assert format_video_mode(false, true, true, 1920i32, 1080i32, 60i32) == "SW H.264 MFT + DXGI GPU-Direct (1920x1080@60)"
+    assert format_video_mode(false, true, false, 1919i32, 1079i32, 0i32) == "SW H.264 MFT + DXGI DoNotWait (1918x1078@60)"
+    assert format_video_mode(false, false, false, 1i32, 1i32, 0i32) == "SW H.264 MFT + GDI Fallback (2x2@60)"
+}
+
+// ---- 4. Win64 COM / ABI Struct Layout & Verified GUID Tests ----
+
+test "MediaVariant MediaGuid and MediaMftRegisterTypeInfo exact Win64 ABI sizes" {
+    assert std.mem.size_of<MediaVariant>() == 24u64
+    assert std.mem.align_of<MediaVariant>() == 8u64
+    assert std.mem.size_of<MediaGuid>() == 16u64
+    assert std.mem.size_of<MediaMftRegisterTypeInfo>() == 32u64
+
+    let vu = media_variant_u32(0x12345678u32)
+    assert vu.vt == 19u16
+    assert vu.r1 == 0u16 && vu.r2 == 0u16 && vu.r3 == 0u16
+    assert vu.val == 0x12345678u64
+    assert vu.pad == 0u64
+
+    let vt = media_variant_bool(true)
+    assert vt.vt == 11u16
+    assert vt.r1 == 0u16 && vt.r2 == 0u16 && vt.r3 == 0u16
+    assert vt.val == 0xFFFFu64
+    assert vt.pad == 0u64
+
+    let vf = media_variant_bool(false)
+    assert vf.vt == 11u16
+    assert vf.val == 0u64
+    assert vf.pad == 0u64
+}
+
+test "verified DXGI D3D11 MF and CodecAPI GUID byte values and vtable slots" {
+    assert guid_eq(
+        iid_idxgi_factory1(),
+        media_guid(0x770aae78u32, 0xf26fu16, 0x4dbau16, 0xa8u8, 0x29u8, 0x25u8, 0x3cu8, 0x83u8, 0xd1u8, 0xb3u8, 0x87u8)
+    )
+    assert guid_eq(
+        iid_id3d11_texture2d(),
+        media_guid(0x6f15aaf2u32, 0xd208u16, 0x4e89u16, 0x9au8, 0xb4u8, 0x48u8, 0x95u8, 0x35u8, 0xd3u8, 0x4fu8, 0x9cu8)
+    )
+    assert guid_eq(
+        iid_icodec_api(),
+        media_guid(0x901db4c7u32, 0x31ceu16, 0x41a2u16, 0x85u8, 0xdcu8, 0x8fu8, 0xa0u8, 0xbfu8, 0x41u8, 0xb8u8, 0xdau8)
+    )
+    assert guid_eq(
+        iid_imf_transform(),
+        media_guid(0xbf94c121u32, 0x5b05u16, 0x4e6fu16, 0x80u8, 0x00u8, 0xbau8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4du8)
+    )
+    assert guid_eq(
+        mf_media_type_video(),
+        media_guid(0x73646976u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+    )
+    assert guid_eq(
+        mf_video_format_h264(),
+        media_guid(0x34363248u32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+    )
+    assert guid_eq(
+        mf_video_format_nv12(),
+        media_guid(0x3231564Eu32, 0x0000u16, 0x0010u16, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8)
+    )
+    assert guid_eq(
+        mft_category_video_encoder(),
+        media_guid(0xf79eac7du32, 0xe545u16, 0x4387u16, 0xbdu8, 0xeeu8, 0xd6u8, 0x47u8, 0xd7u8, 0xbdu8, 0xe4u8, 0x2au8)
+    )
+    assert guid_eq(
+        codecapi_avenc_common_low_latency(),
+        media_guid(0x9d3ecd55u32, 0x89e8u16, 0x490au16, 0x97u8, 0x0au8, 0x0cu8, 0x95u8, 0x48u8, 0xd5u8, 0xa5u8, 0x6eu8)
+    )
+    assert guid_eq(
+        codecapi_avenc_common_rate_control_mode(),
+        media_guid(0x1c0608e9u32, 0x370cu16, 0x4710u16, 0x8au8, 0x58u8, 0xcbu8, 0x61u8, 0x81u8, 0xc4u8, 0x24u8, 0x23u8)
+    )
+
+    // Key vtable slots (Windows SDK 10.0.26100.0)
+    assert VTBL_IUNKNOWN_QUERY_INTERFACE == 0u64
+    assert VTBL_IUNKNOWN_ADD_REF == 1u64
+    assert VTBL_IUNKNOWN_RELEASE == 2u64
+    assert VTBL_IDXGIOUTPUT1_DUPLICATE_OUTPUT == 22u64
+    assert VTBL_IDXGIOUTPUTDUPL_ACQUIRE_FRAME == 8u64
+    assert VTBL_IDXGIOUTPUTDUPL_RELEASE_FRAME == 14u64
+    assert VTBL_ID3D11DEVICE_CREATE_TEXTURE2D == 5u64
+    assert VTBL_IMFEVENTGEN_GET_EVENT == 3u64
+    assert VTBL_IMFSINKWRITER_FINALIZE == 11u64
+    assert VTBL_ICODECAPI_SET_VALUE == 7u64
+
+    // Null-safety of core COM helpers
+    provide { std.Unsafe } {
+        provide { MediaComVtbl } {
+            assert vtbl_slot(0u64, 0u64) == 0u64
+            com_release(0u64)
+            assert com_query_interface(0u64, iid_idxgi_factory1()) == 0u64
+        }
+    }
+}
+
+// ---- 5. DXGI Pure Validation & Empty State Helpers ----
+
+test "dxgi_validate_dims and dxgi_validate_even_dims enforce bounds and parity" {
+    assert dxgi_validate_dims(2i32, 2i32)
+    assert dxgi_validate_dims(1920i32, 1080i32)
+    assert dxgi_validate_dims(16384i32, 16384i32)
+    assert !dxgi_validate_dims(1i32, 2i32)
+    assert !dxgi_validate_dims(2i32, 1i32)
+    assert !dxgi_validate_dims(0i32, 0i32)
+    assert !dxgi_validate_dims(-1920i32, 1080i32)
+    assert !dxgi_validate_dims(16385i32, 1080i32)
+    assert !dxgi_validate_dims(1920i32, 16385i32)
+
+    assert dxgi_validate_even_dims(2i32, 2i32)
+    assert dxgi_validate_even_dims(1920i32, 1080i32)
+    assert dxgi_validate_even_dims(16384i32, 16384i32)
+    assert !dxgi_validate_even_dims(3i32, 2i32)
+    assert !dxgi_validate_even_dims(2i32, 3i32)
+    assert !dxgi_validate_even_dims(16383i32, 16384i32)
+    assert !dxgi_validate_even_dims(16385i32, 16384i32)
+}
+
+test "dxgi_nv12_size and dxgi_bgra_size compute exact i64 sizes and reject invalid dims" {
+    assert dxgi_nv12_size(2i32, 2i32) == 6i64
+    assert dxgi_nv12_size(1920i32, 1080i32) == 3110400i64
+    assert dxgi_nv12_size(3840i32, 2160i32) == 12441600i64
+    assert dxgi_nv12_size(16384i32, 16384i32) == 402653184i64
+    assert dxgi_nv12_size(3i32, 4i32) == 0i64
+    assert dxgi_nv12_size(0i32, 1080i32) == 0i64
+    assert dxgi_nv12_size(16386i32, 16386i32) == 0i64
+    assert dxgi_nv12_size(2147483647i32, 2147483647i32) == 0i64
+
+    assert dxgi_bgra_size(2i32, 2i32) == 16i64
+    assert dxgi_bgra_size(1920i32, 1080i32) == 8294400i64
+    assert dxgi_bgra_size(3840i32, 2160i32) == 33177600i64
+    assert dxgi_bgra_size(16384i32, 16384i32) == 1073741824i64
+    assert dxgi_bgra_size(1i32, 1080i32) == 0i64
+    assert dxgi_bgra_size(-1i32, 1080i32) == 0i64
+    assert dxgi_bgra_size(16385i32, 1080i32) == 0i64
+    assert dxgi_bgra_size(2147483647i32, 2147483647i32) == 0i64
+}
+
+test "dxgi empty state constructors zero all pointers and dimensions" {
+    let ds = dxgi_dup_empty()
+    assert ds.dev == 0u64 && ds.ctx == 0u64 && ds.dupl == 0u64
+    assert ds.src_w == 0i32 && ds.src_h == 0i32 && ds.dupl_ok == 0i32 && ds.last_hr == 0i32
+
+    let vp = dxgi_vp_empty()
+    assert vp.vdev == 0u64 && vp.vctx == 0u64 && vp.vpenum == 0u64 && vp.vp == 0u64
+    assert vp.bgra_in == 0u64 && vp.vpiv == 0u64
+    assert vp.nv12_pool0 == 0u64 && vp.nv12_pool1 == 0u64 && vp.nv12_pool2 == 0u64
+    assert vp.vpov0 == 0u64 && vp.vpov1 == 0u64 && vp.vpov2 == 0u64
+    assert vp.src_w == 0i32 && vp.src_h == 0i32 && vp.dst_w == 0i32 && vp.dst_h == 0i32
+
+    let sf = dxgi_staging_empty()
+    assert sf.stage0 == 0u64 && sf.stage1 == 0u64 && sf.stage2 == 0u64
+    assert sf.valid0 == 0i32 && sf.valid1 == 0i32 && sf.valid2 == 0i32
+    assert sf.stage_w == 0i32 && sf.stage_h == 0i32
+    assert sf.nv12_buf == 0u64 && sf.nv12_size == 0i64 && sf.has_nv12 == 0i32
+}
+
+test "media foundation event and error constants match SDK contract" {
+    assert MF_EVENT_FLAG_NO_WAIT == 1u32
+    assert MF_E_NO_EVENTS_AVAILABLE == -1072875840i32
+    assert MF_ERR_BUFFER_TOO_SMALL == -2i32
+    assert MF_ERR_LOCK_FAILED == -3i32
+}
+
+// ---- 6. Safe Read-Only COM / DXGI / MF Runtime Probes ----
+
+test "read-only probe CreateDXGIFactory1 succeeds and releases cleanly" {
+    provide { std.Unsafe } {
+        provide { MediaComVtbl, MediaWinApi } {
+            let factory: u64 = 0u64
+            let hr = MediaWinApi.create_dxgi_factory1(iid_idxgi_factory1(), mut factory)
+            assert hr >= 0i32
+            assert factory != 0u64
+            com_release(factory)
+        }
+    }
+}
+
+test "read-only probe MFStartup and MFShutdown pair cleanly" {
+    provide { MediaWinApi } {
+        let co_hr = MediaWinApi.co_initialize_ex(0u64, 0x0u32)
+        let did_co = co_hr >= 0i32
+        let mf_version: u32 = 0x00020070u32
+        let hr_up = MediaWinApi.mf_startup(mf_version, 0u32)
+        assert hr_up >= 0i32
+        let hr_down = MediaWinApi.mf_shutdown()
+        assert hr_down >= 0i32
+        if did_co {
+            MediaWinApi.co_uninitialize()
+        }
+    }
+}

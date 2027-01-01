@@ -1,0 +1,15 @@
+Workspace {
+    toolchain: "0.0.26",
+    members: [
+        "vendor/blood-win-kits/blood-win-com",
+        "vendor/blood-win-kits/blood-win-ui-http",
+        "vendor/blood-win-kits/blood-win-dxgi-mf",
+        "vendor/blood-win-kits/blood-png",
+        "vendor/blood-win-kits/blood-win-coreaudio",
+        "vendor/blood-win-kits/blood-win-sapi",
+        "vendor/blood-win-kits/blood-win-dpapi-acl",
+        "vendor/blood-win-kits/blood-win-sysutils",
+        "vendor/blood-win-kits/blood-win-pe-builder",
+        "vendor/blood-win-kits/blood-win-installer-kit",
+    ],
+}

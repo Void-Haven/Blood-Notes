@@ -1,0 +1,170 @@
+/// Real unit and live Win64 behavioral tests for `blood_win_com`.
+namespace blood_win_com
+
+test "guid layout roundtrip equality and formatting" {
+    assert(std.mem.size_of<Guid>() == 16u64)
+
+    let z = guid_zero()
+    assert(guid_is_zero(z))
+
+    let iu = iid_iunknown()
+    assert(!guid_is_zero(iu))
+    assert(guid_eq(iu, iu))
+    assert(!guid_eq(iu, z))
+    assert(guid_to_string(iu) == "00000000-0000-0000-c000-000000000046")
+
+    let ic = iid_iclosable()
+    assert(guid_to_string(ic) == "30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+
+    let raw = guid_to_bytes(ic)
+    let rt = guid_from_bytes(raw)
+    assert(guid_eq(ic, rt))
+
+    let ia = iid_iagile_object()
+    assert(guid_to_string(ia) == "94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90")
+
+    let ai = iid_iasync_info()
+    assert(guid_to_string(ai) == "00000036-0000-0000-c000-000000000046")
+}
+
+test "hresult constants and helpers" {
+    assert(succeeded(S_OK))
+    assert(succeeded(S_FALSE))
+    assert(!succeeded(E_FAIL))
+    assert(failed(E_FAIL))
+    assert(failed(E_NOINTERFACE))
+    assert(failed(E_POINTER))
+    assert(failed(RPC_E_CHANGED_MODE))
+    assert(failed(CO_E_NOTINITIALIZED))
+
+    assert(hr_facility(E_INVALIDARG) == 7u32)
+    assert(hr_code(E_INVALIDARG) == 0x0057u32)
+    assert(hr_facility(E_ACCESSDENIED) == 7u32)
+    assert(hr_code(E_ACCESSDENIED) == 0x0005u32)
+}
+
+test "variant and propvariant 24-byte layout and live clear" {
+    assert(std.mem.size_of<Variant>() == 24u64)
+    assert(std.mem.size_of<PropVariant>() == 24u64)
+    assert(VARIANT_TRUE == -1i16)
+    assert(VARIANT_FALSE == 0i16)
+
+    let v_i4 = variant_i4(-42i32)
+    assert(variant_get_vt(v_i4) == VT_I4)
+    assert(variant_get_i4(v_i4) == -42i32)
+
+    let v_ui4 = variant_ui4(123456u32)
+    assert(variant_get_vt(v_ui4) == VT_UI4)
+    assert(variant_get_ui4(v_ui4) == 123456u32)
+
+    let v_t = variant_bool(true)
+    assert(variant_get_vt(v_t) == VT_BOOL)
+    assert(variant_get_bool(v_t))
+
+    let v_f = variant_bool(false)
+    assert(!variant_get_bool(v_f))
+
+    let pv_i4 = prop_variant_i4(99i32)
+    assert(prop_variant_get_vt(pv_i4) == VT_I4)
+    assert(prop_variant_get_i4(pv_i4) == 99i32)
+
+    let pv_b = prop_variant_bool(true)
+    assert(prop_variant_get_bool(pv_b))
+
+    provide { VariantApi } {
+        let v = variant_i4(7i32)
+        let hr_v = variant_clear(mut v)
+        assert(hr_v == S_OK)
+        assert(variant_get_vt(v) == VT_EMPTY)
+
+        let pv = prop_variant_ui4(11u32)
+        let hr_pv = prop_variant_clear(mut pv)
+        assert(hr_pv == S_OK)
+        assert(prop_variant_get_vt(pv) == VT_EMPTY)
+    }
+}
+
+test "utf8 utf16le surrogate pairs and live bstr roundtrip" {
+    let ascii = "blood-win-com"
+    let u_ascii = utf8_to_utf16(ascii)
+    assert(u_ascii.len() == 13u64)
+    assert(utf16_to_utf8(u_ascii.view_of()) == ascii)
+
+    let bmp = "café"
+    let u_bmp = utf8_to_utf16(bmp)
+    assert(u_bmp.len() == 4u64)
+    assert(utf16_to_utf8(u_bmp.view_of()) == bmp)
+
+    let astral = "a🚀z"
+    let u_astral = utf8_to_utf16(astral)
+    assert(u_astral.len() == 4u64)
+    assert(utf16_to_utf8(u_astral.view_of()) == astral)
+
+    provide { std.Unsafe } {
+        provide { BstrApi } {
+            let b = bstr_alloc(astral)
+            assert(b != 0u64)
+            assert(bstr_len(b) == 4u32)
+            assert(bstr_to_str(b) == astral)
+            bstr_free(b)
+
+            let b_empty = bstr_alloc("")
+            assert(bstr_len(b_empty) == 0u32)
+            assert(bstr_to_str(b_empty) == "")
+            bstr_free(b_empty)
+        }
+    }
+}
+
+test "live winrt hstring roundtrip" {
+    provide { std.Unsafe } {
+        provide { WinRtApi } {
+            let sample = "Windows.Foundation.Uri🚀"
+            let hs = hstring_create(sample)
+            assert(hs != 0u64)
+            assert(hstring_to_str(hs) == sample)
+            let hr = hstring_delete(hs)
+            assert(hr == S_OK)
+        }
+    }
+}
+
+test "live coinitializeex and couninitialize lifecycle" {
+    provide { ComApi } {
+        let hr = com_init_mta()
+        assert(hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE)
+        if succeeded(hr) {
+            com_uninit()
+        }
+    }
+}
+
+test "live com callback refcount signal wait and cleanup" {
+    assert(std.mem.size_of<ComCallbackBase>() == 48u64)
+
+    provide { std.Unsafe } {
+        provide { CallbackApi } {
+            let cb = com_callback_alloc(0u64, 0u64, 0u64, 0u64, 42u64)
+            assert(cb != 0u64)
+            assert(com_callback_refcount(cb) == 1u32)
+            assert(!com_callback_is_invoked(cb))
+
+            let rc2 = com_callback_add_ref(cb)
+            assert(rc2 == 2u32)
+            assert(com_callback_refcount(cb) == 2u32)
+
+            let rc1 = com_callback_release(cb)
+            assert(rc1 == 1u32)
+            assert(com_callback_event_handle(cb) != 0u64)
+
+            assert(com_callback_signal(cb, S_OK))
+            let wr = com_callback_wait(cb, 100u32)
+            assert(wr == 0u32)
+            assert(com_callback_is_invoked(cb))
+            assert(com_callback_status(cb) == S_OK)
+
+            let rc0 = com_callback_release(cb)
+            assert(rc0 == 0u32)
+        }
+    }
+}

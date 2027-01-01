@@ -1,0 +1,154 @@
+namespace blood_win_installer_kit
+
+pub struct UninstallEntry {
+    pub key_name: str
+    pub display_name: str
+    pub display_version: str
+    pub publisher: str
+    pub install_location: str
+    pub display_icon: str
+    pub uninstall_string: str
+    pub estimated_size_kb: u32
+    pub no_modify: bool
+    pub no_repair: bool
+}
+
+pub fn is_valid_registry_key_segment(seg: str) -> bool {
+    let b = std.bytes.of_str(seg)
+    if b.len() == 0 { return false }
+    if seg == "." || seg == ".." { return false }
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch < 0x20u8 || ch == 0x5Cu8 || ch == 0x2Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn uninstall_subkey_path(key_name: str) -> Option<str> {
+    if !is_valid_registry_key_segment(key_name) {
+        return .None
+    }
+    .Some("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${key_name}")
+}
+
+pub fn compute_estimated_size_kb(total_bytes: u64) -> u32 {
+    if total_bytes == 0u64 {
+        return 0u32
+    }
+    let kb = (total_bytes + 1023u64) / 1024u64
+    if kb > 0xFFFFFFFFu64 {
+        0xFFFFFFFFu32
+    } else {
+        kb.to_u32()
+    }
+}
+
+priv fn reg_set_sz_w(hk: u64, name: str, val: str) -> i32 needs { WinInstallerApi } {
+    let name_w = utf8_to_utf16_vec(name)
+    let val_w = utf8_to_utf16_vec(val)
+    let data = utf16_vec_to_le_bytes(val_w.view_of())
+    defer {
+        keep(name_w)
+        keep(val_w)
+        keep(data)
+    }
+    WinInstallerApi.RegSetValueExW(
+        hk,
+        name_w.view_of(),
+        0u32,
+        REG_SZ,
+        data.view_of(),
+        data.len().to_u32(),
+    )
+}
+
+priv fn reg_set_dword_w(hk: u64, name: str, val: u32) -> i32 needs { WinInstallerApi } {
+    let name_w = utf8_to_utf16_vec(name)
+    let data = u32_le_bytes(val)
+    defer {
+        keep(name_w)
+        keep(data)
+    }
+    WinInstallerApi.RegSetValueExW(
+        hk,
+        name_w.view_of(),
+        0u32,
+        REG_DWORD,
+        data.view_of(),
+        4u32,
+    )
+}
+
+pub fn register_uninstall_entry(entry: UninstallEntry) -> Vec<str> needs { WinInstallerApi } {
+    let warnings = Vec.new<str>()
+    let subkey = match uninstall_subkey_path(entry.key_name) {
+        .Some(p) => p,
+        .None => {
+            warnings.push("Invalid uninstall registry key segment.")
+            return warnings
+        },
+    }
+    let subkey_w = utf8_to_utf16_vec(subkey)
+    defer keep(subkey_w)
+    let hk: u64 = 0u64
+    let rc = WinInstallerApi.RegCreateKeyExW(
+        HKEY_CURRENT_USER_U64,
+        subkey_w.view_of(),
+        0u32,
+        0u64,
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        0u64,
+        mut hk,
+        0u64,
+    )
+    if rc != ERROR_SUCCESS || hk == 0u64 {
+        warnings.push("Failed to create uninstall registry key (error ${rc}).")
+        return warnings
+    }
+    if !entry.display_name.is_empty() && reg_set_sz_w(hk, "DisplayName", entry.display_name) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value DisplayName.")
+    }
+    if !entry.display_version.is_empty() && reg_set_sz_w(hk, "DisplayVersion", entry.display_version) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value DisplayVersion.")
+    }
+    if !entry.publisher.is_empty() && reg_set_sz_w(hk, "Publisher", entry.publisher) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value Publisher.")
+    }
+    if !entry.install_location.is_empty() && reg_set_sz_w(hk, "InstallLocation", entry.install_location) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value InstallLocation.")
+    }
+    if !entry.display_icon.is_empty() && reg_set_sz_w(hk, "DisplayIcon", entry.display_icon) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value DisplayIcon.")
+    }
+    if !entry.uninstall_string.is_empty() && reg_set_sz_w(hk, "UninstallString", entry.uninstall_string) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value UninstallString.")
+    }
+    if entry.no_modify && reg_set_dword_w(hk, "NoModify", 1u32) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value NoModify.")
+    }
+    if entry.no_repair && reg_set_dword_w(hk, "NoRepair", 1u32) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value NoRepair.")
+    }
+    if entry.estimated_size_kb > 0u32 && reg_set_dword_w(hk, "EstimatedSize", entry.estimated_size_kb) != ERROR_SUCCESS {
+        warnings.push("Failed to write registry value EstimatedSize.")
+    }
+    let _ = WinInstallerApi.RegCloseKey(hk)
+    warnings
+}
+
+pub fn remove_uninstall_entry(key_name: str) -> Option<str> needs { WinInstallerApi } {
+    let subkey = match uninstall_subkey_path(key_name) {
+        .Some(p) => p,
+        .None => return .Some("Invalid uninstall registry key segment."),
+    }
+    let subkey_w = utf8_to_utf16_vec(subkey)
+    defer keep(subkey_w)
+    let rc = WinInstallerApi.RegDeleteTreeW(HKEY_CURRENT_USER_U64, subkey_w.view_of())
+    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+        return .Some("Failed to remove uninstall registry key (error ${rc}).")
+    }
+    .None
+}

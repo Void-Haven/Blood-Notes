@@ -1,0 +1,480 @@
+namespace blood_win_pe_builder.loc
+
+pub const MAX_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct PkgLoc {
+    pub name: str
+    pub blood_files: u64
+    pub blood_lines: u64
+    pub c_files: u64
+    pub c_lines: u64
+    pub other_files: u64
+    pub other_lines: u64
+}
+
+priv struct WalkDir {
+    abs_path: str
+    rel_prefix: str
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let xf = std.bytes.of_str(suffix)
+    if xf.len() > sb.len() { return false }
+    let off = sb.len() - xf.len()
+    for i in 0..xf.len() {
+        if ascii_lower_byte(sb[off + i]) != ascii_lower_byte(xf[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_bytes_utf8(bytes: [u8], start: u64, end: u64) -> str {
+    let out = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn trim_trailing_sep(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let n = b.len()
+    while n > 0u64 && (b[n - 1u64] == 0x5Cu8 || b[n - 1u64] == 0x2Fu8) {
+        n = n - 1u64
+    }
+    if n == b.len() {
+        return p.clone()
+    }
+    slice_bytes_utf8(b.view_of(), 0u64, n)
+}
+
+priv fn join_win(base: str, leaf: str) -> str {
+    let trimmed = trim_trailing_sep(base)
+    if trimmed.is_empty() {
+        return leaf.clone()
+    }
+    "${trimmed}\\${leaf}"
+}
+
+priv fn join_rel(prefix: str, leaf: str) -> str {
+    if prefix.is_empty() {
+        return leaf.clone()
+    }
+    "${prefix}/${leaf}"
+}
+
+priv fn is_skipped_dir(name: str) -> bool {
+    if eq_ascii_ci(name, ".git") ||
+        eq_ascii_ci(name, ".ops") ||
+        eq_ascii_ci(name, ".blood") ||
+        eq_ascii_ci(name, ".blood-build") ||
+        eq_ascii_ci(name, ".blood-cache") ||
+        eq_ascii_ci(name, "target") ||
+        eq_ascii_ci(name, "release") ||
+        eq_ascii_ci(name, "modules") {
+        return true
+    }
+    false
+}
+
+priv fn classify_file(name: str) -> u8 {
+    if ends_with_ascii_ci(name, ".blood") {
+        return 1u8
+    }
+    if ends_with_ascii_ci(name, ".c") ||
+        ends_with_ascii_ci(name, ".cpp") ||
+        ends_with_ascii_ci(name, ".cc") ||
+        ends_with_ascii_ci(name, ".cxx") ||
+        ends_with_ascii_ci(name, ".h") ||
+        ends_with_ascii_ci(name, ".hpp") {
+        return 2u8
+    }
+    if ends_with_ascii_ci(name, ".ps1") ||
+        ends_with_ascii_ci(name, ".bat") ||
+        ends_with_ascii_ci(name, ".cmd") ||
+        ends_with_ascii_ci(name, ".vbs") ||
+        ends_with_ascii_ci(name, ".rc") ||
+        ends_with_ascii_ci(name, ".md") ||
+        ends_with_ascii_ci(name, ".json") ||
+        ends_with_ascii_ci(name, ".toml") ||
+        ends_with_ascii_ci(name, ".yml") ||
+        ends_with_ascii_ci(name, ".yaml") ||
+        ends_with_ascii_ci(name, ".txt") ||
+        ends_with_ascii_ci(name, ".sh") ||
+        ends_with_ascii_ci(name, ".py") {
+        return 3u8
+    }
+    0u8
+}
+
+priv fn first_segment(rel: str) -> str {
+    let b = std.bytes.of_str(rel)
+    for i in 0..b.len() {
+        if b[i] == 0x2Fu8 || b[i] == 0x5Cu8 {
+            return slice_bytes_utf8(b.view_of(), 0u64, i)
+        }
+    }
+    ""
+}
+
+priv fn package_group(rel_path: str) -> str {
+    let seg = first_segment(rel_path)
+    if seg.is_empty() || eq_ascii_ci(seg, "src") {
+        return "root"
+    }
+    seg
+}
+
+priv fn count_lines(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let bytes = data.view_of()
+    let n = bytes.len()
+    if n == 0u64 {
+        return .Some(0u64)
+    }
+    let lines: u64 = 0u64
+    for i in 0..n {
+        if bytes[i] == 0x0Au8 {
+            lines = lines + 1u64
+        }
+    }
+    if bytes[n - 1u64] != 0x0Au8 {
+        lines = lines + 1u64
+    }
+    .Some(lines)
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] { return true }
+        if ab[i] > bb[i] { return false }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn sort_pkgs(mut pkgs: Vec<PkgLoc>) {
+    let n = pkgs.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1..n {
+        let j = i
+        while j > 0u64 {
+            let prev_name = pkgs[j - 1u64].name.clone()
+            let curr_name = pkgs[j].name.clone()
+            if str_less_than(curr_name, prev_name) {
+                let tmp_a = pkgs[j - 1u64].clone()
+                let tmp_b = pkgs[j].clone()
+                pkgs[j - 1u64] = tmp_b
+                pkgs[j] = tmp_a
+                j = j - 1u64
+            } else {
+                j = 0u64
+            }
+        }
+    }
+}
+
+priv fn add_file_count(mut pkgs: Vec<PkgLoc>, mut idx_map: Map<str, u64>, pkg_name: str, kind: u8, lines: u64) {
+    let idx: u64 = if idx_map.lookup(pkg_name) is .Some(existing) {
+        existing
+    } else {
+        let new_idx = pkgs.len()
+        pkgs.push(PkgLoc {
+            name: pkg_name.clone(),
+            blood_files: 0u64,
+            blood_lines: 0u64,
+            c_files: 0u64,
+            c_lines: 0u64,
+            other_files: 0u64,
+            other_lines: 0u64,
+        })
+        idx_map.insert(pkg_name.clone(), new_idx)
+        new_idx
+    }
+    let cur = pkgs[idx].clone()
+    let updated = if kind == 1u8 {
+        PkgLoc {
+            name: cur.name,
+            blood_files: cur.blood_files + 1u64,
+            blood_lines: cur.blood_lines + lines,
+            c_files: cur.c_files,
+            c_lines: cur.c_lines,
+            other_files: cur.other_files,
+            other_lines: cur.other_lines,
+        }
+    } else if kind == 2u8 {
+        PkgLoc {
+            name: cur.name,
+            blood_files: cur.blood_files,
+            blood_lines: cur.blood_lines,
+            c_files: cur.c_files + 1u64,
+            c_lines: cur.c_lines + lines,
+            other_files: cur.other_files,
+            other_lines: cur.other_lines,
+        }
+    } else {
+        PkgLoc {
+            name: cur.name,
+            blood_files: cur.blood_files,
+            blood_lines: cur.blood_lines,
+            c_files: cur.c_files,
+            c_lines: cur.c_lines,
+            other_files: cur.other_files + 1u64,
+            other_lines: cur.other_lines + lines,
+        }
+    }
+    pkgs[idx] = updated
+}
+
+pub fn scan_loc(root: str) -> Result<Vec<PkgLoc>, str> needs { std.sys.Fs } {
+    let root_norm = trim_trailing_sep(root)
+    if root_norm.is_empty() {
+        return .Err("scan_loc: root path is empty")
+    }
+    let root_exists = try {
+        std.sys.Fs.exists(root_norm)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !root_exists {
+        return .Err("scan_loc: root path does not exist: ${root_norm}")
+    }
+
+    let pkgs = Vec.new<PkgLoc>()
+    let idx_map = Map.new<str, u64>()
+    let stack = Vec.new<WalkDir>()
+    stack.push(WalkDir {
+        abs_path: root_norm.clone(),
+        rel_prefix: "",
+    })
+
+    while !stack.is_empty() {
+        let dir = try {
+            stack.pop()?
+        } catch {
+            NotFound { .. } => break
+        }
+        let entries = try {
+            std.sys.Fs.list(dir.abs_path)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0..entries.len() {
+            let e = entries[i].clone()
+            let name = e.name.clone()
+            if name.is_empty() || name == "." || name == ".." {
+                continue
+            }
+            let child_abs = join_win(dir.abs_path, name)
+            let child_rel = join_rel(dir.rel_prefix, name)
+            match e.kind {
+                .Dir => {
+                    if !is_skipped_dir(name) {
+                        stack.push(WalkDir {
+                            abs_path: child_abs,
+                            rel_prefix: child_rel,
+                        })
+                    }
+                }
+                .File => {
+                    let cls = classify_file(name)
+                    if cls != 0u8 {
+                        if count_lines(child_abs) is .Some(lines) {
+                            let grp = package_group(child_rel)
+                            add_file_count(mut pkgs, mut idx_map, grp, cls, lines)
+                        }
+                    }
+                }
+                .Symlink => ()
+                .Other => ()
+            }
+        }
+    }
+
+    sort_pkgs(mut pkgs)
+    .Ok(pkgs)
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width {
+        return s.clone()
+    }
+    "${s}${spaces(width - n)}"
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width {
+        return s.clone()
+    }
+    "${spaces(width - n)}${s}"
+}
+
+priv fn fmt_u64(v: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+priv fn fmt_pct_tenths(num: u64, denom: u64) -> str {
+    if denom == 0u64 {
+        return "0.0%"
+    }
+    let scaled = (num * 1000u64 + denom / 2u64) / denom
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    "${fmt_u64(whole)}.${fmt_u64(frac)}%"
+}
+
+priv fn fmt_row(
+    name: str,
+    name_w: u64,
+    blood_files: u64,
+    blood_lines: u64,
+    c_files: u64,
+    c_lines: u64,
+    other_files: u64,
+    other_lines: u64,
+) -> str {
+    let c0 = pad_right(name, name_w)
+    let c1 = pad_left(fmt_u64(blood_files), 8u64)
+    let c2 = pad_left(fmt_u64(blood_lines), 10u64)
+    let c3 = pad_left(fmt_u64(c_files), 8u64)
+    let c4 = pad_left(fmt_u64(c_lines), 10u64)
+    let c5 = pad_left(fmt_u64(other_files), 8u64)
+    let c6 = pad_left(fmt_u64(other_lines), 10u64)
+    "${c0}  ${c1} ${c2}  ${c3} ${c4}  ${c5} ${c6}\n"
+}
+
+priv fn repeat_dash(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push("-")
+    }
+    out
+}
+
+pub fn cmd_loc_report(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res = scan_loc(root)
+    let pkgs = match res {
+        .Ok(v) => v
+        .Err(msg) => {
+            print_err("error: ${msg}\n")
+            return 1u8
+        }
+    }
+
+    let name_w: u64 = 22u64
+    for i in 0..pkgs.len() {
+        let l = pkgs[i].name.len()
+        if l > name_w {
+            name_w = l
+        }
+    }
+
+    let h0 = pad_right("Group", name_w)
+    let h1 = pad_left("BloodF", 8u64)
+    let h2 = pad_left("BloodL", 10u64)
+    let h3 = pad_left("CF", 8u64)
+    let h4 = pad_left("CL", 10u64)
+    let h5 = pad_left("OtherF", 8u64)
+    let h6 = pad_left("OtherL", 10u64)
+    let header = "${h0}  ${h1} ${h2}  ${h3} ${h4}  ${h5} ${h6}\n"
+    let sep = "${repeat_dash(name_w + 60u64)}\n"
+
+    print_out(header)
+    print_out(sep)
+
+    let total_bf: u64 = 0u64
+    let total_bl: u64 = 0u64
+    let total_cf: u64 = 0u64
+    let total_cl: u64 = 0u64
+    let total_of: u64 = 0u64
+    let total_ol: u64 = 0u64
+
+    for i in 0..pkgs.len() {
+        let p = pkgs[i].clone()
+        print_out(fmt_row(
+            p.name,
+            name_w,
+            p.blood_files,
+            p.blood_lines,
+            p.c_files,
+            p.c_lines,
+            p.other_files,
+            p.other_lines,
+        ))
+        total_bf = total_bf + p.blood_files
+        total_bl = total_bl + p.blood_lines
+        total_cf = total_cf + p.c_files
+        total_cl = total_cl + p.c_lines
+        total_of = total_of + p.other_files
+        total_ol = total_ol + p.other_lines
+    }
+
+    print_out(sep)
+    print_out(fmt_row(
+        "TOTAL",
+        name_w,
+        total_bf,
+        total_bl,
+        total_cf,
+        total_cl,
+        total_of,
+        total_ol,
+    ))
+
+    let code_total = total_bl + total_cl
+    let all_total = code_total + total_ol
+    print_out("\n")
+    print_out("Blood vs C line share: Blood ${fmt_u64(total_bl)} (${fmt_pct_tenths(total_bl, code_total)}) vs C/C++ ${fmt_u64(total_cl)} (${fmt_pct_tenths(total_cl, code_total)}) [code total: ${fmt_u64(code_total)}]\n")
+    print_out("All counted lines: ${fmt_u64(all_total)} (Blood ${fmt_pct_tenths(total_bl, all_total)}, C/C++ ${fmt_pct_tenths(total_cl, all_total)}, Other ${fmt_pct_tenths(total_ol, all_total)})\n")
+    0u8
+}

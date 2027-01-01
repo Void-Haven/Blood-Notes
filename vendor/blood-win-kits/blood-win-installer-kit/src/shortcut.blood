@@ -1,0 +1,147 @@
+namespace blood_win_installer_kit
+
+pub struct ShortcutOptions {
+    pub lnk_path: str
+    pub target_path: str
+    pub arguments: str
+    pub working_dir: str
+    pub icon_path: str
+    pub icon_index: i32
+    pub description: str
+}
+
+pub fn create_shortcut(opts: ShortcutOptions) -> Result<(), i32> needs { WinInstallerApi, std.Unsafe } {
+    if opts.lnk_path.is_empty() || opts.target_path.is_empty() {
+        return .Err(-2147024809i32) // E_INVALIDARG
+    }
+
+    let hr_co = WinInstallerApi.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED)
+    let own_co = hr_co == S_OK || hr_co == S_FALSE
+    if !own_co && hr_co != RPC_E_CHANGED_MODE {
+        return .Err(hr_co)
+    }
+    defer {
+        if own_co {
+            WinInstallerApi.CoUninitialize()
+        }
+    }
+
+    let clsid_shell_link = GUID {
+        Data1: 0x00021401u32,
+        Data2: 0x0000u16,
+        Data3: 0x0000u16,
+        Data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+    let iid_ishell_link_w = GUID {
+        Data1: 0x000214F9u32,
+        Data2: 0x0000u16,
+        Data3: 0x0000u16,
+        Data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+    let iid_ipersist_file = GUID {
+        Data1: 0x0000010Bu32,
+        Data2: 0x0000u16,
+        Data3: 0x0000u16,
+        Data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+
+    let psl: u64 = 0u64
+    let hr_create = WinInstallerApi.CoCreateInstance(
+        clsid_shell_link,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid_ishell_link_w,
+        mut psl,
+    )
+    if hr_create < 0i32 || psl == 0u64 {
+        return .Err(if hr_create < 0i32 { hr_create } else { -1i32 })
+    }
+    defer {
+        let rel_fp = vtbl_entry(psl, 2u64)
+        let _ = WinInstallerApi.com_release(rel_fp, psl)
+    }
+
+    let target_w = utf8_to_utf16_vec(opts.target_path)
+    let args_w = utf8_to_utf16_vec(opts.arguments)
+    let work_w = utf8_to_utf16_vec(opts.working_dir)
+    let icon_w = utf8_to_utf16_vec(opts.icon_path)
+    let desc_w = utf8_to_utf16_vec(opts.description)
+    let lnk_w = utf8_to_utf16_vec(opts.lnk_path)
+    defer {
+        keep(target_w)
+        keep(args_w)
+        keep(work_w)
+        keep(icon_w)
+        keep(desc_w)
+        keep(lnk_w)
+    }
+
+    // IShellLinkW::SetPath (vtable slot 20)
+    let hr_path = WinInstallerApi.com_set_str_w(vtbl_entry(psl, 20u64), psl, target_w.view_of())
+    if hr_path < 0i32 { return .Err(hr_path) }
+
+    // IShellLinkW::SetArguments (vtable slot 11)
+    if !opts.arguments.is_empty() {
+        let hr_args = WinInstallerApi.com_set_str_w(vtbl_entry(psl, 11u64), psl, args_w.view_of())
+        if hr_args < 0i32 { return .Err(hr_args) }
+    }
+
+    // IShellLinkW::SetWorkingDirectory (vtable slot 9)
+    if !opts.working_dir.is_empty() {
+        let hr_wd = WinInstallerApi.com_set_str_w(vtbl_entry(psl, 9u64), psl, work_w.view_of())
+        if hr_wd < 0i32 { return .Err(hr_wd) }
+    }
+
+    // IShellLinkW::SetIconLocation (vtable slot 17)
+    if !opts.icon_path.is_empty() {
+        let hr_icon = WinInstallerApi.com_set_icon_location_w(
+            vtbl_entry(psl, 17u64),
+            psl,
+            icon_w.view_of(),
+            opts.icon_index,
+        )
+        if hr_icon < 0i32 { return .Err(hr_icon) }
+    }
+
+    // IShellLinkW::SetDescription (vtable slot 7)
+    if !opts.description.is_empty() {
+        let hr_desc = WinInstallerApi.com_set_str_w(vtbl_entry(psl, 7u64), psl, desc_w.view_of())
+        if hr_desc < 0i32 { return .Err(hr_desc) }
+    }
+
+    // IUnknown::QueryInterface(IID_IPersistFile) (vtable slot 0)
+    let ppf: u64 = 0u64
+    let hr_qi = WinInstallerApi.com_query_interface(vtbl_entry(psl, 0u64), psl, iid_ipersist_file, mut ppf)
+    if hr_qi < 0i32 || ppf == 0u64 {
+        return .Err(if hr_qi < 0i32 { hr_qi } else { -1i32 })
+    }
+    defer {
+        let rel_pf = vtbl_entry(ppf, 2u64)
+        let _ = WinInstallerApi.com_release(rel_pf, ppf)
+    }
+
+    // IPersistFile::Save (vtable slot 6)
+    let hr_save = WinInstallerApi.com_persist_save(vtbl_entry(ppf, 6u64), ppf, lnk_w.view_of(), 1i32)
+    if hr_save < 0i32 { return .Err(hr_save) }
+
+    .Ok(())
+}
+
+pub fn create_shortcut_w(
+    lnk: str,
+    target: str,
+    args: str,
+    work_dir: str,
+    icon_path: str,
+    desc: str,
+) -> Result<(), i32> needs { WinInstallerApi, std.Unsafe } {
+    create_shortcut(ShortcutOptions {
+        lnk_path: lnk.clone(),
+        target_path: target.clone(),
+        arguments: args.clone(),
+        working_dir: work_dir.clone(),
+        icon_path: icon_path.clone(),
+        icon_index: 0i32,
+        description: desc.clone(),
+    })
+}

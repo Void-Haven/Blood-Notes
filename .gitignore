@@ -10,3 +10,19 @@
 .ops/.*key*
 *.gh-capture.png
 *.gh-capture.mp4
+
+# Blood build, cache, and binary artifacts
+.blood_db*
+target/
+*.exe
+*.pdb
+*.dll
+*.lib
+*.obj
+*.onnx
+*.bin
+*.wav
+*.mp4
+.cache/
+spikes/**/out/
+

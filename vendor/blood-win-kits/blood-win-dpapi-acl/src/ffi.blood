@@ -1,0 +1,247 @@
+namespace blood_win_dpapi_acl
+
+// ---- Win32 Constants ----
+pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1
+pub const WDA_NONE: u32 = 0x0
+pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11
+pub const SDDL_REVISION_1: u32 = 1
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF
+pub const GENERIC_READ: u32 = 0x80000000
+pub const GENERIC_WRITE: u32 = 0x40000000
+pub const FILE_SHARE_READ: u32 = 0x00000001
+pub const CREATE_ALWAYS: u32 = 2
+pub const OPEN_EXISTING: u32 = 3
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001
+pub const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008
+pub const ERROR_ALREADY_EXISTS: u32 = 183
+
+pub const CF_UNICODETEXT: u32 = 13
+pub const GMEM_MOVEABLE: u32 = 0x0002
+
+// ---- Win32 @repr(C) Structs ----
+@repr(C) @derive(Copy)
+pub struct DataBlob {
+    pub cb_data: u32
+    pub _pad: u32
+    pub pb_data: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct SECURITY_ATTRIBUTES {
+    pub nLength: u32
+    pub _pad0: u32
+    pub lpSecurityDescriptor: u64
+    pub bInheritHandle: i32
+    pub _pad1: u32
+}
+
+// ---- External Services ----
+pub extern service DpapiCMem {
+    fn slice_addr(@ptr p: [u8], val: i32, n: u64) -> u64 = "memset";
+    fn slice_mut_addr(@ptr mut p: [u8], val: i32, n: u64) -> u64 = "memset";
+    fn slice_u16_addr(@ptr p: [u16], val: i32, n: u64) -> u64 = "memset";
+    fn slice_u16_mut_addr(@ptr mut p: [u16], val: i32, n: u64) -> u64 = "memset";
+    fn memset_raw(dst: u64, val: i32, n: u64) -> u64 = "memset";
+}
+
+pub extern service DpapiWin {
+    // crypt32
+    fn CryptProtectData(pDataIn: DataBlob, szDataDescr: u64, pOptionalEntropy: DataBlob, pvReserved: u64, pPromptStruct: u64, dwFlags: u32, mut pDataOut: DataBlob) -> i32 = "CryptProtectData";
+    fn CryptProtectDataNoEntropy(pDataIn: DataBlob, szDataDescr: u64, pOptionalEntropy: u64, pvReserved: u64, pPromptStruct: u64, dwFlags: u32, mut pDataOut: DataBlob) -> i32 = "CryptProtectData";
+    fn CryptUnprotectData(pDataIn: DataBlob, ppszDataDescr: u64, pOptionalEntropy: DataBlob, pvReserved: u64, pPromptStruct: u64, dwFlags: u32, mut pDataOut: DataBlob) -> i32 = "CryptUnprotectData";
+    fn CryptUnprotectDataNoEntropy(pDataIn: DataBlob, ppszDataDescr: u64, pOptionalEntropy: u64, pvReserved: u64, pPromptStruct: u64, dwFlags: u32, mut pDataOut: DataBlob) -> i32 = "CryptUnprotectData";
+    // advapi32
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(@ptr sddl: [u16], rev: u32, mut ppSD: u64, pSize: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    // kernel32
+    fn LocalFree(hMem: u64) -> u64 = "LocalFree";
+    fn CreateFileW(@ptr path: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, tmpl: u64) -> u64 = "CreateFileW";
+    fn ReadFile(h: u64, @ptr mut buf: [u8], to_read: u32, mut read_out: u32, ovl: u64) -> i32 = "ReadFile";
+    fn WriteFile(h: u64, @ptr buf: [u8], to_write: u32, mut written: u32, ovl: u64) -> i32 = "WriteFile";
+    fn FlushFileBuffers(hFile: u64) -> i32 = "FlushFileBuffers";
+    fn CloseHandle(hObject: u64) -> i32 = "CloseHandle";
+    fn GetFileSizeEx(h: u64, mut sz: i64) -> i32 = "GetFileSizeEx";
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn DeleteFileW(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn MoveFileExW(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn CreateDirectoryW(@ptr path: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn RemoveDirectoryW(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn GetTickCount64() -> u64 = "GetTickCount64";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn Sleep(dwMilliseconds: u32) = "Sleep";
+    fn GlobalAlloc(uFlags: u32, dwBytes: u64) -> u64 = "GlobalAlloc";
+    fn GlobalFree(hMem: u64) -> u64 = "GlobalFree";
+    fn GlobalLock(hMem: u64) -> u64 = "GlobalLock";
+    fn GlobalUnlock(hMem: u64) -> i32 = "GlobalUnlock";
+    fn GlobalSize(hMem: u64) -> u64 = "GlobalSize";
+    // user32
+    fn SetWindowDisplayAffinity(hwnd: u64, dwAffinity: u32) -> i32 = "SetWindowDisplayAffinity";
+    fn RegisterClipboardFormatW(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    fn IsClipboardFormatAvailable(fmt: u32) -> i32 = "IsClipboardFormatAvailable";
+    fn OpenClipboard(hWndNewOwner: u64) -> i32 = "OpenClipboard";
+    fn CloseClipboard() -> i32 = "CloseClipboard";
+    fn EmptyClipboard() -> i32 = "EmptyClipboard";
+    fn GetClipboardData(uFormat: u32) -> u64 = "GetClipboardData";
+    fn SetClipboardData(uFormat: u32, hMem: u64) -> u64 = "SetClipboardData";
+    fn GetClipboardSequenceNumber() -> u32 = "GetClipboardSequenceNumber";
+}
+
+// ---- Pointer & Secure-Zero Primitives ----
+pub fn ptr_u64(p: [u8]) -> u64 needs { DpapiCMem } {
+    if p.len() == 0u64 { return 0u64 }
+    DpapiCMem.slice_addr(p, 0i32, 0u64)
+}
+
+pub fn ptr_u16_u64(p: [u16]) -> u64 needs { DpapiCMem } {
+    if p.len() == 0u64 { return 0u64 }
+    DpapiCMem.slice_u16_addr(p, 0i32, 0u64)
+}
+
+pub fn secure_zero_raw(addr: u64, len: u64) needs { DpapiCMem } {
+    if addr == 0u64 || len == 0u64 { return }
+    let _ = DpapiCMem.memset_raw(addr, 0i32, len)
+}
+
+pub fn secure_zero_slice(mut buf: [u8]) needs { DpapiCMem } {
+    if buf.len() == 0u64 { return }
+    let _ = DpapiCMem.slice_mut_addr(mut buf, 0i32, buf.len())
+}
+
+pub fn secure_zero_u16_slice(mut buf: [u16]) needs { DpapiCMem } {
+    if buf.len() == 0u64 { return }
+    let _ = DpapiCMem.slice_u16_mut_addr(mut buf, 0i32, buf.len() * 2u64)
+}
+
+pub fn read_u8_raw(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+pub fn read_u16_raw(addr: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u16>(std.ffi.Ptr.from_raw<u16>(addr))
+}
+
+pub fn read_u32_raw(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(addr))
+}
+
+pub fn write_u16_raw(addr: u64, val: u16) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u16>(std.ffi.MutPtr.from_raw<u16>(addr), val)
+}
+
+pub fn write_u32_raw(addr: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(addr), val)
+}
+
+pub fn read_bytes_raw(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out = Vec.with_capacity<u8>(len)
+    if addr == 0u64 || len == 0u64 { return out }
+    for i in 0u64..len {
+        out.push(read_u8_raw(addr + i))
+    }
+    out
+}
+
+pub fn keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
+
+pub fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+// ---- UTF-8 / UTF-16 Conversion Helpers ----
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1u64)
+    for cp in s.chars() {
+        let c = cp.to_u64()
+        if c <= 0xFFFFu64 {
+            out.push(c.to_u16())
+        } else {
+            let adj = c - 0x10000u64
+            out.push((0xD800u64 + (adj >> 10)).to_u16())
+            out.push((0xDC00u64 + (adj & 0x3FFu64)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf16_slice_to_str(w: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = w.len()
+    while i < n {
+        let u = w[i].to_u64()
+        if u == 0u64 { break }
+        let cp: u64 = if u >= 0xD800u64 && u <= 0xDBFFu64 && i + 1u64 < n {
+            let lo = w[i + 1u64].to_u64()
+            if lo >= 0xDC00u64 && lo <= 0xDFFFu64 {
+                i += 1u64
+                0x10000u64 + (((u - 0xD800u64) << 10) | (lo - 0xDC00u64))
+            } else {
+                0xFFFDu64
+            }
+        } else {
+            u
+        }
+        if cp <= 0x7Fu64 {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FFu64 {
+            b.push_byte((0xC0u64 | (cp >> 6)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else if cp <= 0xFFFFu64 {
+            b.push_byte((0xE0u64 | (cp >> 12)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else {
+            b.push_byte((0xF0u64 | (cp >> 18)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 12) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        }
+        i += 1u64
+    }
+    b.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+pub fn wstr_ptr_to_str(raw: u64) -> str needs { std.Unsafe } {
+    if raw == 0u64 { return "" }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 65536u64 {
+        let u = read_u16_raw(raw + i * 2u64).to_u64()
+        if u == 0u64 { break }
+        let cp: u64 = if u >= 0xD800u64 && u <= 0xDBFFu64 && i + 1u64 < 65536u64 {
+            let lo = read_u16_raw(raw + (i + 1u64) * 2u64).to_u64()
+            if lo >= 0xDC00u64 && lo <= 0xDFFFu64 {
+                i += 1u64
+                0x10000u64 + (((u - 0xD800u64) << 10) | (lo - 0xDC00u64))
+            } else {
+                0xFFFDu64
+            }
+        } else {
+            u
+        }
+        if cp <= 0x7Fu64 {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FFu64 {
+            b.push_byte((0xC0u64 | (cp >> 6)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else if cp <= 0xFFFFu64 {
+            b.push_byte((0xE0u64 | (cp >> 12)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        } else {
+            b.push_byte((0xF0u64 | (cp >> 18)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 12) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | ((cp >> 6) & 0x3Fu64)).to_u8())
+            b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+        }
+        i += 1u64
+    }
+    b.to_str() catch { std.Malformed { .. } => "?" }
+}

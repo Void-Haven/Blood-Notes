@@ -1,0 +1,502 @@
+namespace blood_win_installer_kit
+
+pub const DEFAULT_MAX_ZIP_ENTRIES: u64 = 4096u64
+pub const DEFAULT_MAX_ZIP_TOTAL_BYTES: u64 = 536870912u64
+
+pub struct ZipLimits {
+    pub max_entries: u64
+    pub max_total_bytes: u64
+}
+
+pub fn default_zip_limits() -> ZipLimits {
+    ZipLimits {
+        max_entries: DEFAULT_MAX_ZIP_ENTRIES,
+        max_total_bytes: DEFAULT_MAX_ZIP_TOTAL_BYTES,
+    }
+}
+
+pub enum ZipError {
+    BadArchive,
+    UnsupportedMethod,
+    InflateFailed,
+    CrcMismatch,
+    PathTraversal,
+    LimitExceeded,
+    IoFailed,
+}
+
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+    pub method: u16
+    pub crc32: u32
+}
+
+priv fn rd16(data: [u8], off: u64) -> u16 {
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn rd32(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn zip_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn slices_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_reserved_dos_device_name(bytes: [u8], seg_start: u64, seg_end: u64) -> bool {
+    let stem_end: u64 = seg_end
+    for i in seg_start..seg_end {
+        if bytes[i] == 0x2Eu8 {
+            stem_end = i
+            break
+        }
+    }
+    let stem_len = stem_end - seg_start
+    if stem_len == 3 {
+        let c0 = zip_ascii_lower_byte(bytes[seg_start])
+        let c1 = zip_ascii_lower_byte(bytes[seg_start + 1])
+        let c2 = zip_ascii_lower_byte(bytes[seg_start + 2])
+        if c0 == 0x63u8 && c1 == 0x6Fu8 && c2 == 0x6Eu8 { return true } // con
+        if c0 == 0x70u8 && c1 == 0x72u8 && c2 == 0x6Eu8 { return true } // prn
+        if c0 == 0x61u8 && c1 == 0x75u8 && c2 == 0x78u8 { return true } // aux
+        if c0 == 0x6Eu8 && c1 == 0x75u8 && c2 == 0x6Cu8 { return true } // nul
+    } else if stem_len == 4 {
+        let c0 = zip_ascii_lower_byte(bytes[seg_start])
+        let c1 = zip_ascii_lower_byte(bytes[seg_start + 1])
+        let c2 = zip_ascii_lower_byte(bytes[seg_start + 2])
+        let c3 = bytes[seg_start + 3]
+        if c3 >= 0x31u8 && c3 <= 0x39u8 {
+            if c0 == 0x63u8 && c1 == 0x6Fu8 && c2 == 0x6Du8 { return true } // com1..com9
+            if c0 == 0x6Cu8 && c1 == 0x70u8 && c2 == 0x74u8 { return true } // lpt1..lpt9
+        }
+    }
+    false
+}
+
+priv fn validate_segment_safe(bytes: [u8], seg_start: u64, seg_end: u64) fails { ZipError } {
+    if seg_end <= seg_start {
+        return
+    }
+    let seg_len = seg_end - seg_start
+
+    // Reject "." and ".." segments
+    if seg_len == 1 && bytes[seg_start] == 0x2Eu8 {
+        fail ZipError.PathTraversal
+    }
+    if seg_len == 2 && bytes[seg_start] == 0x2Eu8 && bytes[seg_start + 1] == 0x2Eu8 {
+        fail ZipError.PathTraversal
+    }
+
+    // Reject trailing '.' or ' ' (Windows silent stripping bypass)
+    let last = bytes[seg_end - 1]
+    if last == 0x2Eu8 || last == 0x20u8 {
+        fail ZipError.PathTraversal
+    }
+
+    // Reject reserved Windows DOS device names (with or without extensions)
+    if is_reserved_dos_device_name(bytes, seg_start, seg_end) {
+        fail ZipError.PathTraversal
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let found: bool = false
+    let last_sep: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0x5Cu8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found || last_sep == 0 {
+        return ""
+    }
+    try { std.text.from_utf8_slice(bytes[0..last_sep])? } catch { _ => "" }
+}
+
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+pub fn is_zip_dir_entry(raw: str) -> bool {
+    raw.ends_with("/") || raw.ends_with("\\")
+}
+
+pub fn validate_zip_path_safe(raw: str) fails { ZipError } {
+    let bytes = std.bytes.of_str(raw)
+    if bytes.len() == 0 {
+        fail ZipError.PathTraversal
+    }
+
+    let first = bytes[0]
+    if first == 0x2Fu8 || first == 0x5Cu8 {
+        fail ZipError.PathTraversal
+    }
+
+    let seg_start: u64 = 0
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        // Reject NUL, control characters (< 0x20), and ':' (drive letters / ADS)
+        if ch < 0x20u8 || ch == 0x3Au8 {
+            fail ZipError.PathTraversal
+        }
+        if ch == 0x2Fu8 || ch == 0x5Cu8 {
+            validate_segment_safe(bytes.view_of(), seg_start, i)?
+            seg_start = i + 1
+        }
+    }
+
+    validate_segment_safe(bytes.view_of(), seg_start, bytes.len())?
+}
+
+pub fn sanitize_zip_rel_path(raw: str) -> str fails { ZipError } {
+    validate_zip_path_safe(raw)?
+
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 0x2Fu8 {
+            out.push_byte(0x5Cu8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+
+    let norm = try { out.to_str()? } catch { _ => { fail ZipError.PathTraversal } }
+    if norm.len() == 0 || norm.ends_with("\\") {
+        fail ZipError.PathTraversal
+    }
+    norm
+}
+
+pub fn parse_and_unpack_zip_with_limits(zip_bytes: [u8], limits: ZipLimits) -> Vec<ZipEntry> fails { ZipError } {
+    if zip_bytes.len() < 22 {
+        fail ZipError.BadArchive
+    }
+
+    let scan_min: u64 = if zip_bytes.len() > 65557 { zip_bytes.len() - 65557 } else { 0 }
+    let eocd: u64 = 0
+    let found_eocd: bool = false
+    let pos: u64 = zip_bytes.len() - 22
+    while true {
+        if rd32(zip_bytes, pos) == 0x06054b50u32 {
+            eocd = pos
+            found_eocd = true
+            break
+        }
+        if pos == scan_min {
+            break
+        }
+        pos -= 1
+    }
+    if !found_eocd {
+        fail ZipError.BadArchive
+    }
+
+    let entries = rd16(zip_bytes, eocd + 10).to_u64()
+    if entries > limits.max_entries {
+        fail ZipError.LimitExceeded
+    }
+
+    let cd_size = rd32(zip_bytes, eocd + 12).to_u64()
+    let cd_off = rd32(zip_bytes, eocd + 16).to_u64()
+    if cd_off > eocd || cd_size > eocd - cd_off {
+        fail ZipError.BadArchive
+    }
+    let cd_end = cd_off + cd_size
+    if cd_end > zip_bytes.len() {
+        fail ZipError.BadArchive
+    }
+
+    let out = Vec.with_capacity<ZipEntry>(entries)
+    let off: u64 = cd_off
+    let total_uncomp: u64 = 0u64
+
+    for _i in 0..entries {
+        if off > cd_end || cd_end - off < 46 {
+            fail ZipError.BadArchive
+        }
+        if rd32(zip_bytes, off) != 0x02014b50u32 {
+            fail ZipError.BadArchive
+        }
+
+        let method = rd16(zip_bytes, off + 10)
+        let crc_exp = rd32(zip_bytes, off + 16)
+        let comp_sz = rd32(zip_bytes, off + 20).to_u64()
+        let uncomp_sz = rd32(zip_bytes, off + 24).to_u64()
+        let fn_len = rd16(zip_bytes, off + 28).to_u64()
+        let ex_len = rd16(zip_bytes, off + 30).to_u64()
+        let cm_len = rd16(zip_bytes, off + 32).to_u64()
+        let lh_off = rd32(zip_bytes, off + 42).to_u64()
+
+        let meta_extra = fn_len + ex_len + cm_len
+        if cd_end - off - 46 < meta_extra {
+            fail ZipError.BadArchive
+        }
+
+        let cd_name_off = off + 46
+        let name_slice = zip_bytes[cd_name_off..(cd_name_off + fn_len)]
+        let raw_name = try { std.text.from_utf8_slice(name_slice)? } catch { _ => { fail ZipError.BadArchive } }
+
+        off += 46 + meta_extra
+        if off > cd_end {
+            fail ZipError.BadArchive
+        }
+
+        validate_zip_path_safe(raw_name)?
+        if is_zip_dir_entry(raw_name) {
+            continue
+        }
+        let clean_rel = sanitize_zip_rel_path(raw_name)?
+
+        // Enforce bounded total uncompressed bytes before allocating or inflating
+        if uncomp_sz > limits.max_total_bytes || total_uncomp > limits.max_total_bytes - uncomp_sz {
+            fail ZipError.LimitExceeded
+        }
+
+        if lh_off > zip_bytes.len() || zip_bytes.len() - lh_off < 30 {
+            fail ZipError.BadArchive
+        }
+        if rd32(zip_bytes, lh_off) != 0x04034b50u32 {
+            fail ZipError.BadArchive
+        }
+
+        let lh_flags = rd16(zip_bytes, lh_off + 6)
+        let lh_method = rd16(zip_bytes, lh_off + 8)
+        let lh_crc = rd32(zip_bytes, lh_off + 14)
+        let lh_comp_sz = rd32(zip_bytes, lh_off + 18).to_u64()
+        let lh_uncomp_sz = rd32(zip_bytes, lh_off + 22).to_u64()
+        let lfn = rd16(zip_bytes, lh_off + 26).to_u64()
+        let lex = rd16(zip_bytes, lh_off + 28).to_u64()
+
+        // Central-directory vs local-file-header consistency checks
+        if lfn != fn_len {
+            fail ZipError.BadArchive
+        }
+        if lh_method != method {
+            fail ZipError.BadArchive
+        }
+        if (lh_flags & 0x0008u16) == 0u16 {
+            if lh_crc != crc_exp || lh_comp_sz != comp_sz || lh_uncomp_sz != uncomp_sz {
+                fail ZipError.BadArchive
+            }
+        }
+
+        if zip_bytes.len() - lh_off - 30 < lfn + lex {
+            fail ZipError.BadArchive
+        }
+        let lh_name_off = lh_off + 30
+        let lh_name_slice = zip_bytes[lh_name_off..(lh_name_off + lfn)]
+        if !slices_equal(name_slice, lh_name_slice) {
+            fail ZipError.BadArchive
+        }
+
+        let data_off = lh_name_off + lfn + lex
+        if zip_bytes.len() - data_off < comp_sz {
+            fail ZipError.BadArchive
+        }
+
+        let comp_slice = zip_bytes[data_off..(data_off + comp_sz)]
+
+        let raw: Vec<u8> = if method == 0u16 {
+            if comp_sz != uncomp_sz {
+                fail ZipError.BadArchive
+            }
+            let buf = Vec.with_capacity<u8>(comp_sz)
+            for j in 0..comp_sz {
+                buf.push(comp_slice[j])
+            }
+            buf
+        } else if method == 8u16 {
+            let max_out: u64 = if uncomp_sz == 0 { 1u64 } else { uncomp_sz }
+            let inflated = try { std.compress.deflate.inflate_raw(comp_slice, max_out)? } catch { _ => { fail ZipError.InflateFailed } }
+            if inflated.len() != uncomp_sz {
+                fail ZipError.InflateFailed
+            }
+            inflated
+        } else {
+            fail ZipError.UnsupportedMethod
+        }
+
+        // Re-verify actual unpacked length against total byte budget
+        let actual_len = raw.len()
+        if actual_len > limits.max_total_bytes || total_uncomp > limits.max_total_bytes - actual_len {
+            fail ZipError.LimitExceeded
+        }
+        total_uncomp += actual_len
+
+        if crc32_ieee(raw.view_of()) != crc_exp {
+            fail ZipError.CrcMismatch
+        }
+
+        out.push(ZipEntry {
+            name: clean_rel,
+            data: raw,
+            method: method,
+            crc32: crc_exp,
+        })
+    }
+
+    out
+}
+
+pub fn parse_and_unpack_zip(zip_bytes: [u8]) -> Vec<ZipEntry> fails { ZipError } {
+    parse_and_unpack_zip_with_limits(zip_bytes, default_zip_limits())?
+}
+
+pub fn extract_zip_to_dir_with_limits(
+    zip_bytes: [u8],
+    dst_dir: str,
+    limits: ZipLimits,
+) -> (u64, u64) needs { std.sys.Fs } fails { ZipError } {
+    let entries = parse_and_unpack_zip_with_limits(zip_bytes, limits)?
+    if entries.len() == 0 {
+        fail ZipError.BadArchive
+    }
+
+    let total_bytes: u64 = 0u64
+    for i in 0..entries.len() {
+        total_bytes += entries[i].data.len()
+    }
+
+    let staging_dir = "${dst_dir}.staging"
+    let backup_dir = "${dst_dir}.bak"
+
+    // Remove any stale staging directory before starting
+    let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+    try { std.sys.Fs.make_dir_all(staging_dir)? } catch { _ => { fail ZipError.IoFailed } }
+
+    for i in 0..entries.len() {
+        let full = "${staging_dir}\\${entries[i].name}"
+        let parent = parent_dir_of(full)
+        if parent.len() > 0 {
+            let mk_ok: bool = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !mk_ok {
+                let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+                fail ZipError.IoFailed
+            }
+        }
+        let wr_ok: bool = try {
+            std.sys.Fs.write(full, entries[i].data.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+        if !wr_ok {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+            fail ZipError.IoFailed
+        }
+    }
+
+    let dst_exists: bool = try { std.sys.Fs.exists(dst_dir)? } catch { _ => false }
+    if dst_exists {
+        let _ = try { std.sys.Fs.remove_tree(backup_dir)? } catch { _ => {} }
+        let bak_ok: bool = try {
+            std.sys.Fs.rename(dst_dir, backup_dir)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !bak_ok {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+            fail ZipError.IoFailed
+        }
+
+        let swap_ok: bool = try {
+            std.sys.Fs.rename(staging_dir, dst_dir)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !swap_ok {
+            let _ = try { std.sys.Fs.rename(backup_dir, dst_dir)? } catch { _ => {} }
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+            fail ZipError.IoFailed
+        }
+
+        let _ = try { std.sys.Fs.remove_tree(backup_dir)? } catch { _ => {} }
+    } else {
+        let swap_ok: bool = try {
+            std.sys.Fs.rename(staging_dir, dst_dir)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !swap_ok {
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+            fail ZipError.IoFailed
+        }
+    }
+
+    (entries.len(), total_bytes)
+}
+
+pub fn extract_zip_to_dir_with_bytes(zip_bytes: [u8], dst_dir: str) -> (u64, u64) needs { std.sys.Fs } fails { ZipError } {
+    extract_zip_to_dir_with_limits(zip_bytes, dst_dir, default_zip_limits())?
+}
+
+pub fn extract_zip_to_dir(zip_bytes: [u8], dst_dir: str) -> u64 needs { std.sys.Fs } fails { ZipError } {
+    let (files_extracted, _total_bytes) = extract_zip_to_dir_with_bytes(zip_bytes, dst_dir)?
+    files_extracted
+}
+
+pub fn read_raw_payload_bytes(ptr: u64, size: u32) -> Vec<u8> needs { std.Unsafe } {
+    let n = size.to_u64()
+    if ptr == 0u64 || n == 0u64 {
+        return Vec.new<u8>()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+
+    // Peel leading bytes until source pointer is 8-byte aligned
+    let rem_align = ptr & 7u64
+    if rem_align != 0u64 {
+        let head = 8u64 - rem_align
+        let lead = if head < n { head } else { n }
+        while i < lead {
+            out.push_byte(read_u8_raw(ptr + i))
+            i += 1u64
+        }
+    }
+
+    // Copy 8-byte aligned u64 words in bulk
+    while n - i >= 8u64 {
+        out.push_u64_le(read_u64_raw(ptr + i))
+        i += 8u64
+    }
+
+    // Copy remaining trailing bytes
+    while i < n {
+        out.push_byte(read_u8_raw(ptr + i))
+        i += 1u64
+    }
+
+    std.bytes.Bytes.into_vec(out)
+}

@@ -1,0 +1,388 @@
+namespace blood_win_ui_http
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+    (buf[off + 1].to_u32() << 8) |
+    (buf[off + 2].to_u32() << 16) |
+    (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64() | (read_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+// ---- 1. Win64 Registry HKEY Constants ----
+test "win64 HKEY predefined constants are sign-extended 64-bit values" {
+    assert HKEY_CLASSES_ROOT == 0xFFFFFFFF80000000u64
+    assert HKEY_CURRENT_USER == 0xFFFFFFFF80000001u64
+    assert HKEY_LOCAL_MACHINE == 0xFFFFFFFF80000002u64
+    assert (HKEY_CLASSES_ROOT >> 32) == 0xFFFFFFFFu64
+    assert (HKEY_CURRENT_USER >> 32) == 0xFFFFFFFFu64
+    assert (HKEY_LOCAL_MACHINE >> 32) == 0xFFFFFFFFu64
+}
+
+// ---- 2. DPI Scaling Math & WM_DPICHANGED Helpers ----
+test "scale_dpi handles standard DPI levels zero fallback symmetry and monotonicity" {
+    // 96 DPI identity
+    assert scale_dpi(0i32, 96u32) == 0i32
+    assert scale_dpi(16i32, 96u32) == 16i32
+    assert scale_dpi(-16i32, 96u32) == -16i32
+
+    // 0 DPI fallback to 96
+    assert scale_dpi(16i32, 0u32) == 16i32
+    assert scale_dpi(-24i32, 0u32) == -24i32
+
+    // 120 DPI (125%), 144 DPI (150%), 192 DPI (200%)
+    assert scale_dpi(16i32, 120u32) == 20i32
+    assert scale_dpi(16i32, 144u32) == 24i32
+    assert scale_dpi(16i32, 192u32) == 32i32
+
+    // Negative pixel rounding symmetry
+    let dpis: [u32] = [96u32, 120u32, 144u32, 192u32]
+    let vals: [i32] = [1i32, 3i32, 5i32, 7i32, 15i32, 17i32, 100i32]
+    for di in 0..dpis.len() {
+        let dpi = dpis[di]
+        for vi in 0..vals.len() {
+            let v = vals[vi]
+            assert scale_dpi(-v, dpi) == -scale_dpi(v, dpi)
+        }
+    }
+
+    // Monotonicity across increasing DPI
+    assert scale_dpi(100i32, 96u32) <= scale_dpi(100i32, 120u32)
+    assert scale_dpi(100i32, 120u32) <= scale_dpi(100i32, 144u32)
+    assert scale_dpi(100i32, 144u32) <= scale_dpi(100i32, 192u32)
+}
+
+test "extract_dpi_changed_dpi and extract_dpi_changed_rect" {
+    assert extract_dpi_changed_dpi(96u64 | (96u64 << 16)) == 96u32
+    assert extract_dpi_changed_dpi(144u64 | (120u64 << 16)) == 144u32
+    assert extract_dpi_changed_dpi(192u64) == 192u32
+
+    provide { Win32 } {
+        provide { std.Unsafe } {
+            assert extract_dpi_changed_rect(0i64) is .None
+
+            let heap = Win32.GetProcessHeap()
+            let mem = Win32.HeapAlloc(heap, HEAP_ZERO_MEMORY, 16u64)
+            assert mem != 0u64
+            defer {
+                let _ = Win32.HeapFree(heap, 0u32, mem)
+            }
+
+            write_i32_raw(mem + 0u64, 100i32)
+            write_i32_raw(mem + 4u64, 200i32)
+            write_i32_raw(mem + 8u64, 900i32)
+            write_i32_raw(mem + 12u64, 700i32)
+
+            let rc_opt = extract_dpi_changed_rect(mem.to_i64())
+            assert rc_opt is .Some(rc) && rc.left == 100i32 && rc.top == 200i32 && rc.right == 900i32 && rc.bottom == 700i32
+        }
+    }
+}
+
+// ---- 3. UTF-8 <-> UTF-16LE & C-String Boundary Helpers ----
+test "cstr helpers and utf8/utf16 roundtrip including astral emoji" {
+    let cs = to_cstr("WinKit UI")
+    assert cs.len() == 10
+    assert bytes_to_cstr_str(cs.view_of()) == "WinKit UI"
+
+    let vec = to_cstr_vec("abc")
+    assert vec.len() == 4 && vec[3] == 0u8
+    assert bytes_to_cstr_str(vec.view_of()) == "abc"
+
+    let ascii = "Hello, Win32!"
+    let w_ascii = utf8_to_utf16_vec(ascii)
+    assert w_ascii.len() > 0 && w_ascii[w_ascii.len() - 1] == 0u16
+    assert utf16_slice_to_str(w_ascii.view_of()) == ascii
+
+    let orig = "Crimson café \u{1F525} 0.1"
+    let w = utf8_to_utf16_vec(orig)
+    assert w.len() > 0 && w[w.len() - 1] == 0u16
+    assert utf16_slice_to_str(w.view_of()) == orig
+}
+
+test "write_cstr_fixed respects multibyte utf8 boundaries and NUL termination" {
+    provide { Win32 } {
+        provide { std.Unsafe } {
+            let heap = Win32.GetProcessHeap()
+            let mem = Win32.HeapAlloc(heap, HEAP_ZERO_MEMORY, 16u64)
+            assert mem != 0u64
+            defer {
+                let _ = Win32.HeapFree(heap, 0u32, mem)
+            }
+
+            // 3-byte euro sign "€" across caps 2, 3, 4
+            write_cstr_fixed(mem, 2u64, "€")
+            assert cstr_ptr_to_str(mem) == ""
+            assert read_u8_raw(mem) == 0u8
+
+            write_cstr_fixed(mem, 3u64, "€")
+            assert cstr_ptr_to_str(mem) == ""
+            assert read_u8_raw(mem) == 0u8
+
+            write_cstr_fixed(mem, 4u64, "€")
+            assert cstr_ptr_to_str(mem) == "€"
+            assert read_u8_raw(mem + 3u64) == 0u8
+
+            // 4-byte emoji inside "a\u{1F525}b" (6 bytes total) across caps 4, 5, 6, 7
+            write_cstr_fixed(mem, 4u64, "a\u{1F525}b")
+            assert cstr_ptr_to_str(mem) == "a"
+            assert read_u8_raw(mem + 1u64) == 0u8
+
+            write_cstr_fixed(mem, 5u64, "a\u{1F525}b")
+            assert cstr_ptr_to_str(mem) == "a"
+            assert read_u8_raw(mem + 1u64) == 0u8
+
+            write_cstr_fixed(mem, 6u64, "a\u{1F525}b")
+            assert cstr_ptr_to_str(mem) == "a\u{1F525}"
+            assert read_u8_raw(mem + 5u64) == 0u8
+
+            write_cstr_fixed(mem, 7u64, "a\u{1F525}b")
+            assert cstr_ptr_to_str(mem) == "a\u{1F525}b"
+            assert read_u8_raw(mem + 6u64) == 0u8
+        }
+    }
+}
+
+// ---- 4. Theme Palette & Color Math ----
+test "default_dark_palette color_rgb and bump_color clamping" {
+    let pal = default_dark_palette()
+    assert pal.bg == COL_BG
+    assert pal.surface == COL_PANEL
+    assert pal.subpanel == COL_SUBPANEL
+    assert pal.border == COL_BORDER
+    assert pal.accent == COL_ACCENT
+    assert pal.text == COL_TEXT
+    assert pal.focus_ring == COL_ACCENT
+
+    assert color_rgb(10u32, 13u32, 18u32) == COL_BG
+    assert color_rgb(14u32, 165u32, 233u32) == COL_ACCENT
+    assert color_rgb(240u32, 244u32, 250u32) == COL_TEXT
+
+    assert bump_color(color_rgb(10u32, 20u32, 30u32), 15i32) == color_rgb(25u32, 35u32, 45u32)
+    assert bump_color(color_rgb(250u32, 5u32, 100u32), 20i32) == color_rgb(255u32, 25u32, 120u32)
+    assert bump_color(color_rgb(5u32, 20u32, 250u32), -30i32) == color_rgb(0u32, 0u32, 220u32)
+}
+
+// ---- 5. NOTIFYICONDATAW V1 x64 Layout ----
+test "build_notify_icon_data_w produces valid 168-byte V1 layout with NUL-terminated tip" {
+    let buf = build_notify_icon_data_w(0x12345678u64, 7u32, 0xABCDu64, NIF_ICON | NIF_MESSAGE | NIF_TIP, 0x8001u32, "Tray Tooltip")
+    let v = buf.view_of()
+    assert buf.len() == 168u64
+    assert read_u32_le(v, 0u64) == 168u32
+    assert read_u64_le(v, 8u64) == 0x12345678u64
+    assert read_u32_le(v, 16u64) == 7u32
+    assert read_u32_le(v, 20u64) == (NIF_ICON | NIF_MESSAGE | NIF_TIP)
+    assert read_u32_le(v, 24u64) == 0x8001u32
+    assert read_u64_le(v, 32u64) == 0xABCDu64
+    let ch_t: u8 = 'T'
+    assert read_u16_le(v, 40u64) == ch_t.to_u16()
+    assert read_u16_le(v, 40u64 + 63u64 * 2u64) == 0u16
+
+    // Long tip (> 63 UTF-16 code units) must be truncated with NUL at index 63
+    let long_tip = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789_EXTRA"
+    let long_buf = build_notify_icon_data_w(1u64, 2u32, 3u64, NIF_TIP, 0x8002u32, long_tip)
+    let lv = long_buf.view_of()
+    assert long_buf.len() == 168u64
+    assert read_u32_le(lv, 0u64) == 168u32
+    assert read_u16_le(lv, 40u64 + 62u64 * 2u64) != 0u16
+    assert read_u16_le(lv, 40u64 + 63u64 * 2u64) == 0u16
+}
+
+// ---- 6. Live CreateMutexW Single-Instance Guard ----
+test "acquire_single_instance and release_single_instance enforce uniqueness" {
+    provide { Win32 } {
+        let (empty_ok, empty_h) = acquire_single_instance("")
+        assert !empty_ok && empty_h == 0u64
+
+        let name = "Local\\BloodWinUiHttp_Test_SingleInstance_9F4C2A"
+        let (acq1, h1) = acquire_single_instance(name)
+        assert acq1 && h1 != 0u64
+
+        let (acq2, h2) = acquire_single_instance(name)
+        assert !acq2 && h2 == 0u64
+
+        release_single_instance(h1)
+
+        let (acq3, h3) = acquire_single_instance(name)
+        assert acq3 && h3 != 0u64
+        defer {
+            release_single_instance(h3)
+        }
+    }
+}
+
+// ---- 7. WinHTTP Timeout Clamping ----
+test "clamp_timeout_ms clamps negative values to 0 and huge values to i32 max" {
+    assert clamp_timeout_ms(-1i64) == 0i32
+    assert clamp_timeout_ms(-9999999999i64) == 0i32
+    assert clamp_timeout_ms(0i64) == 0i32
+    assert clamp_timeout_ms(1500i64) == 1500i32
+    assert clamp_timeout_ms(2147483647i64) == 2147483647i32
+    assert clamp_timeout_ms(2147483648i64) == 2147483647i32
+    assert clamp_timeout_ms(999999999999i64) == 2147483647i32
+}
+
+// ---- 8. CRLF/NUL Header Injection Rejection (Zero Network Calls) ----
+test "has_crlf_or_nul and is_valid_headers reject header injection" {
+    assert !has_crlf_or_nul("example.com")
+    assert has_crlf_or_nul("bad\rhost")
+    assert has_crlf_or_nul("bad\nhost")
+
+    let nul_b = std.bytes.Bytes.new()
+    nul_b.push_str("bad")
+    nul_b.push_byte(0u8)
+    nul_b.push_str("host")
+    let nul_s = try { nul_b.to_str()? } catch { _ => "" }
+    assert has_crlf_or_nul(nul_s)
+
+    assert is_valid_headers("")
+    assert is_valid_headers("Content-Type: application/json\r\n")
+    assert is_valid_headers("Accept: */*\r\nX-Custom: value\r\n")
+    assert is_valid_headers("X-No-Trailing: ok")
+
+    assert !is_valid_headers("NoColonHere\r\n")
+    assert !is_valid_headers(": empty-name\r\n")
+    assert !is_valid_headers("Bad Name: val\r\n")
+    assert !is_valid_headers("X-Bare-LF: val\n")
+    assert !is_valid_headers("X-Bare-CR: val\r")
+    assert !is_valid_headers("X-Blank: ok\r\n\r\nX-Inj: 1\r\n")
+
+    let nul_hdr_b = std.bytes.Bytes.new()
+    nul_hdr_b.push_str("X-Test: ok")
+    nul_hdr_b.push_byte(0u8)
+    nul_hdr_b.push_str("x\r\n")
+    let nul_hdr = try { nul_hdr_b.to_str()? } catch { _ => "" }
+    assert !is_valid_headers(nul_hdr)
+}
+
+test "https_request returns None for injected method host path or headers" {
+    provide { Win32 } {
+        let empty: [u8] = []
+        assert https_request("GET\r\nX-Evil: 1", "example.com", "/", "", empty, 1000i64) is .None
+        assert https_request("GET", "example.com\r\n", "/", "", empty, 1000i64) is .None
+        assert https_request("GET", "example.com", "/ok\nX-Evil: 1", "", empty, 1000i64) is .None
+        assert https_request("GET", "example.com", "/", "Bad Header\r\n\r\n", empty, 1000i64) is .None
+    }
+}
+
+// ---- 9. Structured JSON Helpers ----
+test "json_escape handles quotes backslashes newlines tabs and control chars" {
+    let s = "hi \"kit\"\n\\tab\t"
+    assert json_escape(s) == "hi \\\"kit\\\"\\n\\\\tab\\t"
+
+    let ctrl_b = std.bytes.Bytes.new()
+    ctrl_b.push_byte(0x01u8)
+    let ctrl_s = try { ctrl_b.to_str()? } catch { _ => "" }
+    assert json_escape(ctrl_s) == "\\u0001"
+}
+
+test "json_extract_string parses nested objects arrays escapes unicode surrogates and ignores value text" {
+    let doc = "{\"note\":\"fake \\\"content\\\": \\\"wrong\\\" \\\"inner\\\": \\\"nope\\\"\",\"count\":42,\"flag\":true,\"empty\":null,\"obj\":{\"inner\":\"ok\",\"nested_num\":7},\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Line1\\n\\\"Quoted\\\" \\u0041 \\uD83D\\uDE00\"}}]}"
+    let bytes = std.bytes.of_str(doc)
+
+    let role = json_extract_string(bytes, "role")
+    assert role is .Some(r) && r == "assistant"
+
+    let content = json_extract_string(bytes, "content")
+    assert content is .Some(c) && c == "Line1\n\"Quoted\" A \u{1F600}"
+
+    let inner = json_extract_string(bytes, "inner")
+    assert inner is .Some(v) && v == "ok"
+
+    assert json_extract_string(bytes, "count") is .None
+    assert json_extract_string(bytes, "flag") is .None
+    assert json_extract_string(bytes, "empty") is .None
+    assert json_extract_string(bytes, "obj") is .None
+    assert json_extract_string(bytes, "nested_num") is .None
+    assert json_extract_string(bytes, "does_not_exist") is .None
+}
+
+// ---- 10. API Key Sanitizer, File Loader & Wiping ----
+test "sanitize_key_str handles BOM export quotes Bearer base64 CR/LF/NUL and multibyte utf8" {
+    assert sanitize_key_str("API_KEY=\"Bearer sk-test-123\"") == "sk-test-123"
+    assert sanitize_key_str("export MY_KEY='  Bearer sk-456  '") == "sk-456"
+    assert sanitize_key_str("export API_KEY=\"Bearer sk-123\"") == "sk-123"
+    assert sanitize_key_str("\u{FEFF}sk-bom-789") == "sk-bom-789"
+    assert sanitize_key_str("\u{FEFF}export KEY=\"Bearer sk-bom-exp\"") == "sk-bom-exp"
+    assert sanitize_key_str("\"Bearer sk-quoted\"") == "sk-quoted"
+
+    // Raw base64 / padded tokens must not be corrupted
+    assert sanitize_key_str("dG9rZW49PQ==") == "dG9rZW49PQ=="
+    assert sanitize_key_str("abc+def/123==") == "abc+def/123=="
+
+    // Embedded CR, LF, NUL stripped cleanly
+    let dirty_b = std.bytes.Bytes.new()
+    dirty_b.push_str("sk-\rabc\n")
+    dirty_b.push_byte(0u8)
+    dirty_b.push_str("def\r\n")
+    let dirty_s = try { dirty_b.to_str()? } catch { _ => "" }
+    assert sanitize_key_str(dirty_s) == "sk-abcdef"
+
+    // Multibyte UTF-8 safety
+    assert sanitize_key_str("é") == "é"
+    assert sanitize_key_str("\u{1F525}") == "\u{1F525}"
+    assert sanitize_key_str("éxport key") == "éxport key"
+    assert sanitize_key_str("export \u{1F525}=abc") == "export \u{1F525}=abc"
+}
+
+test "read_key_file strips BOM skips blank and comment lines" {
+    provide { std.sys.Host } {
+        provide { Win32 } {
+            let td = std.r#test.TempDir.with_prefix("blood_ui_http_key_test") catch {
+                std.sys.IoError { .. } => {
+                    assert false
+                    return
+                }
+            }
+            let path_opt = try { Option.Some(td.join("test_key.txt")?) } catch { std.sys.IoError { .. } => Option<str>.None }
+            let path = path_opt.unwrap_or("")
+            if path.is_empty() {
+                let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () }
+                assert false
+                return
+            }
+            let content_b = std.bytes.Bytes.new()
+            content_b.push_byte(0xEFu8)
+            content_b.push_byte(0xBBu8)
+            content_b.push_byte(0xBFu8)
+            content_b.push_str("\r\n# leading comment\n   \n# second comment\nAPI_KEY=\"Bearer sk-from-file-42\"\r\n")
+            let content_vec = std.bytes.Bytes.into_vec(move content_b)
+            let wrote = try { std.sys.Fs.write(path, content_vec)?; true } catch { std.sys.IoError { .. } => false }
+            let got_s = if wrote {
+                let got = read_key_file(path) catch { std.NotFound { .. } => [] }
+                try { std.text.from_utf8_slice(got.view_of())? } catch { _ => "" }
+            } else {
+                ""
+            }
+            let _ = try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () }
+            assert wrote
+            assert got_s == "sk-from-file-42"
+        }
+    }
+}
+
+test "build_bearer_header_w wipe_u16_vec and wipe_bytes" {
+    let key_b = std.bytes.Bytes.new()
+    key_b.push_str("sk-\rabc\n")
+    key_b.push_byte(0u8)
+    key_b.push_str("123")
+    let key_v = std.bytes.Bytes.into_vec(move key_b)
+
+    let hdr_w = build_bearer_header_w(key_v.view_of())
+    assert hdr_w.len() > 0 && hdr_w[hdr_w.len() - 1] == 0u16
+    assert utf16_slice_to_str(hdr_w.view_of()) == "Authorization: Bearer sk-abc123\r\n"
+
+    wipe_u16_vec(mut hdr_w)
+    assert hdr_w.len() == 0
+
+    provide { Win32 } {
+        let secret_buf = std.bytes.of_str("synthetic-ephemeral-secret")
+        wipe_bytes(move secret_buf)
+    }
+}

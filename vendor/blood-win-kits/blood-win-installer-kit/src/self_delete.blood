@@ -1,0 +1,310 @@
+namespace blood_win_installer_kit
+
+pub struct SelfDeleteConfig {
+    pub temp_prefix: str
+    pub wait_pid_flag: str
+    pub cleanup_dir_flag: str
+    pub required_path_marker: str
+    pub wait_timeout_ms: u32
+    pub retry_attempts: u32
+    pub retry_delay_ms: u32
+}
+
+pub fn default_self_delete_config(temp_prefix: str, required_path_marker: str) -> SelfDeleteConfig {
+    SelfDeleteConfig {
+        temp_prefix: temp_prefix.clone(),
+        wait_pid_flag: "--wait-pid",
+        cleanup_dir_flag: "--cleanup-dir",
+        required_path_marker: required_path_marker.clone(),
+        wait_timeout_ms: 15000u32,
+        retry_attempts: 10u32,
+        retry_delay_ms: 100u32,
+    }
+}
+
+pub struct SelfDeleteArgs {
+    pub wait_pid: u32
+    pub cleanup_dir: str
+}
+
+priv fn sd_ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn has_path_segment_ci(norm_path: str, marker: str) -> bool {
+    let pb = std.bytes.of_str(norm_path)
+    let mb = std.bytes.of_str(marker)
+    if mb.len() == 0 { return true }
+    let seg_start: u64 = 0
+    for i in 0..pb.len() {
+        if pb[i] == 0x5Cu8 {
+            if i - seg_start == mb.len() {
+                let ok = true
+                for j in 0..mb.len() {
+                    if sd_ascii_lower(pb[seg_start + j]) != sd_ascii_lower(mb[j]) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok { return true }
+            }
+            seg_start = i + 1
+        }
+    }
+    if pb.len() - seg_start == mb.len() {
+        let ok = true
+        for j in 0..mb.len() {
+            if sd_ascii_lower(pb[seg_start + j]) != sd_ascii_lower(mb[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn parse_u32_decimal(s: str) -> Option<u32> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b.len() > 10 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch < 0x30u8 || ch > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - 0x30u8).to_u64()
+        if acc > 0xFFFFFFFFu64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn validate_self_delete_target(
+    wait_pid: u32,
+    cleanup_dir: str,
+    required_path_marker: str,
+) -> bool {
+    if wait_pid == 0u32 { return false }
+    if cleanup_dir.is_empty() { return false }
+
+    // Reject NUL and control characters
+    let raw = std.bytes.of_str(cleanup_dir)
+    for i in 0..raw.len() {
+        if raw[i] < 0x20u8 {
+            return false
+        }
+    }
+
+    let norm = trim_trailing_win_sep(normalize_win_path_lower(cleanup_dir))
+    if norm.is_empty() { return false }
+
+    // Reject drive roots like "c:" or short root paths
+    if norm.len() <= 2 { return false }
+    if norm.len() == 3 && norm.ends_with(":") { return false }
+
+    // Reject any ".." segment
+    let nb = std.bytes.of_str(norm)
+    let seg_start: u64 = 0
+    for i in 0..nb.len() {
+        if nb[i] == 0x5Cu8 {
+            if i - seg_start == 2 && nb[seg_start] == 0x2Eu8 && nb[seg_start + 1] == 0x2Eu8 {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    if nb.len() - seg_start == 2 && nb[seg_start] == 0x2Eu8 && nb[seg_start + 1] == 0x2Eu8 {
+        return false
+    }
+
+    if !required_path_marker.is_empty() {
+        return has_path_segment_ci(norm, required_path_marker)
+    }
+    true
+}
+
+pub fn build_self_delete_temp_path(temp_dir: str, temp_prefix: str, pid: u32) -> str {
+    let prefix = if temp_prefix.is_empty() { "uninst_worker" } else { temp_prefix }
+    let sep = if temp_dir.ends_with("\\") || temp_dir.ends_with("/") { "" } else { "\\" }
+    "${temp_dir}${sep}${prefix}_${pid}.exe"
+}
+
+pub fn build_self_delete_cmdline(
+    temp_exe: str,
+    wait_pid: u32,
+    cleanup_dir: str,
+    cfg: SelfDeleteConfig,
+) -> str {
+    let clean_dir = trim_trailing_win_sep(cleanup_dir)
+    "\"${temp_exe}\" ${cfg.wait_pid_flag} ${wait_pid} ${cfg.cleanup_dir_flag} \"${clean_dir}\""
+}
+
+pub fn parse_self_delete_args(args: [str], cfg: SelfDeleteConfig) -> Option<SelfDeleteArgs> {
+    let pid_opt: Option<u32> = .None
+    let dir_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == cfg.wait_pid_flag && i + 1 < args.len() {
+            pid_opt = parse_u32_decimal(args[i + 1])
+            i += 2
+        } else if args[i] == cfg.cleanup_dir_flag && i + 1 < args.len() {
+            dir_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    match pid_opt {
+        .Some(pid) => match dir_opt {
+            .Some(dir) => {
+                if validate_self_delete_target(pid, dir, cfg.required_path_marker) {
+                    .Some(SelfDeleteArgs { wait_pid: pid, cleanup_dir: dir })
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn empty_find_data_w() -> WIN32_FIND_DATAW {
+    WIN32_FIND_DATAW {
+        dwFileAttributes: 0u32,
+        ftCreationTime: FILETIME { dwLowDateTime: 0u32, dwHighDateTime: 0u32 },
+        ftLastAccessTime: FILETIME { dwLowDateTime: 0u32, dwHighDateTime: 0u32 },
+        ftLastWriteTime: FILETIME { dwLowDateTime: 0u32, dwHighDateTime: 0u32 },
+        nFileSizeHigh: 0u32,
+        nFileSizeLow: 0u32,
+        dwReserved0: 0u32,
+        dwReserved1: 0u32,
+        cFileName: [0u16; 260],
+        cAlternateFileName: [0u16; 14],
+    }
+}
+
+pub fn delete_tree_w(dir: str, skip_file: str) needs { WinInstallerApi } {
+    let pat_w = utf8_to_utf16_vec("${dir}\\*")
+    defer keep(pat_w)
+    let fd = empty_find_data_w()
+    let hf = WinInstallerApi.FindFirstFileW(pat_w.view_of(), mut fd)
+    if hf == INVALID_HANDLE_VALUE || hf == 0u64 {
+        return
+    }
+    let more = true
+    while more {
+        let name = utf16_slice_to_str(fd.cFileName[0..260])
+        if !name.is_empty() && name != "." && name != ".." {
+            let full = "${dir}\\${name}"
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+                delete_tree_w(full, skip_file)
+                let _ = remove_dir_w(full)
+            } else if skip_file.is_empty() || !eq_ascii_ci(normalize_win_path_lower(full), normalize_win_path_lower(skip_file)) {
+                let _ = delete_file_w(full)
+            }
+        }
+        if WinInstallerApi.FindNextFileW(hf, mut fd) == 0i32 {
+            more = false
+        }
+    }
+    let _ = WinInstallerApi.FindClose(hf)
+}
+
+pub fn trigger_self_delete(cleanup_dir: str, cfg: SelfDeleteConfig) -> bool needs { WinInstallerApi } {
+    let own_pid = WinInstallerApi.GetCurrentProcessId()
+    if !validate_self_delete_target(own_pid, cleanup_dir, cfg.required_path_marker) {
+        return false
+    }
+    let self_exe = get_self_exe_path_w()
+    let temp_dir = get_temp_dir_w()
+    if self_exe.is_empty() || temp_dir.is_empty() {
+        return false
+    }
+    let temp_exe = build_self_delete_temp_path(temp_dir, cfg.temp_prefix, own_pid)
+
+    let src_w = utf8_to_utf16_vec(self_exe)
+    let dst_w = utf8_to_utf16_vec(temp_exe)
+    defer {
+        keep(src_w)
+        keep(dst_w)
+    }
+    if WinInstallerApi.CopyFileW(src_w.view_of(), dst_w.view_of(), 0i32) == 0i32 {
+        return false
+    }
+
+    let cmd = build_self_delete_cmdline(temp_exe, own_pid, cleanup_dir, cfg)
+    let cmd_w = utf8_to_utf16_vec(cmd)
+    defer keep(cmd_w)
+
+    let si = STARTUPINFOW {
+        cb: 104u32,
+        lpReserved: 0u64,
+        lpDesktop: 0u64,
+        lpTitle: 0u64,
+        dwX: 0u32,
+        dwY: 0u32,
+        dwXSize: 0u32,
+        dwYSize: 0u32,
+        dwXCountChars: 0u32,
+        dwYCountChars: 0u32,
+        dwFillAttribute: 0u32,
+        dwFlags: 0u32,
+        wShowWindow: 0u16,
+        cbReserved2: 0u16,
+        lpReserved2: 0u64,
+        hStdInput: 0u64,
+        hStdOutput: 0u64,
+        hStdError: 0u64,
+    }
+    let pi = PROCESS_INFORMATION {
+        hProcess: 0u64,
+        hThread: 0u64,
+        dwProcessId: 0u32,
+        dwThreadId: 0u32,
+    }
+
+    let ok = WinInstallerApi.CreateProcessW(
+        0u64,
+        mut cmd_w.items.slice_mut(0, cmd_w.len()),
+        0u64,
+        0u64,
+        0i32,
+        CREATE_NO_WINDOW,
+        0u64,
+        0u64,
+        si,
+        mut pi,
+    )
+    if ok == 0i32 {
+        return false
+    }
+    if pi.hThread != 0u64 { let _ = WinInstallerApi.CloseHandle(pi.hThread) }
+    if pi.hProcess != 0u64 { let _ = WinInstallerApi.CloseHandle(pi.hProcess) }
+    true
+}
+
+pub fn run_self_delete_worker(args: SelfDeleteArgs, cfg: SelfDeleteConfig) -> u8 needs { WinInstallerApi, std.sys.Fs } {
+    if !validate_self_delete_target(args.wait_pid, args.cleanup_dir, cfg.required_path_marker) {
+        return 1u8
+    }
+    let hp = WinInstallerApi.OpenProcess(SYNCHRONIZE, 0i32, args.wait_pid)
+    if hp != 0u64 {
+        let _ = WinInstallerApi.WaitForSingleObject(hp, cfg.wait_timeout_ms)
+        let _ = WinInstallerApi.CloseHandle(hp)
+    }
+    let attempts = if cfg.retry_attempts == 0u32 { 1u32 } else { cfg.retry_attempts }
+    for _attempt in 0..attempts {
+        delete_tree_w(args.cleanup_dir, "")
+        let _ = remove_dir_w(args.cleanup_dir)
+        let still_there = try { std.sys.Fs.exists(args.cleanup_dir)? } catch { _ => true }
+        if !still_there {
+            return 0u8
+        }
+        WinInstallerApi.Sleep(cfg.retry_delay_ms)
+    }
+    let remains = try { std.sys.Fs.exists(args.cleanup_dir)? } catch { _ => true }
+    if remains { 1u8 } else { 0u8 }
+}

@@ -1,0 +1,573 @@
+namespace blood_win_pe_builder
+
+priv fn test_trim_trailing_sep(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let end = b.len()
+    while end > 0 && (b[end - 1] == 0x5Cu8 || b[end - 1] == 0x2Fu8) {
+        end -= 1
+    }
+    try { std.text.from_utf8_slice(b[0..end])? } catch { _ => s }
+}
+
+priv fn test_str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn test_write_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn test_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn make_test_pe(is_pe32_plus: bool, subsystem: u16) -> Vec<u8> {
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let e_lfanew: u64 = 0x80u64
+
+    // DOS header: "MZ" and e_lfanew
+    buf[0] = 0x4Du8
+    buf[1] = 0x5Au8
+    test_write_u32_le(mut buf, 0x3Cu64, e_lfanew.to_u32())
+
+    // PE signature: "PE\0\0"
+    buf[e_lfanew] = 0x50u8
+    buf[e_lfanew + 1] = 0x45u8
+    buf[e_lfanew + 2] = 0u8
+    buf[e_lfanew + 3] = 0u8
+
+    // COFF FileHeader
+    let coff = e_lfanew + 4u64
+    let machine: u16 = if is_pe32_plus { 0x8664u16 } else { 0x014Cu16 }
+    let opt_size: u16 = if is_pe32_plus { 0x00F0u16 } else { 0x00E0u16 }
+    test_write_u16_le(mut buf, coff, machine)
+    test_write_u16_le(mut buf, coff + 2u64, 0u16)
+    test_write_u16_le(mut buf, coff + 16u64, opt_size)
+    test_write_u16_le(mut buf, coff + 18u64, 0x0002u16)
+
+    // Optional Header
+    let opt = coff + 20u64
+    let magic: u16 = if is_pe32_plus { 0x020Bu16 } else { 0x010Bu16 }
+    test_write_u16_le(mut buf, opt, magic)
+    test_write_u32_le(mut buf, opt + 0x38u64, 0x1000u32)
+    test_write_u32_le(mut buf, opt + 0x3Cu64, 0x200u32)
+    test_write_u32_le(mut buf, opt + 0x40u64, 0u32)
+    test_write_u16_le(mut buf, opt + 0x44u64, subsystem)
+    test_write_u32_le(mut buf, opt + 0x50u64, 0x1000u32)
+    test_write_u32_le(mut buf, opt + 0x54u64, 0x200u32)
+    buf
+}
+
+priv fn make_test_tmp_dir(tag: str) -> str needs { std.sys.Host, BuilderWin32 } {
+    let base_tmp = test_trim_trailing_sep(std.sys.Env.var_non_empty("TEMP") ?? ".")
+    let pid = BuilderWin32.GetCurrentProcessId()
+    let tick = BuilderWin32.GetTickCount64()
+    "${base_tmp}\\blood_win_pe_builder_test_${tag}_${pid}_${tick}"
+}
+
+// ---- 1. check-no-c Guard Tests ----
+test "check-no-c passes clean tree and ignores .git and .ops" {
+    provide { std.sys.Host, BuilderWin32 } {
+        let tmp_dir = make_test_tmp_dir("guard_clean")
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all("${tmp_dir}\\.git")?
+            std.sys.Fs.make_dir_all("${tmp_dir}\\.ops")?
+            std.sys.Fs.make_dir_all("${tmp_dir}\\src")?
+            std.sys.Fs.write("${tmp_dir}\\.git\\foo.c", test_str_bytes("int a = 0;\n"))?
+            std.sys.Fs.write("${tmp_dir}\\.ops\\bar.cpp", test_str_bytes("int b = 0;\n"))?
+            std.sys.Fs.write("${tmp_dir}\\src\\main.blood", test_str_bytes("pub fn main() -> u8 { 0u8 }\n"))?
+            true
+        } catch { _ => false }
+        assert mk_ok
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+
+        let clean_ok = match guard.check_no_c_dir(tmp_dir, true) {
+            Result.Ok(report) => report.violations.len() == 0 && report.scanned_files >= 1u64
+            Result.Err(_) => false
+        }
+        assert clean_ok
+    }
+}
+
+// ---- 2. check-no-c Rejections ----
+test "check-no-c rejects c cpp cc cxx h hpp vbs and rc files" {
+    provide { std.sys.Host, BuilderWin32 } {
+        let bad_names = ["a.c", "b.cpp", "c.cc", "d.cxx", "e.h", "f.hpp", "g.vbs", "h.rc"]
+        for i in 0u64..bad_names.len() {
+            let fname = bad_names[i]
+            let tmp_dir = make_test_tmp_dir("guard_bad_${i}")
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(tmp_dir)?
+                std.sys.Fs.write("${tmp_dir}\\${fname}", test_str_bytes("legacy content\n"))?
+                true
+            } catch { _ => false }
+            assert mk_ok
+            defer {
+                let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+            }
+
+            let flagged = match guard.check_no_c_dir(tmp_dir, false) {
+                Result.Ok(report) => report.violations.len() > 0
+                Result.Err(_) => false
+            }
+            assert flagged
+        }
+    }
+}
+
+// ---- 3. check-no-c strict_scripts gating ----
+test "check-no-c gates ps1 bat and cmd behind strict_scripts flag" {
+    provide { std.sys.Host, BuilderWin32 } {
+        let script_names = ["helper.ps1", "run.bat", "build.cmd"]
+        for i in 0u64..script_names.len() {
+            let fname = script_names[i]
+            let tmp_dir = make_test_tmp_dir("guard_script_${i}")
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(tmp_dir)?
+                std.sys.Fs.write("${tmp_dir}\\${fname}", test_str_bytes("echo ok\n"))?
+                true
+            } catch { _ => false }
+            assert mk_ok
+            defer {
+                let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+            }
+
+            let allowed_non_strict = match guard.check_no_c_dir(tmp_dir, false) {
+                Result.Ok(report) => report.violations.len() == 0
+                Result.Err(_) => false
+            }
+            assert allowed_non_strict
+
+            let flagged_strict = match guard.check_no_c_dir(tmp_dir, true) {
+                Result.Ok(report) => report.violations.len() > 0
+                Result.Err(_) => false
+            }
+            assert flagged_strict
+        }
+    }
+}
+
+// ---- 4. Pure-Blood ZIP Round-Trip & Integrity Tests ----
+test "zip build write and extract round-trip preserves exact bytes and crc32" {
+    // IEEE CRC32 standard test vector
+    assert std.hash.crc32(std.bytes.of_str("123456789").view_of()) == 0xCBF43926u32
+
+    let small_data = test_str_bytes("tiny-raw-19")
+    let chunk = "BLOOD-PE-BUILDER-DEFLATE-ROUNDTRIP-LINE-0123456789ABCDEF\r\n"
+    let rep_data = test_str_bytes("${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}${chunk}")
+
+    let small_crc = std.hash.crc32(small_data.view_of())
+    let rep_crc = std.hash.crc32(rep_data.view_of())
+
+    let entries = Vec.new<zip.ZipInputEntry>()
+    entries.push(zip.ZipInputEntry { name: "small.bin", data: small_data.clone() })
+    entries.push(zip.ZipInputEntry { name: "nested/repeat.txt", data: rep_data.clone() })
+
+    let mem_zip = match zip.build_zip_bytes(entries.view_of()) {
+        Result.Ok(z) => z
+        Result.Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    assert mem_zip.len() > 0
+
+    let ex_small = match zip.extract_zip_entry(mem_zip.view_of(), "small.bin") {
+        Result.Ok(b) => b
+        Result.Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    assert test_bytes_eq(ex_small.view_of(), small_data.view_of())
+    assert std.hash.crc32(ex_small.view_of()) == small_crc
+
+    let ex_rep = match zip.extract_zip_entry(mem_zip.view_of(), "nested/repeat.txt") {
+        Result.Ok(b) => b
+        Result.Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    assert test_bytes_eq(ex_rep.view_of(), rep_data.view_of())
+    assert std.hash.crc32(ex_rep.view_of()) == rep_crc
+
+    // Missing entry name must fail
+    let missing_err = match zip.extract_zip_entry(mem_zip.view_of(), "does_not_exist.bin") {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert missing_err
+
+    // Path traversal entry name must fail
+    let traversal_err = match zip.extract_zip_entry(mem_zip.view_of(), "../escape.txt") {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert traversal_err
+
+    // Corrupting CRC32 field in Local File Header (offset 14..18) must fail integrity check
+    let corrupt_zip = mem_zip.clone()
+    if corrupt_zip.len() > 18u64 {
+        corrupt_zip[14] = corrupt_zip[14] ^ 0xFFu8
+    }
+    let crc_err = match zip.extract_zip_entry(corrupt_zip.view_of(), "small.bin") {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert crc_err
+
+    // Disk write + readback round-trip
+    provide { std.sys.Host, BuilderWin32 } {
+        let tmp_dir = make_test_tmp_dir("zip_disk")
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            true
+        } catch { _ => false }
+        assert mk_ok
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+
+        let zip_path = "${tmp_dir}\\bundle.zip"
+        let written_ok = match zip.write_zip_file(zip_path, entries.view_of()) {
+            Result.Ok(sz) => sz > 0u64
+            Result.Err(_) => false
+        }
+        assert written_ok
+
+        let disk_zip = try { std.sys.Fs.read(zip_path)? } catch { _ => Vec.new<u8>() }
+        assert disk_zip.len() > 0
+
+        let disk_rep = match zip.extract_zip_entry(disk_zip.view_of(), "nested/repeat.txt") {
+            Result.Ok(b) => b
+            Result.Err(_) => {
+                assert false
+                Vec.new<u8>()
+            }
+        }
+        assert test_bytes_eq(disk_rep.view_of(), rep_data.view_of())
+        assert std.hash.crc32(disk_rep.view_of()) == rep_crc
+    }
+}
+
+// ---- 5. PE Header Parser Valid Cases ----
+test "pe parse_pe_bytes accepts valid PE32+ GUI and PE32 CUI headers" {
+    let pe64 = make_test_pe(true, 2u16)
+    let pe64_ok = match pe.parse_pe_bytes(pe64.view_of()) {
+        Result.Ok(info) =>
+            info.is_pe32_plus
+                && info.magic == 0x020Bu16
+                && info.subsystem == 2u16
+                && info.subsystem_offset == 0x98u64 + 68u64
+                && info.checksum_offset == 0x98u64 + 64u64
+        Result.Err(_) => false
+    }
+    assert pe64_ok
+
+    let pe32 = make_test_pe(false, 3u16)
+    let pe32_ok = match pe.parse_pe_bytes(pe32.view_of()) {
+        Result.Ok(info) => !info.is_pe32_plus && info.magic == 0x010Bu16 && info.subsystem == 3u16
+        Result.Err(_) => false
+    }
+    assert pe32_ok
+}
+
+// ---- 6. PE Header Parser Invalid Cases ----
+test "pe parse_pe_bytes rejects truncated corrupt and out-of-bounds headers" {
+    let trunc = Vec.filled<u8>(0x20u64, 0u8)
+    let trunc_err = match pe.parse_pe_bytes(trunc.view_of()) {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert trunc_err
+
+    let bad_mz = make_test_pe(true, 2u16)
+    bad_mz[0] = 0x58u8
+    let bad_mz_err = match pe.parse_pe_bytes(bad_mz.view_of()) {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert bad_mz_err
+
+    let bad_pe = make_test_pe(true, 2u16)
+    bad_pe[0x80] = 0x58u8
+    let bad_pe_err = match pe.parse_pe_bytes(bad_pe.view_of()) {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert bad_pe_err
+
+    let bad_magic = make_test_pe(true, 2u16)
+    test_write_u16_le(mut bad_magic, 0x98u64, 0x9999u16)
+    let bad_magic_err = match pe.parse_pe_bytes(bad_magic.view_of()) {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert bad_magic_err
+
+    let bad_lfa = make_test_pe(true, 2u16)
+    test_write_u32_le(mut bad_lfa, 0x3Cu64, 0x00001000u32)
+    let bad_lfa_err = match pe.parse_pe_bytes(bad_lfa.view_of()) {
+        Result.Ok(_) => false
+        Result.Err(_) => true
+    }
+    assert bad_lfa_err
+}
+
+// ---- 7. Live set_gui_subsystem + patch_pe_checksum ----
+test "pe set_gui_subsystem and patch_pe_checksum update and verify temp PE file" {
+    provide { std.sys.Host, BuilderWin32, pe.ImageHlp } {
+        let tmp_dir = make_test_tmp_dir("pe_patch")
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            true
+        } catch { _ => false }
+        assert mk_ok
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+
+        let pe_path = "${tmp_dir}\\sample_cui.exe"
+        let pe_cui = make_test_pe(true, 3u16)
+        let write_ok = try {
+            std.sys.Fs.write(pe_path, pe_cui)?
+            true
+        } catch { _ => false }
+        assert write_ok
+
+        let patched_ok = match pe.set_gui_subsystem(pe_path) {
+            Result.Ok(info) => info.subsystem == 2u16 && info.checksum != 0u32
+            Result.Err(_) => false
+        }
+        assert patched_ok
+
+        let verified_ok = match pe.verify_pe_file(pe_path, true, true) {
+            Result.Ok(info) => info.subsystem == 2u16 && info.checksum != 0u32
+            Result.Err(_) => false
+        }
+        assert verified_ok
+
+        let recomputed_ok = match pe.patch_pe_checksum(pe_path) {
+            Result.Ok(sum) => sum != 0u32
+            Result.Err(_) => false
+        }
+        assert recomputed_ok
+    }
+}
+
+// ---- 8. loc scan_loc Accuracy Tests ----
+test "loc scan_loc reports exact blood and c counts with generic grouping" {
+    provide { std.sys.Host, BuilderWin32 } {
+        let tmp_dir = make_test_tmp_dir("loc_fixture")
+        let pkg_dir = "${tmp_dir}\\demo_pkg"
+        let src_dir = "${tmp_dir}\\src"
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(pkg_dir)?
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.write("${src_dir}\\main.blood", test_str_bytes("fn main() -> u8 {\n0u8\n}\n"))?
+            std.sys.Fs.write("${pkg_dir}\\one.blood", test_str_bytes("a\nb\nc\nd\n"))?
+            std.sys.Fs.write("${pkg_dir}\\two.c", test_str_bytes("int x = 1;\nint y = 2;\n"))?
+            true
+        } catch { _ => false }
+        assert mk_ok
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+
+        let matched = match loc.scan_loc(tmp_dir) {
+            Result.Ok(pkgs) => {
+                let found_root = false
+                let found_pkg = false
+                for i in 0..pkgs.len() {
+                    if pkgs[i].name == "root" {
+                        assert pkgs[i].blood_files == 1u64
+                        assert pkgs[i].blood_lines == 3u64
+                        found_root = true
+                    }
+                    if pkgs[i].name == "demo_pkg" {
+                        assert pkgs[i].blood_files == 1u64
+                        assert pkgs[i].blood_lines == 4u64
+                        assert pkgs[i].c_files == 1u64
+                        assert pkgs[i].c_lines == 2u64
+                        found_pkg = true
+                    }
+                }
+                found_root && found_pkg
+            }
+            Result.Err(_) => false
+        }
+        assert matched
+    }
+}
+
+// ---- 9. CLI parse_cli Valid Cases ----
+test "cli parse_cli accepts all 7 valid subcommands and help flags" {
+    let vpe_args = Vec.new<str>()
+    vpe_args.push("verify-pe")
+    vpe_args.push("bin\\app.exe")
+    vpe_args.push("--expect-gui")
+    let vpe_ok = match parse_cli(vpe_args.view_of()) {
+        Result.Ok(CliAction.VerifyPe { exe_path, expect_gui }) => exe_path == "bin\\app.exe" && expect_gui
+        _ => false
+    }
+    assert vpe_ok
+
+    let sgs_args = Vec.new<str>()
+    sgs_args.push("set-gui-subsystem")
+    sgs_args.push("bin\\app.exe")
+    let sgs_ok = match parse_cli(sgs_args.view_of()) {
+        Result.Ok(CliAction.SetGuiSubsystem { exe_path }) => exe_path == "bin\\app.exe"
+        _ => false
+    }
+    assert sgs_ok
+
+    let pcs_args = Vec.new<str>()
+    pcs_args.push("patch-checksum")
+    pcs_args.push("bin\\app.exe")
+    let pcs_ok = match parse_cli(pcs_args.view_of()) {
+        Result.Ok(CliAction.PatchChecksum { exe_path }) => exe_path == "bin\\app.exe"
+        _ => false
+    }
+    assert pcs_ok
+
+    let emb_args = Vec.new<str>()
+    emb_args.push("embed-rcdata")
+    emb_args.push("bin\\app.exe")
+    emb_args.push("101")
+    emb_args.push("payload.zip")
+    let emb_ok = match parse_cli(emb_args.view_of()) {
+        Result.Ok(CliAction.EmbedRcdata { exe_path, res_id, payload_path }) =>
+            exe_path == "bin\\app.exe" && res_id == 101u64 && payload_path == "payload.zip"
+        _ => false
+    }
+    assert emb_ok
+
+    let zip_args = Vec.new<str>()
+    zip_args.push("zip")
+    zip_args.push("out.zip")
+    zip_args.push("a.txt")
+    zip_args.push("dir/b.txt=local_b.txt")
+    let zip_ok = match parse_cli(zip_args.view_of()) {
+        Result.Ok(CliAction.Zip { out_path, entries }) =>
+            out_path == "out.zip" && entries.len() == 2u64 && entries[0] == "a.txt"
+        _ => false
+    }
+    assert zip_ok
+
+    let loc_pos_args = Vec.new<str>()
+    loc_pos_args.push("loc")
+    loc_pos_args.push("proj")
+    let loc_pos_ok = match parse_cli(loc_pos_args.view_of()) {
+        Result.Ok(CliAction.Loc { root }) => root == "proj"
+        _ => false
+    }
+    assert loc_pos_ok
+
+    let loc_flag_args = Vec.new<str>()
+    loc_flag_args.push("loc")
+    loc_flag_args.push("--root=other")
+    let loc_flag_ok = match parse_cli(loc_flag_args.view_of()) {
+        Result.Ok(CliAction.Loc { root }) => root == "other"
+        _ => false
+    }
+    assert loc_flag_ok
+
+    let cnc_args = Vec.new<str>()
+    cnc_args.push("--strict-scripts")
+    cnc_args.push("check-no-c")
+    cnc_args.push("repo")
+    let cnc_ok = match parse_cli(cnc_args.view_of()) {
+        Result.Ok(CliAction.CheckNoC { root, strict_scripts }) => root == "repo" && strict_scripts
+        _ => false
+    }
+    assert cnc_ok
+
+    let help_long = Vec.new<str>()
+    help_long.push("--help")
+    let hl_ok = match parse_cli(help_long.view_of()) {
+        Result.Ok(CliAction.Help) => true
+        _ => false
+    }
+    assert hl_ok
+
+    let help_short = Vec.new<str>()
+    help_short.push("-h")
+    let hs_ok = match parse_cli(help_short.view_of()) {
+        Result.Ok(CliAction.Help) => true
+        _ => false
+    }
+    assert hs_ok
+}
+
+// ---- 10. CLI parse_cli Invalid Cases ----
+test "cli parse_cli rejects empty unknown verbs flags missing values bad res_id and extra args" {
+    let empty = Vec.new<str>()
+    assert (match parse_cli(empty.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let bogus = Vec.new<str>()
+    bogus.push("bogus")
+    assert (match parse_cli(bogus.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let bad_flag = Vec.new<str>()
+    bad_flag.push("loc")
+    bad_flag.push("--nope")
+    assert (match parse_cli(bad_flag.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let missing_root = Vec.new<str>()
+    missing_root.push("loc")
+    missing_root.push("--root")
+    assert (match parse_cli(missing_root.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let missing_exe = Vec.new<str>()
+    missing_exe.push("verify-pe")
+    assert (match parse_cli(missing_exe.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let bad_res_id = Vec.new<str>()
+    bad_res_id.push("embed-rcdata")
+    bad_res_id.push("a.exe")
+    bad_res_id.push("notanumber")
+    bad_res_id.push("p.bin")
+    assert (match parse_cli(bad_res_id.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let zero_res_id = Vec.new<str>()
+    zero_res_id.push("embed-rcdata")
+    zero_res_id.push("a.exe")
+    zero_res_id.push("0")
+    zero_res_id.push("p.bin")
+    assert (match parse_cli(zero_res_id.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let extra_vpe = Vec.new<str>()
+    extra_vpe.push("verify-pe")
+    extra_vpe.push("a.exe")
+    extra_vpe.push("b.exe")
+    assert (match parse_cli(extra_vpe.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+
+    let zip_missing_entries = Vec.new<str>()
+    zip_missing_entries.push("zip")
+    zip_missing_entries.push("out.zip")
+    assert (match parse_cli(zip_missing_entries.view_of()) { Result.Err(_) => true, Result.Ok(_) => false })
+}

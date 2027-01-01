@@ -1,0 +1,326 @@
+// Unit and roundtrip tests for blood_png pure-Blood PNG encoder, verifier, and DIB helpers.
+
+priv fn test_read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn extract_idat_payload(png: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let pos: u64 = 8u64
+    while pos + 12u64 <= png.len() {
+        let clen = test_read_u32_be(png, pos).to_u64()
+        let is_idat = png[pos + 4u64] == 73u8
+            && png[pos + 5u64] == 68u8
+            && png[pos + 6u64] == 65u8
+            && png[pos + 7u64] == 84u8
+        if is_idat {
+            let start = pos + 8u64
+            for i in 0u64..clen {
+                out.push(png[start + i])
+            }
+        }
+        pos = pos + 12u64 + clen
+    }
+    out
+}
+
+test "test_png_encoder_probe" {
+    assert(png_encoder_probe())
+}
+
+test "png_signature_and_ihdr_rgba" {
+    let px: [u8; 8] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 128u8,
+    ]
+    match encode_rgba(px[0u64..8u64], 2, 1) {
+        .Ok(png) => {
+            assert(verify_signature(png.view_of()))
+            assert(is_valid_png(png.view_of()))
+            match parse_ihdr(png.view_of()) {
+                .Ok(hdr) => {
+                    assert(hdr.width == 2u32)
+                    assert(hdr.height == 1u32)
+                    assert(hdr.bit_depth == 8u8)
+                    assert(hdr.color_type == COLOR_TYPE_RGBA)
+                    assert(hdr.compression == 0u8)
+                    assert(hdr.filter == 0u8)
+                    assert(hdr.interlace == 0u8)
+                },
+                .Err(_) => assert(false),
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "all_chunk_crcs_valid" {
+    let px: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8,
+        40u8, 50u8, 60u8, 255u8,
+        70u8, 80u8, 90u8, 255u8,
+        100u8, 110u8, 120u8, 255u8,
+    ]
+    match encode_rgba(px[0u64..16u64], 2, 2) {
+        .Ok(png) => {
+            let pos: u64 = 8u64
+            let count: i32 = 0
+            while pos < png.len() {
+                let clen = test_read_u32_be(png.view_of(), pos).to_u64()
+                let crc_off = pos + 8u64 + clen
+                let expected = test_read_u32_be(png.view_of(), crc_off)
+                let actual = std.hash.crc32(png.view_of()[pos + 4u64..crc_off])
+                assert(actual == expected)
+                pos = crc_off + 4u64
+                count += 1
+            }
+            assert(count >= 3)
+            assert(pos == png.len())
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "roundtrip_rgba8" {
+    let px: [u8; 16] = [
+        255u8, 10u8, 20u8, 255u8,
+        30u8, 240u8, 50u8, 200u8,
+        60u8, 70u8, 230u8, 150u8,
+        80u8, 90u8, 100u8, 255u8,
+    ]
+    match encode_rgba(px[0u64..16u64], 2, 2) {
+        .Ok(png) => {
+            let idat = extract_idat_payload(png.view_of())
+            let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: 65536u64 })?
+            assert(raw.len() == 18u64)
+            assert(raw[0u64] == 0u8)
+            for i in 0u64..8u64 {
+                assert(raw[1u64 + i] == px[i])
+            }
+            assert(raw[9u64] == 0u8)
+            for i in 0u64..8u64 {
+                assert(raw[10u64 + i] == px[8u64 + i])
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "roundtrip_bgra8_padded_stride" {
+    let buf: [u8; 24] = [
+        1u8, 2u8, 3u8, 255u8,  4u8, 5u8, 6u8, 200u8,  0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+        7u8, 8u8, 9u8, 128u8,  10u8, 11u8, 12u8, 255u8, 0xEEu8, 0xFFu8, 0x00u8, 0x11u8,
+    ]
+    match encode_bgra_stride(buf[0u64..24u64], 2, 2, 12, DEFAULT_COMPRESSION_LEVEL) {
+        .Ok(png) => {
+            let idat = extract_idat_payload(png.view_of())
+            let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: 65536u64 })?
+            assert(raw.len() == 18u64)
+            assert(raw[0u64] == 0u8)
+            assert(raw[1u64] == 3u8)
+            assert(raw[2u64] == 2u8)
+            assert(raw[3u64] == 1u8)
+            assert(raw[4u64] == 255u8)
+            assert(raw[5u64] == 6u8)
+            assert(raw[6u64] == 5u8)
+            assert(raw[7u64] == 4u8)
+            assert(raw[8u64] == 200u8)
+            assert(raw[9u64] == 0u8)
+            assert(raw[10u64] == 9u8)
+            assert(raw[11u64] == 8u8)
+            assert(raw[12u64] == 7u8)
+            assert(raw[13u64] == 128u8)
+            assert(raw[14u64] == 12u8)
+            assert(raw[15u64] == 11u8)
+            assert(raw[16u64] == 10u8)
+            assert(raw[17u64] == 255u8)
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "roundtrip_rgb8" {
+    let px: [u8; 6] = [255u8, 128u8, 0u8, 10u8, 20u8, 30u8]
+    match encode_rgb(px[0u64..6u64], 2, 1) {
+        .Ok(png) => {
+            match verify_png(png.view_of()) {
+                .Ok(hdr) => assert(hdr.color_type == COLOR_TYPE_RGB),
+                .Err(_) => assert(false),
+            }
+            let idat = extract_idat_payload(png.view_of())
+            let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: 65536u64 })?
+            assert(raw.len() == 7u64)
+            assert(raw[0u64] == 0u8)
+            for i in 0u64..6u64 {
+                assert(raw[1u64 + i] == px[i])
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "roundtrip_1x1_variants" {
+    let rgba: [u8; 4] = [11u8, 22u8, 33u8, 44u8]
+    let rgb: [u8; 3] = [55u8, 66u8, 77u8]
+    match encode_rgba(rgba[0u64..4u64], 1, 1) {
+        .Ok(v) => assert(is_valid_png(v.view_of())),
+        .Err(_) => assert(false),
+    }
+    match encode_bgra(rgba[0u64..4u64], 1, 1) {
+        .Ok(v) => assert(is_valid_png(v.view_of())),
+        .Err(_) => assert(false),
+    }
+    match encode_rgb(rgb[0u64..3u64], 1, 1) {
+        .Ok(v) => assert(is_valid_png(v.view_of())),
+        .Err(_) => assert(false),
+    }
+}
+
+test "roundtrip_multi_row_gradient" {
+    let w: i32 = 8
+    let h: i32 = 6
+    let buf = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    let y: i32 = 0
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            buf.push((x * 32).to_u8())
+            buf.push((y * 40).to_u8())
+            buf.push(((x + y) * 16).to_u8())
+            buf.push(255u8)
+            x += 1
+        }
+        y += 1
+    }
+    match encode_rgba(buf.view_of(), w, h) {
+        .Ok(png) => {
+            assert(is_valid_png(png.view_of()))
+            let idat = extract_idat_payload(png.view_of())
+            let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: 65536u64 })?
+            let row_bytes = (w * 4).to_u64()
+            assert(raw.len() == (row_bytes + 1u64) * h.to_u64())
+            let ry: u64 = 0u64
+            while ry < h.to_u64() {
+                assert(raw[ry * (row_bytes + 1u64)] == 0u8)
+                let rx: u64 = 0u64
+                while rx < row_bytes {
+                    assert(raw[ry * (row_bytes + 1u64) + 1u64 + rx] == buf[ry * row_bytes + rx])
+                    rx += 1u64
+                }
+                ry += 1u64
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "invalid_inputs" {
+    let px: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    match encode_rgba(px[0u64..4u64], 0, 0) {
+        .Err(e) => assert(e == .InvalidDimensions),
+        .Ok(_) => assert(false),
+    }
+    match encode_rgba(px[0u64..4u64], -1, 4) {
+        .Err(e) => assert(e == .InvalidDimensions),
+        .Ok(_) => assert(false),
+    }
+    match encode_rgba(px[0u64..4u64], 65536, 65536) {
+        .Err(e) => assert(e == .SizeOverflow),
+        .Ok(_) => assert(false),
+    }
+    match encode_rgba_stride(px[0u64..4u64], 2, 1, 4, DEFAULT_COMPRESSION_LEVEL) {
+        .Err(e) => assert(e == .InvalidStride),
+        .Ok(_) => assert(false),
+    }
+    match encode_rgba(px[0u64..4u64], 2, 2) {
+        .Err(e) => assert(e == .BufferTooSmall),
+        .Ok(_) => assert(false),
+    }
+}
+
+test "verify_png_corruption_cases" {
+    let px: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+    match encode_rgba(px[0u64..4u64], 1, 1) {
+        .Ok(valid) => {
+            let bad_sig = Vec.with_capacity<u8>(valid.len())
+            for i in 0u64..valid.len() { bad_sig.push(valid[i]) }
+            bad_sig[0u64] = 0u8
+            match verify_png(bad_sig.view_of()) {
+                .Err(e) => assert(e == .BadSignature),
+                .Ok(_) => assert(false),
+            }
+
+            let bad_crc = Vec.with_capacity<u8>(valid.len())
+            for i in 0u64..valid.len() { bad_crc.push(valid[i]) }
+            bad_crc[30u64] = bad_crc[30u64] ^ 0xFFu8
+            match verify_png(bad_crc.view_of()) {
+                .Err(e) => assert(e == .BadCrc),
+                .Ok(_) => assert(false),
+            }
+
+            let bad_ihdr = Vec.with_capacity<u8>(valid.len())
+            for i in 0u64..valid.len() { bad_ihdr.push(valid[i]) }
+            bad_ihdr[11u64] = 12u8
+            match parse_ihdr(bad_ihdr.view_of()) {
+                .Err(e) => assert(e == .InvalidIhdr),
+                .Ok(_) => assert(false),
+            }
+
+            match verify_png(valid.view_of()[0u64..valid.len() - 4u64]) {
+                .Err(e) => assert(e == .TruncatedChunk),
+                .Ok(_) => assert(false),
+            }
+
+            let trailing = Vec.with_capacity<u8>(valid.len() + 2u64)
+            for i in 0u64..valid.len() { trailing.push(valid[i]) }
+            trailing.push(0xDEu8)
+            trailing.push(0xADu8)
+            match verify_png(trailing.view_of()) {
+                .Err(e) => assert(e == .TrailingData),
+                .Ok(_) => assert(false),
+            }
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+test "dib_helpers" {
+    assert(dib_stride(1u32, 24u16) == 4u64)
+    assert(dib_stride(3u32, 24u16) == 12u64)
+    assert(dib_stride(2u32, 32u16) == 8u64)
+
+    let dib24: [u8; 16] = [
+        1u8, 2u8, 3u8,  4u8, 5u8, 6u8,  0u8, 0u8,
+        7u8, 8u8, 9u8,  10u8, 11u8, 12u8,  0u8, 0u8,
+    ]
+    match dib_pixels_to_topdown_bgra(dib24[0u64..16u64], 2, 2, 24u16, false) {
+        .Ok(top) => {
+            assert(top.len() == 16u64)
+            assert(top[0u64] == 7u8)
+            assert(top[1u64] == 8u8)
+            assert(top[2u64] == 9u8)
+            assert(top[3u64] == 0xFFu8)
+            assert(top[8u64] == 1u8)
+            assert(top[9u64] == 2u8)
+            assert(top[10u64] == 3u8)
+            assert(top[11u64] == 0xFFu8)
+
+            match bgra_topdown_to_bottomup(top.view_of(), 2, 2) {
+                .Ok(bot) => {
+                    assert(bot[0u64] == 1u8)
+                    assert(bot[8u64] == 7u8)
+                },
+                .Err(_) => assert(false),
+            }
+        },
+        .Err(_) => assert(false),
+    }
+
+    match dib_pixels_to_topdown_bgra(dib24[0u64..16u64], 2, 2, 16u16, false) {
+        .Err(e) => assert(e == .InvalidBitDepth),
+        .Ok(_) => assert(false),
+    }
+}

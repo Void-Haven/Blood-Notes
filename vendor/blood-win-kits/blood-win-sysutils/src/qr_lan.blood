@@ -1,0 +1,1433 @@
+namespace blood_win_sysutils.qr_lan
+
+// ============================================================================
+// 1. Pure-Blood QR Code Encoder (ISO/IEC 18004 V1..V10, ECC Level M)
+//    ZERO FFI, ZERO external dependencies.
+// ============================================================================
+
+pub const QR_MAX_SIZE: i32 = 57
+pub const QR_MAX_MODULES: u64 = 3249
+pub const QR_MAX_BYTES: u64 = 213
+
+pub struct QrCode {
+    pub version: i32     // 1..10, 0 on failure
+    pub size: i32        // 21..57
+    pub modules: Vec<u8> // length = size * size (0 on failure), 1 = dark, 0 = light
+}
+
+pub fn qr_empty() -> QrCode {
+    QrCode {
+        version: 0i32,
+        size: 0i32,
+        modules: Vec.new<u8>(),
+    }
+}
+
+pub fn qr_module(qr: QrCode, x: i32, y: i32) -> u8 {
+    if qr.size <= 0i32 || x < 0i32 || y < 0i32 || x >= qr.size || y >= qr.size {
+        return 0u8
+    }
+    let idx = (y * qr.size + x).to_u64()
+    if idx >= qr.modules.len() {
+        return 0u8
+    }
+    qr.modules[idx]
+}
+
+@derive(Copy)
+priv struct QrVerSpec {
+    total_cw: i32
+    data_cw: i32
+    ec_per_blk: i32
+    g1_blocks: i32
+    g1_data: i32
+    g2_blocks: i32
+    g2_data: i32
+    cc_bits: i32
+    align_cnt: i32
+    align0: i32
+    align1: i32
+    align2: i32
+}
+
+priv fn qr_ver_spec(ver: i32) -> QrVerSpec {
+    match ver {
+        1 => QrVerSpec { total_cw:  26i32, data_cw:  16i32, ec_per_blk: 10i32, g1_blocks: 1i32, g1_data: 16i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 0i32, align0: 0i32, align1:  0i32, align2:  0i32 },
+        2 => QrVerSpec { total_cw:  44i32, data_cw:  28i32, ec_per_blk: 16i32, g1_blocks: 1i32, g1_data: 28i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 2i32, align0: 6i32, align1: 18i32, align2:  0i32 },
+        3 => QrVerSpec { total_cw:  70i32, data_cw:  44i32, ec_per_blk: 26i32, g1_blocks: 1i32, g1_data: 44i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 2i32, align0: 6i32, align1: 22i32, align2:  0i32 },
+        4 => QrVerSpec { total_cw: 100i32, data_cw:  64i32, ec_per_blk: 18i32, g1_blocks: 2i32, g1_data: 32i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 2i32, align0: 6i32, align1: 26i32, align2:  0i32 },
+        5 => QrVerSpec { total_cw: 134i32, data_cw:  86i32, ec_per_blk: 24i32, g1_blocks: 2i32, g1_data: 43i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 2i32, align0: 6i32, align1: 30i32, align2:  0i32 },
+        6 => QrVerSpec { total_cw: 172i32, data_cw: 108i32, ec_per_blk: 16i32, g1_blocks: 4i32, g1_data: 27i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 2i32, align0: 6i32, align1: 34i32, align2:  0i32 },
+        7 => QrVerSpec { total_cw: 196i32, data_cw: 124i32, ec_per_blk: 18i32, g1_blocks: 4i32, g1_data: 31i32, g2_blocks: 0i32, g2_data:  0i32, cc_bits:  8i32, align_cnt: 3i32, align0: 6i32, align1: 22i32, align2: 38i32 },
+        8 => QrVerSpec { total_cw: 242i32, data_cw: 154i32, ec_per_blk: 22i32, g1_blocks: 2i32, g1_data: 38i32, g2_blocks: 2i32, g2_data: 39i32, cc_bits:  8i32, align_cnt: 3i32, align0: 6i32, align1: 24i32, align2: 42i32 },
+        9 => QrVerSpec { total_cw: 292i32, data_cw: 182i32, ec_per_blk: 22i32, g1_blocks: 3i32, g1_data: 36i32, g2_blocks: 2i32, g2_data: 37i32, cc_bits:  8i32, align_cnt: 3i32, align0: 6i32, align1: 26i32, align2: 46i32 },
+        10 => QrVerSpec { total_cw: 346i32, data_cw: 216i32, ec_per_blk: 26i32, g1_blocks: 4i32, g1_data: 43i32, g2_blocks: 1i32, g2_data: 44i32, cc_bits: 16i32, align_cnt: 3i32, align0: 6i32, align1: 28i32, align2: 50i32 },
+        _ => QrVerSpec { total_cw: 0i32, data_cw: 0i32, ec_per_blk: 0i32, g1_blocks: 0i32, g1_data: 0i32, g2_blocks: 0i32, g2_data: 0i32, cc_bits: 0i32, align_cnt: 0i32, align0: 0i32, align1: 0i32, align2: 0i32 },
+    }
+}
+
+priv fn qr_align_at(spec: QrVerSpec, idx: i32) -> i32 {
+    match idx {
+        0 => spec.align0,
+        1 => spec.align1,
+        2 => spec.align2,
+        _ => 0i32,
+    }
+}
+
+priv struct GfTables {
+    exp: Vec<u8>
+    log: Vec<u8>
+}
+
+priv fn gf_init_tables() -> GfTables {
+    let exp = Vec.filled<u8>(512u64, 0u8)
+    let log = Vec.filled<u8>(256u64, 0u8)
+    let v: i32 = 1i32
+    for i in 0u64..255u64 {
+        let vb = v.to_u8()
+        exp[i] = vb
+        exp[i + 255u64] = vb
+        log[v.to_u64()] = i.to_u8()
+        v = v << 1
+        if (v & 0x100i32) != 0i32 {
+            v = v ^ 0x11Di32
+        }
+    }
+    exp[510u64] = exp[0u64]
+    exp[511u64] = exp[1u64]
+    log[0u64] = 0u8
+    GfTables {
+        exp: move exp,
+        log: move log,
+    }
+}
+
+priv fn gf_mul_tbl(gf: GfTables, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        return 0u8
+    }
+    gf.exp[gf.log[a.to_u64()].to_u64() + gf.log[b.to_u64()].to_u64()]
+}
+
+pub fn qr_gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        return 0u8
+    }
+    let gf = gf_init_tables()
+    gf_mul_tbl(gf, a, b)
+}
+
+priv fn rs_compute_ec_with_gf(gf: GfTables, data: [u8], ec_len: u64) -> Vec<u8> {
+    if ec_len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let gen = Vec.filled<u8>(ec_len + 1u64, 0u8)
+    gen[0u64] = 1u8
+    for i in 0u64..ec_len {
+        let j = i + 1u64
+        while j >= 1u64 {
+            gen[j] = gen[j] ^ gf_mul_tbl(gf, gen[j - 1u64], gf.exp[i])
+            j -= 1u64
+        }
+    }
+
+    let rem = Vec.filled<u8>(ec_len, 0u8)
+    for i in 0u64..data.len() {
+        let factor = data[i] ^ rem[0u64]
+        for j in 0u64..(ec_len - 1u64) {
+            rem[j] = rem[j + 1u64]
+        }
+        rem[ec_len - 1u64] = 0u8
+        for j in 0u64..ec_len {
+            rem[j] = rem[j] ^ gf_mul_tbl(gf, gen[j + 1u64], factor)
+        }
+    }
+    rem
+}
+
+pub fn qr_rs_compute_ec(data: [u8], ec_len: u64) -> Vec<u8> {
+    let gf = gf_init_tables()
+    rs_compute_ec_with_gf(gf, data, ec_len)
+}
+
+priv fn push_bits(mut buf: Vec<u8>, bitpos: i32, val: u32, nbits: i32) -> i32 {
+    let bp = bitpos
+    let i = nbits - 1i32
+    while i >= 0i32 {
+        let bit = (val >> i.to_u32()) & 1u32
+        if bit != 0u32 {
+            let byte_idx = (bp >> 3).to_u64()
+            let shift = (bp & 7i32).to_u32()
+            buf[byte_idx] = (buf[byte_idx].to_u32() | (0x80u32 >> shift)).to_u8()
+        }
+        bp += 1i32
+        i -= 1i32
+    }
+    bp
+}
+
+priv fn set_func_mod(mut mods: Vec<u8>, mut is_func: Vec<u8>, sz: i32, x: i32, y: i32, dark: bool) {
+    if x < 0i32 || y < 0i32 || x >= sz || y >= sz {
+        return
+    }
+    let idx = (y * sz + x).to_u64()
+    mods[idx] = if dark { 1u8 } else { 0u8 }
+    is_func[idx] = 1u8
+}
+
+priv fn draw_finder(mut mods: Vec<u8>, mut is_func: Vec<u8>, sz: i32, ox: i32, oy: i32) {
+    for dy in -1i32..8i32 {
+        for dx in -1i32..8i32 {
+            let x = ox + dx
+            let y = oy + dy
+            if x < 0i32 || y < 0i32 || x >= sz || y >= sz {
+                continue
+            }
+            let dark = if dx >= 0i32 && dx <= 6i32 && dy >= 0i32 && dy <= 6i32 {
+                dx == 0i32 || dx == 6i32 || dy == 0i32 || dy == 6i32 ||
+                    (dx >= 2i32 && dx <= 4i32 && dy >= 2i32 && dy <= 4i32)
+            } else {
+                false
+            }
+            set_func_mod(mut mods, mut is_func, sz, x, y, dark)
+        }
+    }
+}
+
+priv fn draw_align(mut mods: Vec<u8>, mut is_func: Vec<u8>, sz: i32, cx: i32, cy: i32) {
+    for dy in -2i32..3i32 {
+        for dx in -2i32..3i32 {
+            let adx = if dx < 0i32 { -dx } else { dx }
+            let ady = if dy < 0i32 { -dy } else { dy }
+            let m = if adx > ady { adx } else { ady }
+            set_func_mod(mut mods, mut is_func, sz, cx + dx, cy + dy, m != 1i32)
+        }
+    }
+}
+
+pub fn qr_compute_format_info_m(mask: i32) -> u32 {
+    let data = (mask & 7i32).to_u32() // ECC M = 00 -> (0 << 3) | mask
+    let rem = data << 10u32
+    let i = 4i32
+    while i >= 0i32 {
+        if (rem & (1u32 << (i + 10i32).to_u32())) != 0u32 {
+            rem = rem ^ (0x537u32 << i.to_u32())
+        }
+        i -= 1i32
+    }
+    ((data << 10u32) | rem) ^ 0x5412u32
+}
+
+pub fn qr_compute_version_info(ver: i32) -> u32 {
+    let v = ver.to_u32()
+    let rem = v << 12u32
+    let i = 5i32
+    while i >= 0i32 {
+        if (rem & (1u32 << (i + 12i32).to_u32())) != 0u32 {
+            rem = rem ^ (0x1F25u32 << i.to_u32())
+        }
+        i -= 1i32
+    }
+    (v << 12u32) | rem
+}
+
+priv fn write_format_bits(mut mods: Vec<u8>, mut is_func: Vec<u8>, sz: i32, mask: i32) {
+    let fmt = qr_compute_format_info_m(mask)
+
+    for i in 0i32..6i32 {
+        set_func_mod(mut mods, mut is_func, sz, i, 8i32, ((fmt >> (14i32 - i).to_u32()) & 1u32) != 0u32)
+    }
+    set_func_mod(mut mods, mut is_func, sz, 7i32, 8i32, ((fmt >> 8u32) & 1u32) != 0u32)
+
+    set_func_mod(mut mods, mut is_func, sz, 8i32, 8i32, ((fmt >> 7u32) & 1u32) != 0u32)
+    set_func_mod(mut mods, mut is_func, sz, 8i32, 7i32, ((fmt >> 6u32) & 1u32) != 0u32)
+    for i in 0i32..6i32 {
+        let bit_pos = 5i32 - i
+        set_func_mod(mut mods, mut is_func, sz, 8i32, bit_pos, ((fmt >> bit_pos.to_u32()) & 1u32) != 0u32)
+    }
+
+    for i in 0i32..7i32 {
+        set_func_mod(mut mods, mut is_func, sz, 8i32, sz - 1i32 - i, ((fmt >> (14i32 - i).to_u32()) & 1u32) != 0u32)
+    }
+
+    for i in 0i32..8i32 {
+        set_func_mod(mut mods, mut is_func, sz, sz - 8i32 + i, 8i32, ((fmt >> (7i32 - i).to_u32()) & 1u32) != 0u32)
+    }
+}
+
+priv fn mask_bit(mask: i32, x: i32, y: i32) -> bool {
+    match mask {
+        0 => ((y + x) & 1i32) == 0i32,
+        1 => (y & 1i32) == 0i32,
+        2 => (x % 3i32) == 0i32,
+        3 => ((y + x) % 3i32) == 0i32,
+        4 => (((y / 2i32) + (x / 3i32)) & 1i32) == 0i32,
+        5 => ((y * x) % 2i32 + (y * x) % 3i32) == 0i32,
+        6 => (((y * x) % 2i32 + (y * x) % 3i32) & 1i32) == 0i32,
+        _ => (((y + x) % 2i32 + (y * x) % 3i32) & 1i32) == 0i32,
+    }
+}
+
+priv fn score_penalty(mods: [u8], sz: i32) -> i32 {
+    let penalty: i32 = 0i32
+
+    // Rule 1: 5+ same-color modules in a row or column
+    for y in 0i32..sz {
+        let run_len: i32 = 1i32
+        let prev = mods[(y * sz).to_u64()]
+        for x in 1i32..sz {
+            let cur = mods[(y * sz + x).to_u64()]
+            if cur == prev {
+                run_len += 1i32
+            } else {
+                if run_len >= 5i32 {
+                    penalty += 3i32 + (run_len - 5i32)
+                }
+                prev = cur
+                run_len = 1i32
+            }
+        }
+        if run_len >= 5i32 {
+            penalty += 3i32 + (run_len - 5i32)
+        }
+    }
+    for x in 0i32..sz {
+        let run_len: i32 = 1i32
+        let prev = mods[x.to_u64()]
+        for y in 1i32..sz {
+            let cur = mods[(y * sz + x).to_u64()]
+            if cur == prev {
+                run_len += 1i32
+            } else {
+                if run_len >= 5i32 {
+                    penalty += 3i32 + (run_len - 5i32)
+                }
+                prev = cur
+                run_len = 1i32
+            }
+        }
+        if run_len >= 5i32 {
+            penalty += 3i32 + (run_len - 5i32)
+        }
+    }
+
+    // Rule 2: 2x2 same-color blocks
+    for y in 0i32..(sz - 1i32) {
+        for x in 0i32..(sz - 1i32) {
+            let c = mods[(y * sz + x).to_u64()]
+            if mods[(y * sz + x + 1i32).to_u64()] == c &&
+                mods[((y + 1i32) * sz + x).to_u64()] == c &&
+                mods[((y + 1i32) * sz + x + 1i32).to_u64()] == c {
+                penalty += 3i32
+            }
+        }
+    }
+
+    // Rule 3: 1:1:3:1:1 finder-like ratio with 4 light modules on either side
+    for y in 0i32..sz {
+        let row_off = y * sz
+        for x in 0i32..(sz - 10i32) {
+            let b = (row_off + x).to_u64()
+            if mods[b] == 1u8 && mods[b + 1u64] == 0u8 && mods[b + 2u64] == 1u8 &&
+                mods[b + 3u64] == 1u8 && mods[b + 4u64] == 1u8 && mods[b + 5u64] == 0u8 &&
+                mods[b + 6u64] == 1u8 && mods[b + 7u64] == 0u8 && mods[b + 8u64] == 0u8 &&
+                mods[b + 9u64] == 0u8 && mods[b + 10u64] == 0u8 {
+                penalty += 40i32
+            }
+            if mods[b] == 0u8 && mods[b + 1u64] == 0u8 && mods[b + 2u64] == 0u8 &&
+                mods[b + 3u64] == 0u8 && mods[b + 4u64] == 1u8 && mods[b + 5u64] == 0u8 &&
+                mods[b + 6u64] == 1u8 && mods[b + 7u64] == 1u8 && mods[b + 8u64] == 1u8 &&
+                mods[b + 9u64] == 0u8 && mods[b + 10u64] == 1u8 {
+                penalty += 40i32
+            }
+        }
+    }
+    let sz_u = sz.to_u64()
+    for x in 0i32..sz {
+        for y in 0i32..(sz - 10i32) {
+            let b = (y * sz + x).to_u64()
+            if mods[b] == 1u8 && mods[b + sz_u] == 0u8 && mods[b + 2u64 * sz_u] == 1u8 &&
+                mods[b + 3u64 * sz_u] == 1u8 && mods[b + 4u64 * sz_u] == 1u8 && mods[b + 5u64 * sz_u] == 0u8 &&
+                mods[b + 6u64 * sz_u] == 1u8 && mods[b + 7u64 * sz_u] == 0u8 && mods[b + 8u64 * sz_u] == 0u8 &&
+                mods[b + 9u64 * sz_u] == 0u8 && mods[b + 10u64 * sz_u] == 0u8 {
+                penalty += 40i32
+            }
+            if mods[b] == 0u8 && mods[b + sz_u] == 0u8 && mods[b + 2u64 * sz_u] == 0u8 &&
+                mods[b + 3u64 * sz_u] == 0u8 && mods[b + 4u64 * sz_u] == 1u8 && mods[b + 5u64 * sz_u] == 0u8 &&
+                mods[b + 6u64 * sz_u] == 1u8 && mods[b + 7u64 * sz_u] == 1u8 && mods[b + 8u64 * sz_u] == 1u8 &&
+                mods[b + 9u64 * sz_u] == 0u8 && mods[b + 10u64 * sz_u] == 1u8 {
+                penalty += 40i32
+            }
+        }
+    }
+
+    // Rule 4: Balance of dark modules vs 50%
+    let total = sz * sz
+    let dark: i32 = 0i32
+    for i in 0u64..total.to_u64() {
+        if mods[i] != 0u8 {
+            dark += 1i32
+        }
+    }
+    let k = dark * 20i32 - total * 10i32
+    let ak = if k < 0i32 { -k } else { k }
+    let steps = ak / total
+    penalty += steps * 10i32
+
+    penalty
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn qr_encode(text: str) -> QrCode {
+    let raw = std.bytes.of_str(text)
+    let len = raw.len()
+    if len == 0u64 || len > QR_MAX_BYTES {
+        return qr_empty()
+    }
+
+    let gf = gf_init_tables()
+
+    let ver: i32 = 0i32
+    for v in 1i32..11i32 {
+        let s = qr_ver_spec(v)
+        let cap_bytes = (s.data_cw * 8i32 - 4i32 - s.cc_bits) / 8i32
+        if len.to_i32() <= cap_bytes {
+            ver = v
+            break
+        }
+    }
+    if ver == 0i32 {
+        return qr_empty()
+    }
+
+    let spec = qr_ver_spec(ver)
+    let sz = 17i32 + 4i32 * ver
+    let mod_count = (sz * sz).to_u64()
+
+    // 1. Build data bit stream
+    let data_cw = Vec.filled<u8>(256u64, 0u8)
+    let bitpos: i32 = 0i32
+    let max_bits = spec.data_cw * 8i32
+
+    bitpos = push_bits(mut data_cw, bitpos, 0x4u32, 4i32) // Byte mode
+    bitpos = push_bits(mut data_cw, bitpos, len.to_u32(), spec.cc_bits)
+    for i in 0u64..len {
+        bitpos = push_bits(mut data_cw, bitpos, raw[i].to_u32(), 8i32)
+    }
+    for _i in 0i32..4i32 {
+        if bitpos >= max_bits {
+            break
+        }
+        bitpos = push_bits(mut data_cw, bitpos, 0u32, 1i32)
+    }
+    while (bitpos & 7i32) != 0i32 && bitpos < max_bits {
+        bitpos = push_bits(mut data_cw, bitpos, 0u32, 1i32)
+    }
+    let pad: i32 = 0i32
+    while bitpos < max_bits {
+        let pv = if (pad & 1i32) != 0i32 { 0x11u32 } else { 0xECu32 }
+        bitpos = push_bits(mut data_cw, bitpos, pv, 8i32)
+        pad += 1i32
+    }
+
+    // 2. Split into blocks, compute Reed-Solomon EC, and interleave
+    let total_blocks = spec.g1_blocks + spec.g2_blocks
+    let blk_data = Vec.with_capacity<Vec<u8>>(total_blocks.to_u64())
+    let blk_ec = Vec.with_capacity<Vec<u8>>(total_blocks.to_u64())
+    let blk_dlen = Vec.with_capacity<i32>(total_blocks.to_u64())
+    let d_off: u64 = 0u64
+    let max_dlen: i32 = 0i32
+
+    for b in 0i32..total_blocks {
+        let dlen = if b < spec.g1_blocks { spec.g1_data } else { spec.g2_data }
+        blk_dlen.push(dlen)
+        if dlen > max_dlen {
+            max_dlen = dlen
+        }
+        let one_data = Vec.with_capacity<u8>(dlen.to_u64())
+        for j in 0u64..dlen.to_u64() {
+            one_data.push(data_cw[d_off + j])
+        }
+        d_off += dlen.to_u64()
+        let one_ec = rs_compute_ec_with_gf(gf, one_data, spec.ec_per_blk.to_u64())
+        blk_data.push(move one_data)
+        blk_ec.push(move one_ec)
+    }
+
+    let final_cw = Vec.with_capacity<u8>(spec.total_cw.to_u64())
+    for col in 0i32..max_dlen {
+        for b in 0i32..total_blocks {
+            let bu = b.to_u64()
+            if col < blk_dlen[bu] {
+                final_cw.push(blk_data[bu][col.to_u64()])
+            }
+        }
+    }
+    for col in 0i32..spec.ec_per_blk {
+        for b in 0i32..total_blocks {
+            let bu = b.to_u64()
+            final_cw.push(blk_ec[bu][col.to_u64()])
+        }
+    }
+
+    // 3. Populate function patterns
+    let base_mods = Vec.filled<u8>(mod_count, 0u8)
+    let is_func = Vec.filled<u8>(mod_count, 0u8)
+
+    draw_finder(mut base_mods, mut is_func, sz, 0i32, 0i32)
+    draw_finder(mut base_mods, mut is_func, sz, sz - 7i32, 0i32)
+    draw_finder(mut base_mods, mut is_func, sz, 0i32, sz - 7i32)
+
+    for i in 0i32..9i32 {
+        set_func_mod(mut base_mods, mut is_func, sz, i, 8i32, false)
+        set_func_mod(mut base_mods, mut is_func, sz, 8i32, i, false)
+    }
+    for i in (sz - 8i32)..sz {
+        set_func_mod(mut base_mods, mut is_func, sz, i, 8i32, false)
+    }
+    for i in (sz - 7i32)..sz {
+        set_func_mod(mut base_mods, mut is_func, sz, 8i32, i, false)
+    }
+    set_func_mod(mut base_mods, mut is_func, sz, 8i32, sz - 8i32, true) // Always-dark module
+
+    for i in 8i32..(sz - 8i32) {
+        let dark = (i & 1i32) == 0i32
+        set_func_mod(mut base_mods, mut is_func, sz, i, 6i32, dark)
+        set_func_mod(mut base_mods, mut is_func, sz, 6i32, i, dark)
+    }
+
+    for iy in 0i32..spec.align_cnt {
+        for ix in 0i32..spec.align_cnt {
+            let cx = qr_align_at(spec, ix)
+            let cy = qr_align_at(spec, iy)
+            if (cx < 9i32 && cy < 9i32) ||
+                (cx > sz - 10i32 && cy < 9i32) ||
+                (cx < 9i32 && cy > sz - 10i32) {
+                continue
+            }
+            draw_align(mut base_mods, mut is_func, sz, cx, cy)
+        }
+    }
+
+    if ver >= 7i32 {
+        let vinfo = qr_compute_version_info(ver)
+        for i in 0i32..18i32 {
+            let dark = ((vinfo >> i.to_u32()) & 1u32) != 0u32
+            let a = sz - 11i32 + (i % 3i32)
+            let b = i / 3i32
+            set_func_mod(mut base_mods, mut is_func, sz, a, b, dark)
+            set_func_mod(mut base_mods, mut is_func, sz, b, a, dark)
+        }
+    }
+
+    // 4. Place data + EC bits in zig-zag columns
+    let total_bits = final_cw.len().to_i32() * 8i32
+    let bit_idx: i32 = 0i32
+    let up = true
+    let rx = sz - 1i32
+    while rx >= 1i32 {
+        if rx == 6i32 {
+            rx -= 1i32
+        }
+        for step in 0i32..sz {
+            let y = if up { sz - 1i32 - step } else { step }
+            for col in 0i32..2i32 {
+                let x = rx - col
+                let idx = (y * sz + x).to_u64()
+                if is_func[idx] == 0u8 {
+                    let bit: u8 = if bit_idx < total_bits {
+                        let b = (final_cw[(bit_idx >> 3).to_u64()].to_u32() >> (7i32 - (bit_idx & 7i32)).to_u32()) & 1u32
+                        bit_idx += 1i32
+                        b.to_u8()
+                    } else {
+                        0u8
+                    }
+                    base_mods[idx] = bit
+                }
+            }
+        }
+        up = !up
+        rx -= 2i32
+    }
+
+    // 5. Evaluate masks 0..7 and select lowest penalty
+    let best_mask: i32 = 0i32
+    let best_pen: i32 = 0x7FFFFFFFi32
+
+    for m in 0i32..8i32 {
+        let cand = clone_u8_vec(base_mods)
+        for y in 0i32..sz {
+            for x in 0i32..sz {
+                let idx = (y * sz + x).to_u64()
+                if is_func[idx] == 0u8 && mask_bit(m, x, y) {
+                    cand[idx] = cand[idx] ^ 1u8
+                }
+            }
+        }
+        write_format_bits(mut cand, mut is_func, sz, m)
+        let pen = score_penalty(cand, sz)
+        if pen < best_pen {
+            best_pen = pen
+            best_mask = m
+        }
+    }
+
+    // 6. Output final best masked matrix
+    let out_mods = clone_u8_vec(base_mods)
+    for y in 0i32..sz {
+        for x in 0i32..sz {
+            let idx = (y * sz + x).to_u64()
+            if is_func[idx] == 0u8 && mask_bit(best_mask, x, y) {
+                out_mods[idx] = out_mods[idx] ^ 1u8
+            }
+        }
+    }
+    write_format_bits(mut out_mods, mut is_func, sz, best_mask)
+
+    QrCode {
+        version: ver,
+        size: sz,
+        modules: move out_mods,
+    }
+}
+
+pub fn qr_render_ascii(qr: QrCode, quiet: i32) -> str {
+    if qr.version <= 0i32 || qr.size <= 0i32 || qr.size > QR_MAX_SIZE {
+        return ""
+    }
+    let need = (qr.size * qr.size).to_u64()
+    if need > QR_MAX_MODULES || qr.modules.len() < need {
+        return ""
+    }
+    let q = if quiet < 0i32 { 0i32 } else { quiet }
+    let total = qr.size + q * 2i32
+    let out = std.bytes.Bytes.with_capacity((total * (total + 1i32)).to_u64())
+    for ry in 0i32..total {
+        let my = ry - q
+        for rx in 0i32..total {
+            let mx = rx - q
+            let dark = mx >= 0i32 && my >= 0i32 && mx < qr.size && my < qr.size && qr_module(qr, mx, my) != 0u8
+            out.push_byte(if dark { '#' } else { ' ' })
+        }
+        out.push_byte('\n')
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+// ============================================================================
+// 2. Pure-Blood ASCII, Endian, HTTP/1.x, URL Percent-Decode & Safe LAN Path
+// ============================================================================
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_digit_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    try { b.to_str()? } catch { _ => "" }
+}
+
+priv fn trim_ascii_bytes(data: [u8]) -> [u8] {
+    let s: u64 = 0
+    let e = data.len()
+    while s < e && (data[s] == ' ' || data[s] == '\t' || data[s] == '\r' || data[s] == '\n') {
+        s += 1
+    }
+    while e > s && (data[e - 1] == ' ' || data[e - 1] == '\t' || data[e - 1] == '\r' || data[e - 1] == '\n') {
+        e -= 1
+    }
+    data[s..e]
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    bytes_to_str_lossy(trim_ascii_bytes(std.bytes.of_str(s)))
+}
+
+priv fn find_byte(hay: [u8], start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < hay.len() {
+        if hay[i] == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_sub_bytes(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() { return .Some(start) }
+    if start + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_sub_ci(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    if needle.is_empty() { return .Some(start) }
+    if start + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i = start
+    while i <= limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if ascii_lower(hay[i + j]) != ascii_lower(needle[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_param_value(header_val: str, param_name: str) -> str {
+    let raw = std.bytes.of_str(header_val)
+    let key = std.bytes.of_str(param_name)
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let .Some(idx) = find_sub_ci(raw, pos, key) else { return "" }
+        let before_ok = idx == 0 || raw[idx - 1] == ';' || raw[idx - 1] == ' ' || raw[idx - 1] == '\t'
+        let after = idx + key.len()
+        if !before_ok || after >= raw.len() {
+            pos = idx + 1
+            continue
+        }
+        let j = after
+        while j < raw.len() && (raw[j] == ' ' || raw[j] == '\t') { j += 1 }
+        if j >= raw.len() || raw[j] != '=' {
+            pos = idx + 1
+            continue
+        }
+        j += 1
+        while j < raw.len() && (raw[j] == ' ' || raw[j] == '\t') { j += 1 }
+        if j >= raw.len() { return "" }
+        if raw[j] == '"' {
+            let vstart = j + 1
+            let vend = vstart
+            while vend < raw.len() && raw[vend] != '"' { vend += 1 }
+            return bytes_to_str_lossy(raw[vstart..vend])
+        }
+        let vstart = j
+        let vend = vstart
+        while vend < raw.len() && raw[vend] != ';' && raw[vend] != '\r' && raw[vend] != '\n' && raw[vend] != ' ' && raw[vend] != '\t' {
+            vend += 1
+        }
+        return bytes_to_str_lossy(raw[vstart..vend])
+    }
+    ""
+}
+
+// ---- Byte Buffer Endian Helpers ----
+pub fn buf_read_u16_le(buf: [u8], off: u64) -> u16 {
+    if off + 2 > buf.len() { return 0u16 }
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+pub fn buf_write_u16_le(mut buf: [u8], off: u64, v: u16) {
+    if off + 2 > buf.len() { return }
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu16).to_u8()
+}
+
+pub fn buf_read_u16_be(buf: [u8], off: u64) -> u16 {
+    if off + 2 > buf.len() { return 0u16 }
+    (buf[off].to_u16() << 8) | buf[off + 1].to_u16()
+}
+
+pub fn buf_write_u16_be(mut buf: [u8], off: u64, v: u16) {
+    if off + 2 > buf.len() { return }
+    buf[off] = ((v >> 8) & 0xFFu16).to_u8()
+    buf[off + 1] = (v & 0xFFu16).to_u8()
+}
+
+pub fn buf_read_u32_le(buf: [u8], off: u64) -> u32 {
+    if off + 4 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+pub fn buf_write_u32_le(mut buf: [u8], off: u64, v: u32) {
+    if off + 4 > buf.len() { return }
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+pub fn buf_read_u32_be(buf: [u8], off: u64) -> u32 {
+    if off + 4 > buf.len() { return 0u32 }
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+pub fn buf_write_u32_be(mut buf: [u8], off: u64, v: u32) {
+    if off + 4 > buf.len() { return }
+    buf[off] = ((v >> 24) & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+pub fn buf_read_u64_le(buf: [u8], off: u64) -> u64 {
+    if off + 8 > buf.len() { return 0u64 }
+    buf_read_u32_le(buf, off).to_u64() | (buf_read_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+pub fn buf_write_u64_le(mut buf: [u8], off: u64, v: u64) {
+    if off + 8 > buf.len() { return }
+    buf_write_u32_le(mut buf, off, (v & 0xFFFFFFFFu64).to_u32())
+    buf_write_u32_le(mut buf, off + 4, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+// ---- HTTP/1.x Types & Functions ----
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub is_inline: bool
+    pub content_length: u64
+    pub content_type: str
+    pub boundary: str
+    pub header_end: u64
+    pub headers: Vec<(str, str)>
+}
+
+pub fn parse_http_request(raw: [u8]) -> Option<HttpRequest> {
+    if raw.is_empty() { return .None }
+
+    let req_line_end: u64 = raw.len()
+    let line_sep_len: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' {
+            req_line_end = i
+            line_sep_len = 2
+            break
+        }
+        if raw[i] == '\n' {
+            req_line_end = i
+            line_sep_len = 1
+            break
+        }
+    }
+
+    let req_line = trim_ascii_bytes(raw[0..req_line_end])
+    if req_line.is_empty() { return .None }
+
+    let .Some(sp1) = find_byte(req_line, 0, ' ') else { return .None }
+    let method = bytes_to_str_lossy(req_line[0..sp1])
+    if method.is_empty() { return .None }
+
+    let tstart = sp1 + 1
+    while tstart < req_line.len() && req_line[tstart] == ' ' { tstart += 1 }
+    if tstart >= req_line.len() { return .None }
+
+    let tend = tstart
+    while tend < req_line.len() && req_line[tend] != ' ' { tend += 1 }
+    let target = bytes_to_str_lossy(req_line[tstart..tend])
+    if target.is_empty() { return .None }
+
+    let path = target.clone()
+    let query = ""
+    let is_inline = false
+    let tbytes = std.bytes.of_str(target)
+    if find_byte(tbytes, 0, '?') is .Some(qidx) {
+        path = bytes_to_str_lossy(tbytes[0..qidx])
+        query = bytes_to_str_lossy(tbytes[qidx + 1..tbytes.len()])
+        if find_sub_bytes(std.bytes.of_str(query), 0, std.bytes.of_str("inline=1")) is .Some(_) {
+            is_inline = true
+        }
+    }
+
+    let header_end = raw.len()
+    let headers_limit = raw.len()
+    if find_sub_bytes(raw, 0, std.bytes.of_str("\r\n\r\n")) is .Some(he) {
+        headers_limit = he
+        header_end = he + 4
+    } else if find_sub_bytes(raw, 0, std.bytes.of_str("\n\n")) is .Some(he2) {
+        headers_limit = he2
+        header_end = he2 + 2
+    }
+
+    let headers = Vec.new<(str, str)>()
+    let content_length: u64 = 0
+    let saw_content_length = false
+    let content_type = ""
+    let boundary = ""
+
+    let pos = req_line_end + line_sep_len
+    while pos < headers_limit {
+        let lend = pos
+        while lend < headers_limit && raw[lend] != '\r' && raw[lend] != '\n' {
+            lend += 1
+        }
+        let line = raw[pos..lend]
+        if find_byte(line, 0, ':') is .Some(colon) {
+            let hname = trim_ascii_str(bytes_to_str_lossy(line[0..colon]))
+            let hval = trim_ascii_str(bytes_to_str_lossy(line[colon + 1..line.len()]))
+            if !hname.is_empty() {
+                if eq_ignore_ascii_case(hname, "Content-Length") {
+                    if saw_content_length {
+                        return .None
+                    }
+                    saw_content_length = true
+                    let .Some(cl) = parse_u64_dec(hval) else { return .None }
+                    content_length = cl
+                } else if eq_ignore_ascii_case(hname, "Transfer-Encoding") {
+                    return .None
+                } else if eq_ignore_ascii_case(hname, "Content-Type") {
+                    content_type = hval.clone()
+                    let b = extract_param_value(hval, "boundary")
+                    if !b.is_empty() { boundary = b }
+                }
+                headers.push((hname, hval))
+            }
+        }
+        if lend < headers_limit && raw[lend] == '\r' && lend + 1 < headers_limit && raw[lend + 1] == '\n' {
+            pos = lend + 2
+        } else {
+            pos = lend + 1
+        }
+    }
+
+    .Some(HttpRequest {
+        method: method,
+        target: target,
+        path: path.clone(),
+        query: query,
+        is_inline: is_inline,
+        content_length: content_length,
+        content_type: content_type,
+        boundary: boundary,
+        header_end: header_end,
+        headers: move headers,
+    })
+}
+
+pub fn extract_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() || key.is_empty() { return .None }
+    let raw = std.bytes.of_str(query)
+    let klen = key.len()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let amp = raw.len()
+        for i in pos..raw.len() {
+            if raw[i] == '&' {
+                amp = i
+                break
+            }
+        }
+        let seg = raw[pos..amp]
+        if seg.len() > klen && seg[klen] == '=' {
+            let kpart = bytes_to_str_lossy(seg[0..klen])
+            if kpart == key {
+                let val = bytes_to_str_lossy(seg[(klen + 1)..seg.len()])
+                if !val.is_empty() {
+                    return .Some(val)
+                }
+            }
+        }
+        pos = if amp < raw.len() { amp + 1 } else { raw.len() }
+    }
+    .None
+}
+
+pub fn build_http_response(code: i32, reason: str, content_type: str, body: [u8], head_only: bool) -> Vec<u8> {
+    let hdr = "HTTP/1.1 ${code} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(hdr.len() + (if head_only { 0 } else { body.len() }))
+    b.push_str(hdr)
+    if !head_only && !body.is_empty() {
+        b.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_http_error(code: i32, reason: str, msg: str) -> Vec<u8> {
+    let esc_reason = html_escape(reason)
+    let esc_msg = html_escape(msg)
+    let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${code} ${esc_reason}</title></head><body style=\"background:#0d1117;color:#eef2f8;font-family:system-ui,sans-serif;padding:24px\"><h2>${code} ${esc_reason}</h2><p style=\"color:#9ca8bc\">${esc_msg}</p></body></html>"
+    build_http_response(code, reason, "text/html; charset=utf-8", std.bytes.of_str(body), false)
+}
+
+pub fn build_http_unauthorized(realm: str) -> Vec<u8> {
+    let rbytes = std.bytes.of_str(realm)
+    let rb = std.bytes.Bytes.with_capacity(rbytes.len())
+    for i in 0..rbytes.len() {
+        let c = rbytes[i]
+        if c == '"' || c == '\\' || c < 0x20u8 || c == 0x7Fu8 {
+            continue
+        }
+        rb.push_byte(c)
+    }
+    let safe_realm = if rb.len() == 0 {
+        "LAN"
+    } else {
+        try { rb.to_str()? } catch { _ => "LAN" }
+    }
+    let body = "Unauthorized: valid session token required."
+    let hdr = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"${safe_realm}\"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+    b.push_str(hdr)
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn build_http_503_retry_after(retry_after_secs: u32, msg: str) -> Vec<u8> {
+    let hdr = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${retry_after_secs}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${msg.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    let b = std.bytes.Bytes.with_capacity(hdr.len() + msg.len())
+    b.push_str(hdr)
+    b.push_str(msg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn html_escape(src: str) -> str {
+    let raw = std.bytes.of_str(src)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '&' { b.push_str("&amp;") }
+        else if c == '<' { b.push_str("&lt;") }
+        else if c == '>' { b.push_str("&gt;") }
+        else if c == '"' { b.push_str("&quot;") }
+        else if c == '\'' { b.push_str("&#39;") }
+        else { b.push_byte(c) }
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn sanitize_header_filename(src: str) -> str {
+    let raw = std.bytes.of_str(src)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '"' || c == '\\' || c == '/' || c < 32u8 || c == 127u8 {
+            b.push_byte('_')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    if b.len() == 0 {
+        return "file.bin"
+    }
+    try { b.to_str()? } catch { _ => "file.bin" }
+}
+
+pub fn parse_u64_dec(s: str) -> Option<u64> {
+    let raw = trim_ascii_bytes(std.bytes.of_str(s))
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let kb: u64 = 1024u64
+    let mb: u64 = 1024u64 * 1024u64
+    let gb: u64 = 1024u64 * 1024u64 * 1024u64
+    if bytes < kb {
+        return "${bytes} B"
+    }
+    if bytes < mb {
+        let whole = bytes / kb
+        let rem = bytes % kb
+        let frac = (rem * 10u64 + 512u64) / kb
+        if frac >= 10u64 {
+            return "${whole + 1u64}.0 KB"
+        }
+        return "${whole}.${frac} KB"
+    }
+    if bytes < gb {
+        let whole = bytes / mb
+        let rem = bytes % mb
+        let frac = (rem * 100u64 + (mb / 2u64)) / mb
+        if frac >= 100u64 {
+            return "${whole + 1u64}.00 MB"
+        }
+        let d1 = frac / 10u64
+        let d2 = frac % 10u64
+        return "${whole}.${d1}${d2} MB"
+    }
+    let whole = bytes / gb
+    let rem = bytes % gb
+    let frac = (rem * 100u64 + (gb / 2u64)) / gb
+    if frac >= 100u64 {
+        return "${whole + 1u64}.00 GB"
+    }
+    let d1 = frac / 10u64
+    let d2 = frac % 10u64
+    "${whole}.${d1}${d2} GB"
+}
+
+pub fn guess_mime_type(name: str) -> str {
+    let raw = std.bytes.of_str(name)
+    let dot_idx: u64 = 0
+    let has_dot = false
+    for i in 0..raw.len() {
+        if raw[i] == '.' {
+            dot_idx = i
+            has_dot = true
+        }
+    }
+    if !has_dot { return "application/octet-stream" }
+    let ext = bytes_to_str_lossy(raw[dot_idx..raw.len()])
+    if eq_ignore_ascii_case(ext, ".mp4") { "video/mp4" }
+    else if eq_ignore_ascii_case(ext, ".mkv") { "video/x-matroska" }
+    else if eq_ignore_ascii_case(ext, ".mov") { "video/quicktime" }
+    else if eq_ignore_ascii_case(ext, ".webm") { "video/webm" }
+    else if eq_ignore_ascii_case(ext, ".png") { "image/png" }
+    else if eq_ignore_ascii_case(ext, ".jpg") || eq_ignore_ascii_case(ext, ".jpeg") { "image/jpeg" }
+    else if eq_ignore_ascii_case(ext, ".gif") { "image/gif" }
+    else if eq_ignore_ascii_case(ext, ".webp") { "image/webp" }
+    else if eq_ignore_ascii_case(ext, ".pdf") { "application/pdf" }
+    else if eq_ignore_ascii_case(ext, ".txt") || eq_ignore_ascii_case(ext, ".log") { "text/plain; charset=utf-8" }
+    else if eq_ignore_ascii_case(ext, ".json") { "application/json" }
+    else if eq_ignore_ascii_case(ext, ".zip") { "application/zip" }
+    else { "application/octet-stream" }
+}
+
+pub fn is_private_lan_ipv4(host_ip: u32) -> i32 {
+    if (host_ip & 0xFFFF0000u32) == 0xC0A80000u32 { return 1i32 } // RFC1918 Class C (/16)
+    if (host_ip & 0xFF000000u32) == 0x0A000000u32 { return 2i32 } // RFC1918 Class A (/8)
+    if (host_ip & 0xFFF00000u32) == 0xAC100000u32 { return 3i32 } // RFC1918 Class B (/12)
+    0i32
+}
+
+// ---- URL Percent-Decoding ----
+pub fn url_percent_decode(input: str) -> Option<str> {
+    let raw = std.bytes.of_str(input)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == 0u8 {
+            return .None
+        }
+        if c == '%' {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let .Some(hi) = hex_digit_val(raw[i + 1]) else { return .None }
+            let .Some(lo) = hex_digit_val(raw[i + 2]) else { return .None }
+            let decoded_byte = (hi << 4) | lo
+            if decoded_byte == 0u8 {
+                return .None
+            }
+            out.push_byte(decoded_byte)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+// ---- Safe LAN Request Path Framing & Traversal Rejection ----
+priv fn has_bad_lan_path_bytes(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == ':' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dotdot_segment(raw: [u8]) -> bool {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        while i < n && (raw[i] == '/' || raw[i] == '\\') {
+            i += 1
+        }
+        if i >= n { break }
+        let seg_start = i
+        while i < n && raw[i] != '/' && raw[i] != '\\' {
+            i += 1
+        }
+        let seg_len = i - seg_start
+        if seg_len == 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_double_encoded_traversal(raw: [u8]) -> bool {
+    if find_sub_ci(raw, 0, std.bytes.of_str("%252e")) is .Some(_) { return true }
+    if find_sub_ci(raw, 0, std.bytes.of_str("%255c")) is .Some(_) { return true }
+    if find_sub_ci(raw, 0, std.bytes.of_str("%253a")) is .Some(_) { return true }
+    if find_sub_ci(raw, 0, std.bytes.of_str("%2500")) is .Some(_) { return true }
+    if find_sub_ci(raw, 0, std.bytes.of_str("%252f")) is .Some(_) { return true }
+    false
+}
+
+pub fn is_safe_lan_path(path: str) -> bool {
+    let raw = std.bytes.of_str(path)
+    if raw.is_empty() || raw[0] != '/' || raw[0] == '\\' {
+        return false
+    }
+    if has_bad_lan_path_bytes(raw) {
+        return false
+    }
+    if has_dotdot_segment(raw) {
+        return false
+    }
+    if has_double_encoded_traversal(raw) {
+        return false
+    }
+    let .Some(decoded) = url_percent_decode(path) else {
+        return false
+    }
+    let dec_bytes = std.bytes.of_str(decoded)
+    if dec_bytes.is_empty() || dec_bytes[0] != '/' || dec_bytes[0] == '\\' {
+        return false
+    }
+    if has_bad_lan_path_bytes(dec_bytes) {
+        return false
+    }
+    if has_dotdot_segment(dec_bytes) {
+        return false
+    }
+    if has_double_encoded_traversal(dec_bytes) {
+        return false
+    }
+    true
+}
+
+pub fn normalize_lan_request_path(raw_target: str) -> Option<str> {
+    let tbytes = std.bytes.of_str(raw_target)
+    if tbytes.is_empty() {
+        return .None
+    }
+
+    // Strip query string (?...) and fragment (#...)
+    let end = tbytes.len()
+    for i in 0..tbytes.len() {
+        if tbytes[i] == '?' || tbytes[i] == '#' {
+            end = i
+            break
+        }
+    }
+    let raw_path = bytes_to_str_lossy(tbytes[0..end])
+    if !is_safe_lan_path(raw_path) {
+        return .None
+    }
+
+    let .Some(decoded) = url_percent_decode(raw_path) else {
+        return .None
+    }
+    let dec_bytes = std.bytes.of_str(decoded)
+    if dec_bytes.is_empty() || dec_bytes[0] != '/' || dec_bytes[0] == '\\' {
+        return .None
+    }
+    if has_bad_lan_path_bytes(dec_bytes) || has_dotdot_segment(dec_bytes) {
+        return .None
+    }
+
+    // Collapse duplicate slashes and drop "." segments while preserving leading "/"
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    let n = dec_bytes.len()
+    while i < n {
+        while i < n && dec_bytes[i] == '/' {
+            i += 1
+        }
+        if i >= n { break }
+        let seg_start = i
+        while i < n && dec_bytes[i] != '/' {
+            i += 1
+        }
+        let seg_len = i - seg_start
+        if seg_len == 1u64 && dec_bytes[seg_start] == '.' {
+            continue
+        }
+        if seg_len == 2u64 && dec_bytes[seg_start] == '.' && dec_bytes[seg_start + 1u64] == '.' {
+            return .None
+        }
+        parts.push(bytes_to_str_lossy(dec_bytes[seg_start..i]))
+    }
+
+    if parts.is_empty() {
+        return .Some("/")
+    }
+    let out = std.bytes.Bytes.with_capacity(dec_bytes.len())
+    for k in 0..parts.len() {
+        out.push_byte('/')
+        out.push_str(parts[k])
+    }
+    let normalized = try { out.to_str()? } catch { _ => return .None }
+    let norm_bytes = std.bytes.of_str(normalized)
+    if norm_bytes.is_empty() || norm_bytes[0] != '/' || has_bad_lan_path_bytes(norm_bytes) || has_dotdot_segment(norm_bytes) {
+        return .None
+    }
+    .Some(normalized)
+}
+
+// ============================================================================
+// 3. Minimal WinSock2 FFI Wrappers (Self-Contained Service)
+// ============================================================================
+
+pub const AF_INET: u16 = 2
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+pub const IPPROTO_TCP: i32 = 6
+pub const IPPROTO_UDP: i32 = 17
+pub const SOL_SOCKET: i32 = 0xFFFF
+pub const SO_REUSEADDR: i32 = 0x0004
+pub const SO_BROADCAST: i32 = 0x0020
+pub const SO_RCVTIMEO: i32 = 0x1006
+pub const SO_SNDTIMEO: i32 = 0x1005
+pub const SD_BOTH: i32 = 2
+pub const SOMAXCONN: i32 = 0x7FFFFFFF
+pub const SOCKET_ERROR: i32 = -1
+pub const INVALID_SOCKET: u64 = 0xFFFFFFFFFFFFFFFF
+pub const INADDR_ANY: u32 = 0
+pub const INADDR_BROADCAST: u32 = 0xFFFFFFFF
+
+pub extern service WinSock2 {
+    fn WSAStartup(ver: u16, @ptr mut wsa: [u8]) -> i32 = "WSAStartup";
+    fn WSACleanup() -> i32 = "WSACleanup";
+    fn socket(af: i32, kind: i32, proto: i32) -> u64 = "socket";
+    fn closesocket(s: u64) -> i32 = "closesocket";
+    fn bind(s: u64, @ptr addr: [u8], namelen: i32) -> i32 = "bind";
+    fn getsockname(s: u64, @ptr mut addr: [u8], mut namelen: i32) -> i32 = "getsockname";
+    fn listen(s: u64, backlog: i32) -> i32 = "listen";
+    fn accept(s: u64, @ptr mut addr: [u8], mut addrlen: i32) -> u64 = "accept";
+    fn recv(s: u64, @ptr mut buf: [u8], len: i32, flags: i32) -> i32 = "recv";
+    fn send(s: u64, @ptr buf: [u8], len: i32, flags: i32) -> i32 = "send";
+    fn sendto(s: u64, @ptr buf: [u8], len: i32, flags: i32, @ptr to: [u8], tolen: i32) -> i32 = "sendto";
+    fn recvfrom(s: u64, @ptr mut buf: [u8], len: i32, flags: i32, @ptr mut from: [u8], mut fromlen: i32) -> i32 = "recvfrom";
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown";
+    fn setsockopt(s: u64, level: i32, optname: i32, @ptr optval: [u8], optlen: i32) -> i32 = "setsockopt";
+    fn inet_ntop(af: i32, @ptr src: [u8], @ptr mut dst: [u8], size: u64) -> u64 = "inet_ntop";
+}
+
+pub fn make_sockaddr_in(ip_host_order: u32, port: u16) -> Vec<u8> {
+    let buf = Vec.filled<u8>(16, 0u8)
+    let sl = buf.items.slice_mut(0, 16)
+    buf_write_u16_le(mut sl, 0, AF_INET)
+    buf_write_u16_be(mut sl, 2, port)
+    buf_write_u32_be(mut sl, 4, ip_host_order)
+    buf
+}
+
+pub fn wsa_startup() -> i32 needs { WinSock2 } {
+    let wsa_buf = Vec.filled<u8>(408u64, 0u8)
+    WinSock2.WSAStartup(0x0202u16, mut wsa_buf.items.slice_mut(0, 408))
+}
+
+pub fn wsa_cleanup() -> i32 needs { WinSock2 } {
+    WinSock2.WSACleanup()
+}
+
+pub fn set_sock_timeouts(sock: u64, rcv_ms: u32, snd_ms: u32) needs { WinSock2 } {
+    let rbuf = Vec.filled<u8>(4, 0u8)
+    buf_write_u32_le(mut rbuf.items.slice_mut(0, 4), 0, rcv_ms)
+    let _ = WinSock2.setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, rbuf.view_of(), 4i32)
+
+    let sbuf = Vec.filled<u8>(4, 0u8)
+    buf_write_u32_le(mut sbuf.items.slice_mut(0, 4), 0, snd_ms)
+    let _ = WinSock2.setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, sbuf.view_of(), 4i32)
+}
+
+pub fn send_all_sock(sock: u64, data: [u8]) -> bool needs { WinSock2 } {
+    let sent: u64 = 0
+    let total = data.len()
+    while sent < total {
+        let rem = total - sent
+        let chunk_len = if rem > 65536u64 { 65536i32 } else { rem.to_i32() }
+        let n = WinSock2.send(sock, data[sent..sent + chunk_len.to_u64()], chunk_len, 0i32)
+        if n <= 0i32 { return false }
+        sent += n.to_u64()
+    }
+    true
+}
+
+pub fn send_http_text(sock: u64, code: i32, reason: str, content_type: str, body_str: str, head_only: bool) -> bool needs { WinSock2 } {
+    let resp = build_http_response(code, reason, content_type, std.bytes.of_str(body_str), head_only)
+    send_all_sock(sock, resp.view_of())
+}
+
+pub fn bind_and_listen_http(config_port: u16) -> (u64, u16) needs { WinSock2 } {
+    let ls = WinSock2.socket(AF_INET.to_i32(), SOCK_STREAM, IPPROTO_TCP)
+    if ls == INVALID_SOCKET {
+        return (INVALID_SOCKET, 0u16)
+    }
+
+    let reuse_buf = Vec.filled<u8>(4, 0u8)
+    buf_write_u32_le(mut reuse_buf.items.slice_mut(0, 4), 0, 1u32)
+    let _ = WinSock2.setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reuse_buf.view_of(), 4i32)
+
+    let addr = make_sockaddr_in(INADDR_ANY, config_port)
+    if WinSock2.bind(ls, addr.view_of(), 16i32) == SOCKET_ERROR {
+        let addr0 = make_sockaddr_in(INADDR_ANY, 0u16)
+        if WinSock2.bind(ls, addr0.view_of(), 16i32) == SOCKET_ERROR {
+            let _ = WinSock2.closesocket(ls)
+            return (INVALID_SOCKET, 0u16)
+        }
+    }
+
+    let bound = Vec.filled<u8>(16, 0u8)
+    let blen: i32 = 16i32
+    let active_port = config_port
+    if WinSock2.getsockname(ls, mut bound.items.slice_mut(0, 16), mut blen) == 0i32 {
+        active_port = buf_read_u16_be(bound.view_of(), 2)
+    }
+
+    if WinSock2.listen(ls, SOMAXCONN) == SOCKET_ERROR {
+        let _ = WinSock2.closesocket(ls)
+        return (INVALID_SOCKET, 0u16)
+    }
+
+    (ls, active_port)
+}

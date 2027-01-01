@@ -1,0 +1,15 @@
+Package {
+    name: "blood_win_dpapi_acl",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: ["memset", "*"],
+        windows: Link {
+            libs: [
+                "crypt32",
+                "advapi32",
+                "kernel32",
+                "user32",
+            ],
+        },
+    },
+}

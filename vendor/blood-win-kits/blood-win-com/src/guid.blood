@@ -1,0 +1,205 @@
+/// Win64 16-byte GUID / IID / CLSID representation and standard COM/WinRT identifiers.
+namespace blood_win_com
+
+@repr(C) @derive(Copy)
+pub struct Guid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+pub fn guid_from_parts(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+    Guid {
+        data1: data1,
+        data2: data2,
+        data3: data3,
+        data4: data4,
+    }
+}
+
+pub fn guid_zero() -> Guid {
+    Guid {
+        data1: 0u32,
+        data2: 0u16,
+        data3: 0u16,
+        data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+}
+
+pub fn guid_eq(a: Guid, b: Guid) -> bool {
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if a.data4[i] != b.data4[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn guid_is_zero(g: Guid) -> bool {
+    guid_eq(g, guid_zero())
+}
+
+pub fn guid_to_bytes(g: Guid) -> [u8; 16] {
+    [
+        (g.data1 & 0xFFu32).to_u8(),
+        ((g.data1 >> 8u32) & 0xFFu32).to_u8(),
+        ((g.data1 >> 16u32) & 0xFFu32).to_u8(),
+        ((g.data1 >> 24u32) & 0xFFu32).to_u8(),
+        (g.data2 & 0xFFu16).to_u8(),
+        ((g.data2 >> 8u16) & 0xFFu16).to_u8(),
+        (g.data3 & 0xFFu16).to_u8(),
+        ((g.data3 >> 8u16) & 0xFFu16).to_u8(),
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    ]
+}
+
+pub fn guid_from_bytes(b: [u8; 16]) -> Guid {
+    let d1: u32 = b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+    let d2: u16 = b[4].to_u16() | (b[5].to_u16() << 8u16)
+    let d3: u16 = b[6].to_u16() | (b[7].to_u16() << 8u16)
+    let d4: [u8; 8] = [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    Guid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: d4,
+    }
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, nibble: u8) {
+    let v = nibble & 0x0Fu8
+    let ch: u8 = if v < 10u8 { 48u8 + v } else { 87u8 + v }
+    out.push_byte(ch)
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    push_hex_nibble(mut out, b >> 4u8)
+    push_hex_nibble(mut out, b)
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    push_hex_byte(mut out, ((v >> 8u16) & 0xFFu16).to_u8())
+    push_hex_byte(mut out, (v & 0xFFu16).to_u8())
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    push_hex_byte(mut out, ((v >> 24u32) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, ((v >> 16u32) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, ((v >> 8u32) & 0xFFu32).to_u8())
+    push_hex_byte(mut out, (v & 0xFFu32).to_u8())
+}
+
+/// Format a GUID as canonical lowercase hyphenated text: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.
+pub fn guid_to_string(g: Guid) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    push_hex_u32(mut out, g.data1)
+    out.push_byte(45u8)
+    push_hex_u16(mut out, g.data2)
+    out.push_byte(45u8)
+    push_hex_u16(mut out, g.data3)
+    out.push_byte(45u8)
+    push_hex_byte(mut out, g.data4[0])
+    push_hex_byte(mut out, g.data4[1])
+    out.push_byte(45u8)
+    let i: u64 = 2u64
+    while i < 8u64 {
+        push_hex_byte(mut out, g.data4[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn guid_read_ptr(addr: u64) -> Guid needs { std.Unsafe } {
+    if addr == 0u64 {
+        return guid_zero()
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let b: [u8; 16] = [
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 0u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 1u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 2u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 3u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 4u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 5u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 6u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 7u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 8u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 9u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 10u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 11u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 12u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 13u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 14u64)),
+        std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(p, 15u64)),
+    ]
+    guid_from_bytes(b)
+}
+
+pub fn guid_write_ptr(addr: u64, g: Guid) needs { std.Unsafe } {
+    if addr == 0u64 {
+        return
+    }
+    let p = std.ffi.MutPtr.from_raw<u8>(addr)
+    let b = guid_to_bytes(g)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.add<u8>(p, i), b[i])
+        i += 1u64
+    }
+}
+
+/// IUnknown: {00000000-0000-0000-c000-000000000046}
+pub fn iid_iunknown() -> Guid {
+    Guid {
+        data1: 0x00000000u32,
+        data2: 0x0000u16,
+        data3: 0x0000u16,
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+}
+
+/// IAgileObject: {94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90}
+pub fn iid_iagile_object() -> Guid {
+    Guid {
+        data1: 0x94EA2B94u32,
+        data2: 0xE9CCu16,
+        data3: 0x49E0u16,
+        data4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8],
+    }
+}
+
+/// IAsyncInfo: {00000036-0000-0000-c000-000000000046}
+pub fn iid_iasync_info() -> Guid {
+    Guid {
+        data1: 0x00000036u32,
+        data2: 0x0000u16,
+        data3: 0x0000u16,
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+}
+
+/// Windows.Foundation.IClosable: {30d5a829-7fa4-4026-83bb-d75bae4ea99e}
+pub fn iid_iclosable() -> Guid {
+    Guid {
+        data1: 0x30D5A829u32,
+        data2: 0x7FA4u16,
+        data3: 0x4026u16,
+        data4: [0x83u8, 0xBBu8, 0xD7u8, 0x5Bu8, 0xAEu8, 0x4Eu8, 0xA9u8, 0x9Eu8],
+    }
+}

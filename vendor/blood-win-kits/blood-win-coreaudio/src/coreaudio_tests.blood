@@ -1,0 +1,321 @@
+namespace blood_win_coreaudio
+
+test "coreaudio and policy config GUIDs match Windows SDK values" {
+    let clsid_mm = guid_clsid_mm_device_enumerator()
+    assert clsid_mm.data1 == 0xBCDE0395u32
+    assert clsid_mm.data2 == 0xE52Fu16
+    assert clsid_mm.data3 == 0x467Cu16
+    assert guid_eq(clsid_mm, guid_clsid_mm_device_enumerator())
+    assert !guid_eq(clsid_mm, guid_iid_imm_device_enumerator())
+
+    let pc = guid_clsid_policy_config()
+    assert pc.data1 == 0x870AF99Cu32
+    assert I_POLICY_CONFIG_SLOT_SET_DEFAULT == 13u64
+
+    let pcv = guid_clsid_policy_config_vista()
+    assert pcv.data1 == 0x294935CEu32
+    assert I_POLICY_CONFIG_VISTA_SLOT_SET_DEFAULT == 12u64
+
+    let ac = guid_iid_iaudio_client()
+    assert ac.data1 == 0x1CB9AD4Cu32
+    let acc = guid_iid_iaudio_capture_client()
+    assert acc.data1 == 0xC8ADBD64u32
+
+    assert !guid_eq(guid_ks_subtype_pcm(), guid_ks_subtype_ieee_float())
+    assert guid_ks_subtype_pcm().data1 == 0x00000001u32
+    assert guid_ks_subtype_ieee_float().data1 == 0x00000003u32
+
+    let pk = pkey_device_friendly_name()
+    assert pk.fmtid.data1 == 0xA45C254Eu32
+    assert pk.pid == 14u32
+}
+
+test "Win64 PROPVARIANT, GUID, PROPERTYKEY, and WAVEFORMATEX layouts" {
+    assert std.mem.size_of<GUID>() == 16u64
+    assert std.mem.size_of<PROPERTYKEY>() == 20u64
+    assert std.mem.size_of<PROPVARIANT>() == 24u64
+    // WAVEFORMATEX has u16, u16, u32, u32, u16, u16, u16 -> 18 bytes raw,
+    // padded to 20 bytes under @repr(C) 4-byte alignment.
+    assert std.mem.size_of<WAVEFORMATEX>() == 20u64
+
+    let pv = PROPVARIANT {
+        vt: VT_LPWSTR,
+        r1: 0u16,
+        r2: 0u16,
+        r3: 0u16,
+        ptr_or_val: 0u64,
+        pad: 0u64,
+    }
+    assert pv.vt == 31u16
+}
+
+test "utf16_to_utf8 handles ascii, bmp, surrogate pairs, lone surrogates, and empty input" {
+    let empty: Vec<u16> = []
+    assert utf16_to_utf8(empty.view_of()) == ""
+
+    // ASCII "Audio"
+    let ascii: Vec<u16> = [0x0041u16, 0x0075u16, 0x0064u16, 0x0069u16, 0x006Fu16]
+    assert utf16_to_utf8(ascii.view_of()) == "Audio"
+
+    // 2-byte BMP accented + 3-byte BMP CJK
+    let bmp: Vec<u16> = [0x00E9u16, 0x97F3u16]
+    assert utf16_to_utf8(bmp.view_of()) == "é音"
+
+    // Valid surrogate pair: U+1F3B5 (0xD83C, 0xDFB5) -> 4-byte UTF-8 F0 9F 8E B5
+    let emoji: Vec<u16> = [0xD83Cu16, 0xDFB5u16]
+    let emoji_s = utf16_to_utf8(emoji.view_of())
+    assert emoji_s.len() == 4u64
+    assert emoji_s.byte(0u64) == 0xF0u8
+    assert emoji_s.byte(1u64) == 0x9Fu8
+    assert emoji_s.byte(2u64) == 0x8Eu8
+    assert emoji_s.byte(3u64) == 0xB5u8
+
+    // Lone high surrogate (0xD800) -> U+FFFD (EF BF BD)
+    let lone_hi: Vec<u16> = [0x0041u16, 0xD800u16, 0x0042u16]
+    let hi_s = utf16_to_utf8(lone_hi.view_of())
+    assert hi_s.len() == 5u64
+    assert hi_s.byte(0u64) == 0x41u8
+    assert hi_s.byte(1u64) == 0xEFu8
+    assert hi_s.byte(2u64) == 0xBFu8
+    assert hi_s.byte(3u64) == 0xBDu8
+    assert hi_s.byte(4u64) == 0x42u8
+
+    // Lone low surrogate (0xDC00) -> U+FFFD
+    let lone_lo: Vec<u16> = [0xDC00u16, 0x007Au16]
+    let lo_s = utf16_to_utf8(lone_lo.view_of())
+    assert lo_s.len() == 4u64
+    assert lo_s.byte(0u64) == 0xEFu8
+    assert lo_s.byte(1u64) == 0xBFu8
+    assert lo_s.byte(2u64) == 0xBDu8
+    assert lo_s.byte(3u64) == 0x7Au8
+
+    // Trailing lone high surrogate -> U+FFFD
+    let trail_hi: Vec<u16> = [0xD83Du16]
+    let trail_s = utf16_to_utf8(trail_hi.view_of())
+    assert trail_s.len() == 3u64
+    assert trail_s.byte(0u64) == 0xEFu8
+    assert trail_s.byte(1u64) == 0xBFu8
+    assert trail_s.byte(2u64) == 0xBDu8
+}
+
+test "utf8_to_utf16_z round-trips long device id beyond 256 chars and supplementary plane" {
+    let long_id: str = "{0.0.0.00000000}."
+    let i: u64 = 0u64
+    while i < 32u64 {
+        long_id.push("0123456789")
+        i += 1u64
+    }
+    assert long_id.len() > 300u64
+
+    let w = utf8_to_utf16_z(long_id)
+    assert w.len() == long_id.len() + 1u64
+    assert w[w.len() - 1u64] == 0u16
+
+    let rt = utf16_to_utf8(w.slice(0u64, w.len() - 1u64).view_of())
+    assert rt == long_id
+
+    let emoji: Vec<u16> = [0xD83Cu16, 0xDFB5u16]
+    let emoji_s = utf16_to_utf8(emoji.view_of())
+    let emoji_w = utf8_to_utf16_z(emoji_s)
+    assert emoji_w.len() == 3u64
+    assert emoji_w[0u64] == 0xD83Cu16
+    assert emoji_w[1u64] == 0xDFB5u16
+    assert emoji_w[2u64] == 0u16
+}
+
+test "volume clamping, percentage conversion, delta auto-unmute, and peak smoothing" {
+    assert clamp_scalar(-0.5f32) == 0.0f32
+    assert clamp_scalar(0.0f32) == 0.0f32
+    assert clamp_scalar(0.5f32) == 0.5f32
+    assert clamp_scalar(1.0f32) == 1.0f32
+    assert clamp_scalar(1.5f32) == 1.0f32
+
+    let nan = 0.0f32 / 0.0f32
+    let neg_inf = -1.0f32 / 0.0f32
+    let pos_inf = 1.0f32 / 0.0f32
+    assert clamp_scalar(nan) == 0.0f32
+    assert clamp_scalar(neg_inf) == 0.0f32
+    assert clamp_scalar(pos_inf) == 1.0f32
+
+    assert clamp_unit(nan) == 0.0f32
+    assert clamp_unit(1.25f32) == 1.0f32
+    assert volume_to_pct(0.5f32) == 50i32
+    assert volume_to_pct(-0.1f32) == 0i32
+    assert volume_to_pct(1.9f32) == 100i32
+    assert pct_to_volume(25i32) == 0.25f32
+    assert pct_to_volume(-5i32) == 0.0f32
+    assert pct_to_volume(200i32) == 1.0f32
+
+    let (v1, m1) = apply_volume_delta(0.5f32, true, 0.1f32)
+    assert v1 > 0.59f32 && v1 < 0.61f32
+    assert !m1
+
+    let (v2, m2) = apply_volume_delta(0.5f32, true, -0.1f32)
+    assert v2 > 0.39f32 && v2 < 0.41f32
+    assert m2
+
+    let (v3, m3) = apply_volume_delta(0.4f32, true, nan)
+    assert v3 > 0.39f32 && v3 < 0.41f32
+    assert m3
+
+    assert smooth_peak_value(0.2f32, 0.8f32) == 0.8f32
+    let dec = smooth_peak_value(1.0f32, 0.0f32)
+    assert dec > 0.71f32 && dec < 0.73f32
+    assert smooth_peak_value(0.004f32, 0.0f32) == 0.0f32
+}
+
+test "session name resolution, deterministic sorting, and case-insensitive device lookup" {
+    assert path_basename("C:\\Windows\\System32\\svchost.exe") == "svchost.exe"
+    assert path_basename("/usr/bin/player") == "player"
+    assert path_basename("app.exe") == "app.exe"
+
+    assert extract_exe_from_session_id("{0.0.0.00000000}|\\Device\\HarddiskVolume3\\App\\music.EXE%b{GUID}") == "music.EXE"
+    assert resolve_session_name(0u32, true, "", "", "") == "System Sounds"
+    assert resolve_session_name(42u32, false, "C:\\Apps\\browser.exe", "ignored", "") == "browser.exe"
+    assert resolve_session_name(42u32, false, "", "Custom App", "") == "Custom App"
+    assert resolve_session_name(42u32, false, "", "@%SystemRoot%\\res.dll,-1", "x\\tool.exe%b1") == "tool.exe"
+    assert resolve_session_name(42u32, false, "", "", "") == "Process #42"
+
+    let sessions: Vec<AudioSessionInfo> = [
+        AudioSessionInfo { pid: 10u32, name: "Sys", session_id: "s", volume: 1.0f32, muted: false, peak: 0.0f32, smooth_peak: 0.0f32, is_system: true, is_active: true, p_vol: 0u64, p_meter: 0u64 },
+        AudioSessionInfo { pid: 20u32, name: "Zed", session_id: "z", volume: 1.0f32, muted: false, peak: 0.0f32, smooth_peak: 0.0f32, is_system: false, is_active: false, p_vol: 0u64, p_meter: 0u64 },
+        AudioSessionInfo { pid: 30u32, name: "beta", session_id: "b", volume: 1.0f32, muted: false, peak: 0.0f32, smooth_peak: 0.0f32, is_system: false, is_active: true, p_vol: 0u64, p_meter: 0u64 },
+        AudioSessionInfo { pid: 15u32, name: "Alpha", session_id: "a", volume: 1.0f32, muted: false, peak: 0.0f32, smooth_peak: 0.0f32, is_system: false, is_active: true, p_vol: 0u64, p_meter: 0u64 },
+    ]
+    let sorted = sorted_sessions(sessions.view_of())
+    assert sorted.len() == 4u64
+    assert sorted[0u64].name == "Alpha"
+    assert sorted[1u64].name == "beta"
+    assert sorted[2u64].name == "Sys"
+    assert sorted[3u64].name == "Zed"
+
+    assert eq_ignore_ascii_case("Speakers", "SPEAKERS")
+    assert !eq_ignore_ascii_case("Speakers", "Headphones")
+    assert contains_ignore_ascii_case("Realtek USB Audio", "usb audio")
+    assert !contains_ignore_ascii_case("Realtek USB Audio", "hdmi")
+
+    let devs: Vec<AudioDeviceInfo> = [
+        AudioDeviceInfo { id_utf8: "id0", name: "Speakers (Realtek)", is_default: false },
+        AudioDeviceInfo { id_utf8: "id1", name: "Headphones (USB)", is_default: true },
+    ]
+    assert find_default_device_idx(devs.view_of()) == 1i32
+    assert match_device_idx(devs.view_of(), "0") == 0i32
+    assert match_device_idx(devs.view_of(), "headphones (usb)") == 1i32
+    assert match_device_idx(devs.view_of(), "realtek") == 0i32
+    assert match_device_idx(devs.view_of(), "nonexistent") == -1i32
+}
+
+test "wasapi format classification and PCM-to-f32 stereo conversion" {
+    let sub_pcm = guid_ks_subtype_pcm()
+    let sub_f32 = guid_ks_subtype_ieee_float()
+
+    assert wasapi_classify_wfx(WAVE_FORMAT_IEEE_FLOAT, 32u16, 32u16, false, sub_f32) == WASAPI_FMT_IEEE_F32
+    assert wasapi_classify_wfx(WAVE_FORMAT_PCM, 16u16, 16u16, false, sub_pcm) == WASAPI_FMT_PCM_I16
+    assert wasapi_classify_wfx(WAVE_FORMAT_PCM, 24u16, 24u16, false, sub_pcm) == WASAPI_FMT_PCM_I24_PACK
+    assert wasapi_classify_wfx(WAVE_FORMAT_PCM, 32u16, 24u16, false, sub_pcm) == WASAPI_FMT_PCM_I24_IN32
+    assert wasapi_classify_wfx(WAVE_FORMAT_PCM, 32u16, 32u16, false, sub_pcm) == WASAPI_FMT_PCM_I32
+    assert wasapi_classify_wfx(WAVE_FORMAT_EXTENSIBLE, 32u16, 32u16, true, sub_f32) == WASAPI_FMT_IEEE_F32
+    assert wasapi_classify_wfx(WAVE_FORMAT_EXTENSIBLE, 24u16, 24u16, true, sub_pcm) == WASAPI_FMT_PCM_I24_PACK
+    assert wasapi_classify_wfx(WAVE_FORMAT_PCM, 8u16, 8u16, false, sub_pcm) == WASAPI_FMT_UNKNOWN
+
+    // 16-bit PCM stereo: [0, 16384] -> [0.0, 0.5]
+    let pcm16: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x40u8]
+    let out = Vec.filled<f32>(4u64, 0.0f32)
+    let n16 = wasapi_convert_pcm_to_f32_stereo(pcm16.view_of(), 1u32, 2u32, 4u32, WASAPI_FMT_PCM_I16, mut out.items.slice_mut(0u64, 4u64))
+    assert n16 == 2i32
+    assert out[0u64] == 0.0f32
+    assert out[1u64] > 0.49f32 && out[1u64] < 0.51f32
+
+    // 16-bit PCM mono duplicates L into R
+    let pcm16_mono: Vec<u8> = [0x00u8, 0x40u8]
+    let n_mono = wasapi_convert_pcm_to_f32_stereo(pcm16_mono.view_of(), 1u32, 1u32, 2u32, WASAPI_FMT_PCM_I16, mut out.items.slice_mut(0u64, 4u64))
+    assert n_mono == 2i32
+    assert out[0u64] == out[1u64]
+
+    // Error paths: invalid channels, oversized output, unsupported format
+    assert wasapi_convert_pcm_to_f32_stereo(pcm16.view_of(), 1u32, 0u32, 4u32, WASAPI_FMT_PCM_I16, mut out.items.slice_mut(0u64, 4u64)) == WASAPI_ERR_INVALID
+    assert wasapi_convert_pcm_to_f32_stereo(pcm16.view_of(), 4u32, 2u32, 4u32, WASAPI_FMT_PCM_I16, mut out.items.slice_mut(0u64, 4u64)) == WASAPI_ERR_OVERSIZED
+    assert wasapi_convert_pcm_to_f32_stereo(pcm16.view_of(), 1u32, 2u32, 4u32, WASAPI_FMT_UNKNOWN, mut out.items.slice_mut(0u64, 4u64)) == WASAPI_ERR_FORMAT
+}
+
+test "live CoreAudio read-only enumeration and dynamic process image path" {
+    provide { std.Unsafe } {
+        provide { CoreAudioVtbl } {
+            provide { OleAudio } {
+                provide { KernelAudio } {
+                    let my_pid = current_pid()
+                    assert my_pid != 0u32
+                    let exe = pid_get_exe_path_utf8(my_pid)
+                    assert !exe.is_empty()
+
+                    let com_state = com_begin()
+                    assert com_state >= 0i32
+                    defer com_end(com_state)
+
+                    let p_enum = enum_create()
+                    assert p_enum != 0u64
+                    defer com_release(p_enum)
+
+                    let p_render_coll = enum_active_render_devices(p_enum)
+                    assert p_render_coll != 0u64
+                    let render_count = coll_get_count(p_render_coll)
+                    com_release(p_render_coll)
+
+                    let p_cap_coll = enum_active_capture_devices(p_enum)
+                    if p_cap_coll != 0u64 {
+                        let cap_count = coll_get_count(p_cap_coll)
+                        assert cap_count >= 0u32
+                        com_release(p_cap_coll)
+                    }
+
+                    // Strictly READ-ONLY inspection of default render endpoint.
+                    // Never calls set_scalar, set_mute, or policy_set_default_endpoint.
+                    let p_dev = enum_get_default_render(p_enum)
+                    if p_dev != 0u64 {
+                        assert render_count > 0u32
+                        defer com_release(p_dev)
+
+                        let dev_id = dev_get_id(p_dev)
+                        assert !dev_id.is_empty()
+
+                        let friendly = dev_get_friendly_name(p_dev)
+                        assert !friendly.is_empty()
+
+                        let p_vol = dev_activate_endpoint_vol(p_dev)
+                        if p_vol != 0u64 {
+                            defer com_release(p_vol)
+                            let scalar = epvol_get_scalar(p_vol)
+                            assert scalar.is_some()
+                            if scalar is .Some(v) {
+                                assert v >= 0.0f32 && v <= 1.0f32
+                            }
+                            let muted = epvol_get_mute(p_vol)
+                            assert muted.is_some()
+                        }
+
+                        let p_meter = dev_activate_meter(p_dev)
+                        if p_meter != 0u64 {
+                            defer com_release(p_meter)
+                            let peak = meter_get_peak(p_meter)
+                            assert peak.is_some()
+                            if peak is .Some(pk) {
+                                assert pk >= 0.0f32 && pk <= 1.0f32
+                            }
+                        }
+
+                        let p_mgr = dev_activate_session_mgr2(p_dev)
+                        if p_mgr != 0u64 {
+                            defer com_release(p_mgr)
+                            let p_senum = mgr_get_session_enum(p_mgr)
+                            if p_senum != 0u64 {
+                                defer com_release(p_senum)
+                                let scount = senum_get_count(p_senum)
+                                assert scount >= 0i32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,280 @@
+/// Reusable @repr(C) refcounted COM callback base with SRWLOCK and owned event HANDLE.
+///
+/// Layout: 48-byte `ComCallbackBase` followed immediately by a 32-byte 4-slot vtable
+/// (`QueryInterface`, `AddRef`, `Release`, `Invoke`) inside one 80-byte `HeapAlloc` block.
+/// `h_event` is closed and the allocation is freed strictly when `refcount` drops to 0.
+namespace blood_win_com
+
+pub const CB_STRUCT_BYTES: u64 = 48u64
+pub const CB_VTBL_BYTES: u64 = 32u64
+pub const CB_TOTAL_BYTES: u64 = 80u64
+
+pub const CB_OFF_VTBL: u64 = 0u64
+pub const CB_OFF_SRW_LOCK: u64 = 8u64
+pub const CB_OFF_H_EVENT: u64 = 16u64
+pub const CB_OFF_REFCOUNT: u64 = 24u64
+pub const CB_OFF_INVOKED: u64 = 28u64
+pub const CB_OFF_STATUS: u64 = 32u64
+pub const CB_OFF_RESERVED: u64 = 36u64
+pub const CB_OFF_USER_DATA: u64 = 40u64
+
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 2u32
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4u32
+
+@repr(C)
+pub struct ComCallbackBase {
+    pub vtbl: u64
+    pub srw_lock: u64
+    pub h_event: u64
+    pub refcount: u32
+    pub invoked: u32
+    pub status: i32
+    pub reserved: u32
+    pub user_data: u64
+}
+
+// Strictly non-@indirect extern service so @c_fn callbacks may depend on it.
+extern service CallbackApi {
+    fn InitializeSRWLock(lock_ptr: u64) = "InitializeSRWLock"
+    fn AcquireSRWLockExclusive(lock_ptr: u64) = "AcquireSRWLockExclusive"
+    fn ReleaseSRWLockExclusive(lock_ptr: u64) = "ReleaseSRWLockExclusive"
+    fn CreateEventW(sec_attrs: u64, manual_reset: i32, initial_state: i32, name: u64) -> u64 = "CreateEventW"
+    fn SetEvent(h_event: u64) -> i32 = "SetEvent"
+    fn ResetEvent(h_event: u64) -> i32 = "ResetEvent"
+    fn WaitForSingleObject(h: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn GetModuleHandleExW(flags: u32, addr_in_module: std.ffi.CStr, mut out_hmod: u64) -> i32 = "GetModuleHandleExW"
+    fn GetProcAddress(hmod: u64, proc_name: std.ffi.CStr) -> u64 = "GetProcAddress"
+}
+
+priv fn read_u64_at(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(base + off))
+}
+
+priv fn write_u64_at(base: u64, off: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(base + off), val)
+}
+
+priv fn read_u32_at(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(base + off))
+}
+
+priv fn write_u32_at(base: u64, off: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(base + off), val)
+}
+
+priv fn read_i32_at(base: u64, off: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<i32>(std.ffi.Ptr.from_raw<i32>(base + off))
+}
+
+priv fn write_i32_at(base: u64, off: u64, val: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<i32>(std.ffi.MutPtr.from_raw<i32>(base + off), val)
+}
+
+pub fn com_callback_alloc(qi_fp: u64, addref_fp: u64, release_fp: u64, invoke_fp: u64, user_data: u64) -> u64 needs { std.Unsafe, CallbackApi } {
+    let heap = CallbackApi.GetProcessHeap()
+    if heap == 0u64 {
+        return 0u64
+    }
+    // HEAP_ZERO_MEMORY = 0x8
+    let mem = CallbackApi.HeapAlloc(heap, 8u32, CB_TOTAL_BYTES)
+    if mem == 0u64 {
+        return 0u64
+    }
+    let h_event = CallbackApi.CreateEventW(0u64, 1i32, 0i32, 0u64)
+    if h_event == 0u64 {
+        let _ = CallbackApi.HeapFree(heap, 0u32, mem)
+        return 0u64
+    }
+    let vtbl_addr = mem + CB_STRUCT_BYTES
+    write_u64_at(vtbl_addr, 0u64, qi_fp)
+    write_u64_at(vtbl_addr, 8u64, addref_fp)
+    write_u64_at(vtbl_addr, 16u64, release_fp)
+    write_u64_at(vtbl_addr, 24u64, invoke_fp)
+
+    write_u64_at(mem, CB_OFF_VTBL, vtbl_addr)
+    CallbackApi.InitializeSRWLock(mem + CB_OFF_SRW_LOCK)
+    write_u64_at(mem, CB_OFF_H_EVENT, h_event)
+    write_u32_at(mem, CB_OFF_REFCOUNT, 1u32)
+    write_u32_at(mem, CB_OFF_INVOKED, 0u32)
+    write_i32_at(mem, CB_OFF_STATUS, S_OK)
+    write_u32_at(mem, CB_OFF_RESERVED, 0u32)
+    write_u64_at(mem, CB_OFF_USER_DATA, user_data)
+    mem
+}
+
+pub fn com_callback_alloc_from_exports(user_data: u64) -> u64 needs { std.Unsafe, CallbackApi } {
+    let hmod: u64 = 0u64
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    let ok = CallbackApi.GetModuleHandleExW(flags, c"bwc_cb_qi", mut hmod)
+    if ok == 0i32 || hmod == 0u64 {
+        return com_callback_alloc(0u64, 0u64, 0u64, 0u64, user_data)
+    }
+    let qi_fp = CallbackApi.GetProcAddress(hmod, c"bwc_cb_qi")
+    let addref_fp = CallbackApi.GetProcAddress(hmod, c"bwc_cb_addref")
+    let release_fp = CallbackApi.GetProcAddress(hmod, c"bwc_cb_release")
+    let invoke_fp = CallbackApi.GetProcAddress(hmod, c"bwc_cb_invoke")
+    com_callback_alloc(qi_fp, addref_fp, release_fp, invoke_fp, user_data)
+}
+
+pub fn com_callback_add_ref(obj: u64) -> u32 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let next = read_u32_at(obj, CB_OFF_REFCOUNT) + 1u32
+    write_u32_at(obj, CB_OFF_REFCOUNT, next)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    next
+}
+
+pub fn com_callback_release(obj: u64) -> u32 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let cur = read_u32_at(obj, CB_OFF_REFCOUNT)
+    let next: u32 = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+    write_u32_at(obj, CB_OFF_REFCOUNT, next)
+    let h_event: u64 = if next == 0u32 { read_u64_at(obj, CB_OFF_H_EVENT) } else { 0u64 }
+    if next == 0u32 {
+        write_u64_at(obj, CB_OFF_H_EVENT, 0u64)
+    }
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    if next == 0u32 {
+        if h_event != 0u64 {
+            let _ = CallbackApi.CloseHandle(h_event)
+        }
+        let heap = CallbackApi.GetProcessHeap()
+        if heap != 0u64 {
+            let _ = CallbackApi.HeapFree(heap, 0u32, obj)
+        }
+    }
+    next
+}
+
+pub fn com_callback_signal(obj: u64, status: i32) -> bool needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return false
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    write_i32_at(obj, CB_OFF_STATUS, status)
+    write_u32_at(obj, CB_OFF_INVOKED, 1u32)
+    let h_event = read_u64_at(obj, CB_OFF_H_EVENT)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    if h_event == 0u64 {
+        return false
+    }
+    CallbackApi.SetEvent(h_event) != 0i32
+}
+
+pub fn com_callback_wait(obj: u64, timeout_ms: u32) -> u32 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return 0xFFFFFFFFu32
+    }
+    let h_event = com_callback_event_handle(obj)
+    if h_event == 0u64 {
+        return 0xFFFFFFFFu32
+    }
+    CallbackApi.WaitForSingleObject(h_event, timeout_ms)
+}
+
+pub fn com_callback_refcount(obj: u64) -> u32 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let rc = read_u32_at(obj, CB_OFF_REFCOUNT)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    rc
+}
+
+pub fn com_callback_status(obj: u64) -> i32 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return E_POINTER
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let st = read_i32_at(obj, CB_OFF_STATUS)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    st
+}
+
+pub fn com_callback_is_invoked(obj: u64) -> bool needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return false
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let inv = read_u32_at(obj, CB_OFF_INVOKED)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    inv != 0u32
+}
+
+pub fn com_callback_event_handle(obj: u64) -> u64 needs { std.Unsafe, CallbackApi } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let lock_ptr = obj + CB_OFF_SRW_LOCK
+    CallbackApi.AcquireSRWLockExclusive(lock_ptr)
+    let h_event = read_u64_at(obj, CB_OFF_H_EVENT)
+    CallbackApi.ReleaseSRWLockExclusive(lock_ptr)
+    h_event
+}
+
+@c_fn("bwc_cb_qi")
+pub fn bwc_cb_qi(this: u64, riid_ptr: u64, ppv_ptr: u64) -> i32 {
+    if ppv_ptr == 0u64 {
+        return E_POINTER
+    }
+    provide { std.Unsafe } {
+        provide { CallbackApi } {
+            write_u64_at(ppv_ptr, 0u64, 0u64)
+            if this == 0u64 || riid_ptr == 0u64 {
+                return E_POINTER
+            }
+            let req = guid_read_ptr(riid_ptr)
+            if guid_eq(req, iid_iunknown()) || guid_eq(req, iid_iagile_object()) {
+                let _ = com_callback_add_ref(this)
+                write_u64_at(ppv_ptr, 0u64, this)
+                return S_OK
+            }
+            E_NOINTERFACE
+        }
+    }
+}
+
+@c_fn("bwc_cb_addref")
+pub fn bwc_cb_addref(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { CallbackApi } {
+            com_callback_add_ref(this)
+        }
+    }
+}
+
+@c_fn("bwc_cb_release")
+pub fn bwc_cb_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { CallbackApi } {
+            com_callback_release(this)
+        }
+    }
+}
+
+@c_fn("bwc_cb_invoke")
+pub fn bwc_cb_invoke(this: u64, _sender: u64, status: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { CallbackApi } {
+            let _ = com_callback_signal(this, status)
+            S_OK
+        }
+    }
+}

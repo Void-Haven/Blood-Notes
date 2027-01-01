@@ -1,0 +1,275 @@
+namespace blood_win_sysutils.tests
+
+// ============================================================================
+// sysutils_tests.blood — Real unit & safe live test suite for blood_win_sysutils
+// ============================================================================
+// SAFETY:
+// - NEVER suspends, resumes, terminates, or modifies any live process.
+// - NEVER deletes any files outside a fresh test context (path guards only).
+// - NVML live probe handles systems without NVIDIA GPUs gracefully.
+
+// ---- 1. CPU & Priority (blood_win_sysutils.cpu_prio) ----
+
+test "cpu_prio live topology" {
+    provide { blood_win_sysutils.cpu_prio.CpuPrioWin32 } {
+        let topo = blood_win_sysutils.cpu_prio.query_topology()
+        assert topo.logical_cpus >= 1u32
+        assert topo.physical_cores >= 1u32
+        assert topo.logical_cpus >= topo.physical_cores
+        assert topo.group_count >= 1u16
+    }
+}
+
+test "cpu_prio mask builders" {
+    let synth = blood_win_sysutils.cpu_prio.CpuTopology {
+        logical_cpus: 16u32,
+        physical_cores: 12u32,
+        is_hybrid: true,
+        p_core_mask: 0x00FFu64,
+        e_core_mask: 0xFF00u64,
+        l3_ccd_count: 1u32,
+        secondary_ccd_mask: 0u64,
+        group_count: 1u16,
+        multi_group: false,
+        bg_mask: 0xF000u64,
+        start_bit: 12u32,
+        end_bit: 15u32,
+        topo_tag: "hybrid-test",
+    }
+    let sys_mask: u64 = 0xFFFFu64
+    let p_mask = blood_win_sysutils.cpu_prio.build_p_core_mask(synth, sys_mask)
+    let e_mask = blood_win_sysutils.cpu_prio.build_e_core_mask(synth, sys_mask)
+    let all_mask = blood_win_sysutils.cpu_prio.build_all_cores_mask(synth, sys_mask)
+    assert p_mask == 0x00FFu64
+    assert e_mask == 0xFF00u64
+    assert all_mask == 0xFFFFu64
+
+    let (bg_mask, bg_start, bg_end) = blood_win_sysutils.cpu_prio.compute_bg_mask(8u32, 0xFFu64)
+    assert bg_mask != 0u64
+    assert (bg_mask & 0xFFu64) == bg_mask
+    assert bg_end >= bg_start
+}
+
+test "cpu_prio parse empty and short labels" {
+    let empty_buf: Vec<u8> = []
+    let parsed = blood_win_sysutils.cpu_prio.parse_logical_processor_info_ex(empty_buf.view_of(), 1u16, 0xFu64)
+    assert parsed.logical_cpus == 0u32
+    assert parsed.physical_cores == 0u32
+    assert parsed.group_count == 1u16
+
+    assert blood_win_sysutils.cpu_prio.prio_short(blood_win_sysutils.cpu_prio.IDLE_PRIORITY_CLASS).len() > 0u64
+    assert blood_win_sysutils.cpu_prio.prio_short(blood_win_sysutils.cpu_prio.NORMAL_PRIORITY_CLASS).len() > 0u64
+    assert blood_win_sysutils.cpu_prio.prio_short(blood_win_sysutils.cpu_prio.HIGH_PRIORITY_CLASS).len() > 0u64
+
+    assert blood_win_sysutils.cpu_prio.io_short(blood_win_sysutils.cpu_prio.IO_PRIORITY_VERY_LOW).len() > 0u64
+    assert blood_win_sysutils.cpu_prio.io_short(blood_win_sysutils.cpu_prio.IO_PRIORITY_NORMAL).len() > 0u64
+    assert blood_win_sysutils.cpu_prio.io_short(blood_win_sysutils.cpu_prio.IO_PRIORITY_HIGH).len() > 0u64
+}
+
+// ---- 2. GPU & Process (blood_win_sysutils.gpu_proc) ----
+
+test "gpu_proc nvml probe graceful" {
+    provide { std.Unsafe } {
+        provide { blood_win_sysutils.gpu_proc.GpuProcWin32, blood_win_sysutils.gpu_proc.GpuProcIndirect } {
+            let api = blood_win_sysutils.gpu_proc.nvml_empty_api()
+            let init_res = blood_win_sysutils.gpu_proc.nvml_init(mut api)
+            match init_res {
+                .Ok(_) => {
+                    assert blood_win_sysutils.gpu_proc.nvml_is_ready(api)
+                    let cnt_res = blood_win_sysutils.gpu_proc.nvml_device_count(mut api)
+                    match cnt_res {
+                        .Ok(cnt) => {
+                            if cnt > 0u32 {
+                                let dev_res = blood_win_sysutils.gpu_proc.nvml_query_device(mut api, 0u32)
+                                match dev_res {
+                                    .Ok(d) => {
+                                        assert d.mem_total_bytes >= d.mem_used_bytes
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    blood_win_sysutils.gpu_proc.nvml_shutdown(mut api)
+                }
+                .Err(err) => {
+                    match err {
+                        .NvmlUnavailable => assert true,
+                        _ => assert false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "gpu_proc ntdll and pid guards" {
+    provide { blood_win_sysutils.gpu_proc.GpuProcWin32 } {
+        let nt_res = blood_win_sysutils.gpu_proc.ntdll_load_proc_api()
+        assert nt_res.is_ok()
+        let .Ok(nt) = nt_res else { return }
+        assert blood_win_sysutils.gpu_proc.ntdll_proc_api_ready(nt)
+
+        let self_pid = blood_win_sysutils.gpu_proc.GpuProcWin32.GetCurrentProcessId()
+        assert self_pid > 4u32
+
+        // Safety guards: NEVER suspend PID 0, PID 4, or self PID
+        assert !blood_win_sysutils.gpu_proc.is_safe_target_pid(0u32, self_pid)
+        assert !blood_win_sysutils.gpu_proc.is_safe_target_pid(4u32, self_pid)
+        assert !blood_win_sysutils.gpu_proc.is_safe_target_pid(self_pid, self_pid)
+        assert blood_win_sysutils.gpu_proc.validate_target_pid(0u32, self_pid).is_err()
+        assert blood_win_sysutils.gpu_proc.validate_target_pid(4u32, self_pid).is_err()
+        assert blood_win_sysutils.gpu_proc.validate_target_pid(self_pid, self_pid).is_err()
+
+        let other_pid = if self_pid == 12345u32 { 12346u32 } else { 12345u32 }
+        assert blood_win_sysutils.gpu_proc.is_safe_target_pid(other_pid, self_pid)
+    }
+}
+
+test "gpu_proc vram aggregation" {
+    let samples = Vec.new<blood_win_sysutils.gpu_proc.NvmlPidSample>()
+    blood_win_sysutils.gpu_proc.nvml_merge_vram_sample(mut samples, 100u32, 1048576u64)
+    blood_win_sysutils.gpu_proc.nvml_merge_vram_sample(mut samples, 100u32, 2097152u64)
+    blood_win_sysutils.gpu_proc.nvml_merge_vram_sample(mut samples, 200u32, 4194304u64)
+    // Unknown sentinel should not corrupt sum
+    blood_win_sysutils.gpu_proc.nvml_merge_vram_sample(mut samples, 300u32, blood_win_sysutils.gpu_proc.NVML_UNKNOWN_VRAM_SENTINEL)
+
+    let pids: Vec<u32> = [100u32, 200u32]
+    let total = blood_win_sysutils.gpu_proc.nvml_sum_vram_for_pids(pids.view_of(), samples.view_of())
+    assert total == 7340032u64
+    assert blood_win_sysutils.gpu_proc.bytes_to_mb(total) == 7u64
+    assert blood_win_sysutils.gpu_proc.compute_reclaimed_vram_mb(10485760u64, 4194304u64) == 6u64
+}
+
+// ---- 3. Recycle Bin (blood_win_sysutils.recycle_bin) ----
+
+test "recycle_bin path safety guards" {
+    // Reject dangerous / invalid paths
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:\\")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:\\foo\\..\\bar")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("relative\\path.txt")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("\\\\server\\share\\x")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:\\tmp\\*.log")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:\\tmp\\file?.txt")
+    assert !blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:\\tmp\\bad\0name")
+
+    // Accept clean absolute paths
+    assert blood_win_sysutils.recycle_bin.is_safe_recycle_path("D:\\scratch\\test_file.txt")
+    assert blood_win_sysutils.recycle_bin.is_safe_recycle_path("C:/temp/sample_dir/item.bin")
+}
+
+test "recycle_bin utf16 double nul and flags" {
+    let encoded = blood_win_sysutils.recycle_bin.build_double_nul_utf16le_bytes("AB")
+    // 'A' (0x41,0x00), 'B' (0x42,0x00), NUL (0x00,0x00), NUL (0x00,0x00) => 8 bytes
+    assert encoded.len() == 8u64
+    assert encoded[0u64] == 65u8 && encoded[1u64] == 0u8
+    assert encoded[2u64] == 66u8 && encoded[3u64] == 0u8
+    assert encoded[4u64] == 0u8 && encoded[5u64] == 0u8
+    assert encoded[6u64] == 0u8 && encoded[7u64] == 0u8
+
+    let flags = blood_win_sysutils.recycle_bin.recycle_bin_flags()
+    assert (flags & blood_win_sysutils.recycle_bin.FOF_ALLOWUNDO) != 0u16
+    assert (flags & blood_win_sysutils.recycle_bin.FOF_NOCONFIRMATION) != 0u16
+    assert (flags & blood_win_sysutils.recycle_bin.FOF_SILENT) != 0u16
+
+    assert blood_win_sysutils.recycle_bin.is_reparse_point_attr(blood_win_sysutils.recycle_bin.FILE_ATTRIBUTE_REPARSE_POINT)
+    assert !blood_win_sysutils.recycle_bin.can_delete_attr(blood_win_sysutils.recycle_bin.FILE_ATTRIBUTE_REPARSE_POINT)
+    assert !blood_win_sysutils.recycle_bin.can_delete_attr(blood_win_sysutils.recycle_bin.INVALID_FILE_ATTRIBUTES)
+    assert blood_win_sysutils.recycle_bin.can_delete_attr(0x80u32)
+}
+
+// ---- 4. QR Code & LAN HTTP (blood_win_sysutils.qr_lan) ----
+
+test "qr_lan encode v2 and gf" {
+    let qr = blood_win_sysutils.qr_lan.qr_encode("https://example.com/1")
+    assert qr.version == 2i32
+    assert qr.size == 25i32
+    assert qr.modules.len() == 625u64
+
+    // Verify finder pattern corners (top-left, top-right, bottom-left) are dark (1)
+    assert blood_win_sysutils.qr_lan.qr_module(qr, 0i32, 0i32) == 1u8
+    assert blood_win_sysutils.qr_lan.qr_module(qr, 3i32, 3i32) == 1u8
+    assert blood_win_sysutils.qr_lan.qr_module(qr, 24i32, 0i32) == 1u8
+    assert blood_win_sysutils.qr_lan.qr_module(qr, 0i32, 24i32) == 1u8
+
+    // Format info non-zero & ASCII render non-empty
+    assert blood_win_sysutils.qr_lan.qr_compute_format_info_m(0i32) != 0u32
+    let ascii = blood_win_sysutils.qr_lan.qr_render_ascii(qr, 2i32)
+    assert ascii.len() > 100u64
+
+    // GF(256) checks
+    assert blood_win_sysutils.qr_lan.qr_gf_mul(0u8, 42u8) == 0u8
+    assert blood_win_sysutils.qr_lan.qr_gf_mul(1u8, 42u8) == 42u8
+    assert blood_win_sysutils.qr_lan.qr_gf_mul(2u8, 0x80u8) == 0x1Du8
+}
+
+test "qr_lan http parse response and traversal" {
+    let raw_req = std.bytes.of_str("GET /hello?foo=bar HTTP/1.1\r\nHost: 198.51.100.10\r\n\r\n")
+    let parsed_opt = blood_win_sysutils.qr_lan.parse_http_request(raw_req.view_of())
+    assert parsed_opt.is_some()
+    let .Some(req) = parsed_opt else { return }
+    assert req.method == "GET"
+    assert req.path == "/hello"
+    assert req.query == "foo=bar"
+    let q_val = blood_win_sysutils.qr_lan.extract_query_param(req.query, "foo")
+    assert q_val.is_some()
+
+    let body = std.bytes.of_str("ok")
+    let resp = blood_win_sysutils.qr_lan.build_http_response(200i32, "OK", "text/plain", body.view_of(), false)
+    assert resp.len() > 20u64
+
+    // Path traversal rejection
+    assert !blood_win_sysutils.qr_lan.is_safe_lan_path("../etc/passwd")
+    assert !blood_win_sysutils.qr_lan.is_safe_lan_path("/%2e%2e/secret")
+    assert !blood_win_sysutils.qr_lan.is_safe_lan_path("/a%5cb")
+    assert !blood_win_sysutils.qr_lan.is_safe_lan_path("C:\\Windows\\win.ini")
+    assert !blood_win_sysutils.qr_lan.is_safe_lan_path("/bad\0name")
+    assert blood_win_sysutils.qr_lan.normalize_lan_request_path("/../secret").is_none()
+    assert blood_win_sysutils.qr_lan.normalize_lan_request_path("/%2e%2e/secret").is_none()
+    assert blood_win_sysutils.qr_lan.normalize_lan_request_path("/%5cwindows").is_none()
+    assert blood_win_sysutils.qr_lan.normalize_lan_request_path("/docs/readme.txt").is_some()
+}
+
+// ---- 5. Archive & Args (blood_win_sysutils.archive_args) ----
+
+test "archive_args quoting edge cases" {
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("") == "\"\""
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("simple") == "simple"
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("a b") == "\"a b\""
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("foo\\") == "foo\\"
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("foo bar\\") == "\"foo bar\\\\\""
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("a\"b") == "\"a\\\"b\""
+    assert blood_win_sysutils.archive_args.quote_cmd_arg("a\\\"b") == "\"a\\\\\\\"b\""
+}
+
+test "archive_args zip slip and dos names" {
+    // DOS reserved device names
+    assert blood_win_sysutils.archive_args.is_reserved_dos_device_name("CON")
+    assert blood_win_sysutils.archive_args.is_reserved_dos_device_name("CON.txt")
+    assert blood_win_sysutils.archive_args.is_reserved_dos_device_name("nul.log")
+    assert blood_win_sysutils.archive_args.is_reserved_dos_device_name("COM1")
+    assert !blood_win_sysutils.archive_args.is_reserved_dos_device_name("config.json")
+
+    // Adversarial archive paths
+    assert !blood_win_sysutils.archive_args.validate_archive_path("../evil.txt")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("C:\\evil.txt")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("/etc/passwd")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("CON.txt")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("sub/nul.log")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("COM1")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("file.txt:ads")
+    assert !blood_win_sysutils.archive_args.validate_archive_path("bad\0name.txt")
+
+    // Safe paths
+    assert blood_win_sysutils.archive_args.validate_archive_path("dir/file.txt")
+    assert blood_win_sysutils.archive_args.validate_archive_path("assets/logo.png")
+
+    // Listing validation
+    let good = blood_win_sysutils.archive_args.validate_archive_listing("dir/a.txt\ndir/b.txt\n")
+    assert good.ok && good.entry_count == 2u64
+    let bad = blood_win_sysutils.archive_args.validate_archive_listing("dir/a.txt\n../escape.txt\n")
+    assert !bad.ok
+}
