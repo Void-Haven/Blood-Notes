@@ -156,6 +156,13 @@ pub extern service LiveMediaComVtbl {
         guid_key: CaptureGuid,
         mut out_val: u64
     ) -> i32
+
+    @indirect fn sr_set_current_position_ptr(
+        fp: u64,
+        obj: u64,
+        guid_time_format_ptr: u64,
+        var_position_ptr: u64
+    ) -> i32
 }
 
 // ---- 5. Dedicated Direct Win32 / MF / GDI / User32 / Kernel32 Service ----
@@ -1145,6 +1152,32 @@ pub struct LiveVideoPlayerCtx {
     pub frame_len: u64,
 }
 
+fn lm_sr_set_position(reader: u64, target_100ns: i64) -> bool needs { LiveMediaComVtbl, PlayerWinApi, CaptureWinApi, std.Unsafe } {
+    if reader == 0u64 {
+        return false
+    }
+    let heap = CaptureWinApi.get_process_heap()
+    if heap == 0u64 {
+        return false
+    }
+    let guid_ptr = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 16u64)
+    let pvar_ptr = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 24u64)
+    if guid_ptr == 0u64 || pvar_ptr == 0u64 {
+        if guid_ptr != 0u64 { lm_free_heap(guid_ptr) }
+        if pvar_ptr != 0u64 { lm_free_heap(pvar_ptr) }
+        return false
+    }
+    std.ffi.MutPtr.from_raw<PlayerPropVariant>(pvar_ptr).write_at(0u64, player_propvar_i64(target_100ns))
+    let fp = cap_vtbl_slot(reader, VTBL_IMFSR_SET_CURRENT_POSITION)
+    let hr = if fp != 0u64 {
+        LiveMediaComVtbl.sr_set_current_position_ptr(fp, reader, guid_ptr, pvar_ptr)
+    } else { -1i32 }
+    let _ = PlayerWinApi.prop_variant_clear(pvar_ptr)
+    lm_free_heap(pvar_ptr)
+    lm_free_heap(guid_ptr)
+    hr >= 0i32
+}
+
 fn bwm_video_play_thread_inner(param: u64) -> u32 needs { LiveMediaComVtbl, LiveMediaWinApi, PlayerComVtbl, PlayerWinApi, CaptureComVtbl, CaptureWinApi, std.Unsafe } {
     if param == 0u64 {
         return 1u32
@@ -1214,9 +1247,7 @@ fn bwm_video_play_thread_inner(param: u64) -> u32 needs { LiveMediaComVtbl, Live
 
         if st.seek_pending != 0i32 {
             let target_ms = st.seek_target_ms
-            let btmp = mf_player_backend_empty()
-            btmp.source_reader = reader
-            let _ = mf_player_set_position(mut btmp, (target_ms * 10000u64).to_i64())
+            let _ = lm_sr_set_position(reader, (target_ms * 10000u64).to_i64())
             media_base_ms = target_ms
             clock_base_ms = lm_qpc_ms()
             let (sg, _se, sts, sbuf, sblen) = lm_read_video_sample_to_heap(reader, expected)
@@ -1248,9 +1279,7 @@ fn bwm_video_play_thread_inner(param: u64) -> u32 needs { LiveMediaComVtbl, Live
         let (got, eof, ts, buf, blen) = lm_read_video_sample_to_heap(reader, expected)
         if eof {
             if st.loop_on != 0i32 {
-                let btmp = mf_player_backend_empty()
-                btmp.source_reader = reader
-                let _ = mf_player_set_position(mut btmp, 0i64)
+                let _ = lm_sr_set_position(reader, 0i64)
                 media_base_ms = 0u64
                 clock_base_ms = lm_qpc_ms()
                 continue
@@ -1358,7 +1387,7 @@ pub fn live_video_open(
     cp.write_at(0u64, ctx)
 
     let tid: u32 = 0u32
-    let th = LiveMediaWinApi.create_thread(0u64, 0u64, LiveMediaThreadSym.video_play_thread_sym().raw(), ptr, 0u32, mut tid)
+    let th = LiveMediaWinApi.create_thread(0u64, 2097152u64, LiveMediaThreadSym.video_play_thread_sym().raw(), ptr, 0u32, mut tid)
     if th == 0u64 {
         LiveMediaWinApi.del_crit_sec(cs)
         lm_free_heap(cs)
