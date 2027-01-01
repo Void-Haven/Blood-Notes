@@ -1,0 +1,61 @@
+namespace blood_notes
+
+@derive(Copy, Eq)
+pub enum MediaCaptureState {
+    Unloaded
+    ReplayArmed
+    RecordingMp4
+}
+
+/// Cold-idle-safe media & replay buffer controller (`blood_win_media`).
+/// Replay buffer is strictly **OFF by default** (`Unloaded`, `0 MB` capture VRAM).
+@derive(Copy)
+pub struct MediaClipController {
+    pub state: MediaCaptureState
+    pub replay_armed: bool
+    pub recording_active: bool
+    pub clips_inserted: u64
+    pub playback_active: bool
+}
+
+pub fn media_clip_new() -> MediaClipController {
+    MediaClipController {
+        state: MediaCaptureState.Unloaded,
+        replay_armed: false,
+        recording_active: false,
+        clips_inserted: 0u64,
+        playback_active: false,
+    }
+}
+
+pub fn media_is_cold_idle(ctrl: MediaClipController) -> bool {
+    !ctrl.replay_armed && !ctrl.recording_active && match ctrl.state {
+        .Unloaded => true
+        _ => false
+    }
+}
+
+pub fn media_toggle_replay_arm(mut ctrl: MediaClipController) -> bool {
+    if ctrl.replay_armed {
+        ctrl.replay_armed = false
+        ctrl.state = if ctrl.recording_active { MediaCaptureState.RecordingMp4 } else { MediaCaptureState.Unloaded }
+    } else {
+        ctrl.replay_armed = true
+        if !ctrl.recording_active {
+            ctrl.state = MediaCaptureState.ReplayArmed
+        }
+    }
+    ctrl.replay_armed
+}
+
+pub fn media_toggle_recording(mut ctrl: MediaClipController) -> bool {
+    if ctrl.recording_active {
+        ctrl.recording_active = false
+        ctrl.clips_inserted = ctrl.clips_inserted + 1u64
+        ctrl.state = if ctrl.replay_armed { MediaCaptureState.ReplayArmed } else { MediaCaptureState.Unloaded }
+    } else {
+        ctrl.recording_active = true
+        ctrl.state = MediaCaptureState.RecordingMp4
+    }
+    ctrl.recording_active
+}

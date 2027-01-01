@@ -1,0 +1,44 @@
+namespace blood_notes
+
+/// Checks whether the process command line contains `--install-shortcut`.
+pub fn cli_has_install_shortcut(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--install-shortcut" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Pure-Blood Desktop shortcut installer using `blood_win_installer_kit::create_shortcut_w`
+/// (`IShellLinkW` + `IPersistFile::Save` — zero PowerShell/VBS).
+/// Creates `<USERPROFILE>\Desktop\Blood Notes.lnk` pointing to
+/// `%LOCALAPPDATA%\BloodNotes\bin\blood-notes.exe`.
+pub fn install_desktop_shortcut() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_installer_kit.WinInstallerApi, std.Unsafe } {
+    let local_app_data = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => v
+        .None => return 1i32
+    }
+    let user_profile = match blood_win_storage.get_env_var("USERPROFILE") {
+        .Some(v) => v
+        .None => return 2i32
+    }
+    let bin_dir = "${local_app_data}\\BloodNotes\\bin"
+    let target_exe = "${bin_dir}\\blood-notes.exe"
+    let lnk_path = "${user_profile}\\Desktop\\Blood Notes.lnk"
+
+    let res = blood_win_installer_kit.create_shortcut_w(
+        lnk_path,
+        target_exe,
+        "",
+        bin_dir,
+        target_exe,
+        "Blood Notes - Pure Blood 0.0.26 Multimodal Notes",
+    )
+    match res {
+        .Ok(_) => 0i32
+        .Err(_) => 3i32
+    }
+}

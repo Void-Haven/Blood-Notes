@@ -1,0 +1,78 @@
+namespace blood_notes
+
+// Canonical action IDs shared across global hotkeys, toolbar buttons, and 9-command voice grammar.
+pub const ACTION_SCREENSHOT: u32       = 101u32
+pub const ACTION_TRANSLATE_REGION: u32 = 102u32
+pub const ACTION_CLIP_REPLAY: u32      = 103u32
+pub const ACTION_TOGGLE_DICTATION: u32 = 104u32
+pub const ACTION_TOGGLE_RECORDING: u32 = 105u32
+pub const ACTION_MIC_KILL_SWITCH: u32  = 106u32
+pub const ACTION_STOP_READING: u32     = 107u32
+pub const ACTION_TOGGLE_INK: u32       = 108u32
+pub const ACTION_TOGGLE_THEME: u32     = 109u32
+pub const ACTION_EXPORT_MD: u32        = 110u32
+pub const ACTION_NEW_NOTE: u32         = 111u32
+
+@derive(Copy, Eq)
+pub enum VoiceGrammarState {
+    Idle
+    Listening
+    MutedByKillSwitch
+    EchoGated
+}
+
+pub struct ShellCaptureController {
+    pub hotkeys: blood_win_shell.HotkeyRegistry
+    pub voice_state: VoiceGrammarState
+    pub dictation_active: bool
+    pub mic_kill_switch_active: bool
+    pub last_action_id: u32
+}
+
+pub fn shell_capture_new() -> ShellCaptureController {
+    let reg = blood_win_shell.hotkey_registry_new()
+    // Register all 10 rebindable default chords in the pure registry.
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x53u32), ACTION_SCREENSHOT)       // Ctrl+Shift+S
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x4Fu32), ACTION_TRANSLATE_REGION) // Ctrl+Shift+O
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x43u32), ACTION_CLIP_REPLAY)      // Ctrl+Shift+C
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x44u32), ACTION_TOGGLE_DICTATION) // Ctrl+Shift+D
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x52u32), ACTION_TOGGLE_RECORDING) // Ctrl+Shift+R
+    let _ = blood_win_shell.register_mic_kill_switch(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x4Du32), ACTION_MIC_KILL_SWITCH) // Ctrl+Shift+M
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0xBEu32), ACTION_STOP_READING)     // Ctrl+Shift+.
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x49u32), ACTION_TOGGLE_INK)       // Ctrl+Shift+I
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x54u32), ACTION_TOGGLE_THEME)     // Ctrl+Shift+T
+    let _ = blood_win_shell.register_hotkey(mut reg, blood_win_shell.hotkey_chord(blood_win_shell.MOD_CONTROL | blood_win_shell.MOD_SHIFT, 0x45u32), ACTION_EXPORT_MD)        // Ctrl+Shift+E
+
+    ShellCaptureController {
+        hotkeys: reg,
+        voice_state: VoiceGrammarState.Idle,
+        dictation_active: false,
+        mic_kill_switch_active: false,
+        last_action_id: 0u32,
+    }
+}
+
+/// Maps the 9 offline SAPI5 voice commands to canonical action IDs (consumed, never typed).
+pub fn match_voice_command(phrase: str) -> Option<u32> {
+    if phrase == "clip that" { return .Some(ACTION_CLIP_REPLAY) }
+    if phrase == "screenshot" { return .Some(ACTION_SCREENSHOT) }
+    if phrase == "translate this" { return .Some(ACTION_TRANSLATE_REGION) }
+    if phrase == "start dictation" || phrase == "stop dictation" { return .Some(ACTION_TOGGLE_DICTATION) }
+    if phrase == "start recording" || phrase == "stop recording" { return .Some(ACTION_TOGGLE_RECORDING) }
+    if phrase == "new note" { return .Some(ACTION_NEW_NOTE) }
+    if phrase == "stop reading" { return .Some(ACTION_STOP_READING) }
+    .None
+}
+
+pub fn shell_toggle_mic_kill_switch(mut ctrl: ShellCaptureController) -> bool {
+    let muted = blood_win_shell.toggle_mic_kill_switch(mut ctrl.hotkeys)
+    ctrl.mic_kill_switch_active = muted
+    ctrl.voice_state = if muted {
+        ctrl.dictation_active = false
+        VoiceGrammarState.MutedByKillSwitch
+    } else {
+        VoiceGrammarState.Idle
+    }
+    ctrl.last_action_id = ACTION_MIC_KILL_SWITCH
+    muted
+}

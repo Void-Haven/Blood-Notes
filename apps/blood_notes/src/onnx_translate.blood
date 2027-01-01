@@ -1,0 +1,59 @@
+namespace blood_notes
+
+@derive(Copy, Eq)
+pub enum OnnxWorkerState {
+    Unloaded
+    Ready
+    Busy
+}
+
+@derive(Copy, Eq)
+pub enum EchoGatePhase {
+    TtsIdle
+    TtsPlaying
+    TtsCooldown350Ms
+}
+
+/// Cold-idle-safe ephemeral ONNX worker controller.
+/// Stays strictly `Unloaded` (`0 MB` ONNX RAM) until the user invokes Translate / OCR / TTS.
+pub struct OnnxTranslateController {
+    pub worker_state: OnnxWorkerState
+    pub echo_gate: EchoGatePhase
+    pub worker_exe_name: str
+    pub cache_hits: u64
+    pub cache_misses: u64
+}
+
+pub fn onnx_translate_new() -> OnnxTranslateController {
+    OnnxTranslateController {
+        worker_state: OnnxWorkerState.Unloaded,
+        echo_gate: EchoGatePhase.TtsIdle,
+        worker_exe_name: "blood-notes-onnx-worker.exe",
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+    }
+}
+
+pub fn onnx_worker_is_unloaded(ctrl: OnnxTranslateController) -> bool {
+    match ctrl.worker_state {
+        .Unloaded => true
+        _ => false
+    }
+}
+
+pub fn onnx_begin_tts(mut ctrl: OnnxTranslateController) {
+    ctrl.echo_gate = EchoGatePhase.TtsPlaying
+}
+
+pub fn onnx_stop_tts(mut ctrl: OnnxTranslateController) {
+    ctrl.echo_gate = EchoGatePhase.TtsCooldown350Ms
+}
+
+pub fn onnx_cooldown_complete(mut ctrl: OnnxTranslateController) {
+    ctrl.echo_gate = EchoGatePhase.TtsIdle
+}
+
+/// Sibling worker path next to `blood-notes.exe` (spawns with `CREATE_NO_WINDOW`).
+pub fn resolve_sibling_worker_path(app_dir: str) -> str {
+    "${app_dir}\\blood-notes-onnx-worker.exe"
+}
