@@ -1,0 +1,294 @@
+/// Rich Markdown (`.md`) + side-folder exporter for `blood_win_canvas`.
+/// Exports text, image, video, translation pair, flowchart (DSL + structured node notes/links),
+/// and deterministic cubic Bezier SVG ink overlays.
+namespace blood_win_canvas
+
+pub struct ExportTextBlock {
+    pub id: str
+    pub text: str
+}
+
+pub struct ExportImageBlock {
+    pub id: str
+    pub asset_sha256: str
+    pub alt: str
+    pub caption: str
+}
+
+pub struct ExportVideoBlock {
+    pub id: str
+    pub asset_sha256: str
+    pub thumb_sha256: str
+    pub duration_ms: u64
+    pub caption: str
+}
+
+pub struct ExportTranslationPair {
+    pub id: str
+    pub source_lang: str
+    pub target_lang: str
+    pub source_text: str
+    pub target_text: str
+    pub screenshot_sha256: str
+}
+
+pub struct ExportInkOverlay {
+    pub id: str
+    pub width: f64
+    pub height: f64
+    pub strokes: Vec<InkStrokeRecord>
+}
+
+pub enum ExportBlock {
+    Text(ExportTextBlock)
+    Image(ExportImageBlock)
+    Video(ExportVideoBlock)
+    TranslationPair(ExportTranslationPair)
+    Flowchart(FlowchartGraph)
+    InkOverlay(ExportInkOverlay)
+}
+
+pub struct CanvasExportDoc {
+    pub note_slug: str
+    pub title: str
+    pub blocks: Vec<ExportBlock>
+}
+
+pub struct ExportedAsset {
+    pub relative_path: str
+    pub kind: str
+    pub content: str
+}
+
+pub struct ExportBundle {
+    pub markdown: str
+    pub assets_dir: str
+    pub assets: Vec<ExportedAsset>
+}
+
+priv fn export_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x42u8, 0x4Cu8, 0x4Fu8, 0x4Fu8, 0x44u8, 0x45u8, 0x58u8, 0x50u8,
+        0x4Fu8, 0x52u8, 0x54u8, 0x4Du8, 0x44u8, 0x30u8, 0x30u8, 0x31u8,
+    ])
+}
+
+priv fn new_asset_seen_map() -> std.SecureMap<str, bool> {
+    std.SecureMap.with_key<str, bool>(export_sip_key())
+}
+
+priv fn format_coord(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    if scaled == 0u64 {
+        return "0"
+    }
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg { "-" } else { "" }
+    if frac == 0u64 {
+        "${sign}${whole}"
+    } else if frac % 10u64 == 0u64 {
+        let d1 = frac / 10u64
+        "${sign}${whole}.${d1}"
+    } else if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn format_duration_ms(duration_ms: u64) -> str {
+    let total_secs = duration_ms / 1000u64
+    let mins = total_secs / 60u64
+    let secs = total_secs % 60u64
+    if secs < 10u64 {
+        "${mins}:0${secs}"
+    } else {
+        "${mins}:${secs}"
+    }
+}
+
+priv fn escape_table_cell(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let out = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 124u8 {
+            // '|' -> '\|'
+            out.push(92u8)
+            out.push(124u8)
+        } else if b == 10u8 {
+            // '\n' -> '<br>'
+            out.push(60u8)
+            out.push(98u8)
+            out.push(114u8)
+            out.push(62u8)
+        } else if b == 13u8 {
+            // skip '\r'
+        } else {
+            out.push(b)
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => s
+    }
+}
+
+priv fn push_asset_unique(
+    mut assets: Vec<ExportedAsset>,
+    mut seen: std.SecureMap<str, bool>,
+    relative_path: str,
+    kind: str,
+    content: str,
+) {
+    let already_seen = try {
+        let _ = seen.get(relative_path)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    if !already_seen {
+        seen.insert(relative_path.clone(), true)
+        assets.push(ExportedAsset {
+            relative_path: relative_path.clone(),
+            kind: kind.clone(),
+            content: content.clone(),
+        })
+    }
+}
+
+priv fn f64_abs_diff(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+pub fn render_ink_overlay_svg(overlay: ExportInkOverlay) -> str {
+    let w = if overlay.width <= 0.0 { 1.0 } else { overlay.width }
+    let h = if overlay.height <= 0.0 { 1.0 } else { overlay.height }
+    let w_s = format_coord(w)
+    let h_s = format_coord(h)
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w_s}\" height=\"${h_s}\" viewBox=\"0 0 ${w_s} ${h_s}\">\n"
+
+    for si in 0u64..overlay.strokes.len() {
+        let stroke = overlay.strokes[si]
+        if stroke.segments.len() == 0u64 {
+            continue
+        }
+        let color = if stroke.color_hex == "" { "#000000" } else { stroke.color_hex }
+        let sw = if stroke.base_width <= 0.0 { 2.0 } else { stroke.base_width }
+        let sw_s = format_coord(sw)
+
+        let d_str = ""
+        let prev_x = 0.0
+        let prev_y = 0.0
+        for bi in 0u64..stroke.segments.len() {
+            let seg = stroke.segments[bi]
+            let x0 = format_coord(seg.p0.x)
+            let y0 = format_coord(seg.p0.y)
+            let c1x = format_coord(seg.c1.x)
+            let c1y = format_coord(seg.c1.y)
+            let c2x = format_coord(seg.c2.x)
+            let c2y = format_coord(seg.c2.y)
+            let x3 = format_coord(seg.p3.x)
+            let y3 = format_coord(seg.p3.y)
+
+            if bi == 0u64 {
+                d_str = "M ${x0} ${y0} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x3} ${y3}"
+            } else if f64_abs_diff(seg.p0.x, prev_x) < 0.01 && f64_abs_diff(seg.p0.y, prev_y) < 0.01 {
+                d_str = "${d_str} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x3} ${y3}"
+            } else {
+                d_str = "${d_str} M ${x0} ${y0} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x3} ${y3}"
+            }
+            prev_x = seg.p3.x
+            prev_y = seg.p3.y
+        }
+
+        out = "${out}  <path d=\"${d_str}\" fill=\"none\" stroke=\"${color}\" stroke-width=\"${sw_s}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" />\n"
+    }
+
+    "${out}</svg>\n"
+}
+
+pub fn export_canvas_doc_to_markdown(doc: CanvasExportDoc) -> ExportBundle {
+    let assets_dir = if doc.note_slug == "" {
+        "note_assets"
+    } else {
+        "${doc.note_slug}_assets"
+    }
+    let assets = Vec.new<ExportedAsset>()
+    let seen = new_asset_seen_map()
+    let md = "# ${doc.title}\n"
+
+    for bi in 0u64..doc.blocks.len() {
+        let block = doc.blocks[bi]
+        match block {
+            ExportBlock.Text(tb) => {
+                md = "${md}\n${tb.text}\n"
+            }
+            ExportBlock.Image(img) => {
+                let rel_path = "${assets_dir}/${img.asset_sha256}.png"
+                push_asset_unique(mut assets, mut seen, rel_path, "image_ref", img.asset_sha256)
+                md = "${md}\n![${img.alt}](${rel_path})\n"
+                if img.caption != "" {
+                    md = "${md}*${img.caption}*\n"
+                }
+            }
+            ExportBlock.Video(vid) => {
+                let thumb_path = "${assets_dir}/${vid.thumb_sha256}.png"
+                let vid_path = "${assets_dir}/${vid.asset_sha256}.mp4"
+                push_asset_unique(mut assets, mut seen, thumb_path, "video_thumb_ref", vid.thumb_sha256)
+                push_asset_unique(mut assets, mut seen, vid_path, "video_ref", vid.asset_sha256)
+                let dur_str = format_duration_ms(vid.duration_ms)
+                md = "${md}\n[![${vid.caption}](${thumb_path})](${vid_path})\nDuration: ${dur_str} (${vid.duration_ms} ms)\n"
+            }
+            ExportBlock.TranslationPair(tp) => {
+                let src_cell = escape_table_cell(tp.source_text)
+                let tgt_cell = escape_table_cell(tp.target_text)
+                md = "${md}\n| Source (`${tp.source_lang}`) | Translation (`${tp.target_lang}`) |\n| --- | --- |\n| ${src_cell} | ${tgt_cell} |\n"
+                if tp.screenshot_sha256 != "" {
+                    let shot_path = "${assets_dir}/${tp.screenshot_sha256}.png"
+                    push_asset_unique(mut assets, mut seen, shot_path, "image_ref", tp.screenshot_sha256)
+                    md = "${md}\n![Screenshot](${shot_path})\n"
+                }
+            }
+            ExportBlock.Flowchart(graph) => {
+                let dsl = serialize_flowchart_dsl(graph)
+                md = "${md}\n```flowchart\n${dsl}\n```\n"
+                if graph.nodes.len() > 0u64 {
+                    md = "${md}\n"
+                    for ni in 0u64..graph.nodes.len() {
+                        let node = graph.nodes[ni]
+                        let kind_lbl = node_kind_label(node.kind)
+                        let line = "- **${node.title}** (${kind_lbl})"
+                        if node.notes != "" {
+                            line = "${line}: ${node.notes}"
+                        }
+                        for li in 0u64..node.links.len() {
+                            if node.links[li] != "" {
+                                line = "${line} — [link](${node.links[li]})"
+                            }
+                        }
+                        md = "${md}${line}\n"
+                    }
+                }
+            }
+            ExportBlock.InkOverlay(overlay) => {
+                let svg_content = render_ink_overlay_svg(overlay)
+                let svg_path = "${assets_dir}/ink_${overlay.id}.svg"
+                push_asset_unique(mut assets, mut seen, svg_path, "svg", svg_content)
+                md = "${md}\n![Ink Overlay](${svg_path})\n"
+            }
+        }
+    }
+
+    ExportBundle {
+        markdown: md,
+        assets_dir: assets_dir,
+        assets: assets,
+    }
+}

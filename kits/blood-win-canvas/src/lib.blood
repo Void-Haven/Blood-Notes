@@ -1,0 +1,25 @@
+/// Unified public surface for `blood_win_canvas`.
+namespace blood_win_canvas
+
+pub const BLOOD_WIN_CANVAS_VERSION: str = "0.1.0"
+
+pub fn default_night_theme() -> CanvasThemePalette {
+    canvas_theme_for(.Night)
+}
+
+pub fn default_day_theme() -> CanvasThemePalette {
+    canvas_theme_for(.Day)
+}
+
+pub fn compile_flowchart_from_dsl(dsl: str, dpi_scale: f64) -> FlowchartLayout {
+    let graph = parse_flowchart_dsl(dsl)
+    compile_flowchart_layout(graph, dpi_scale)
+}
+
+pub fn create_ink_canvas() -> InkCanvas {
+    new_ink_canvas()
+}
+
+pub fn export_note_markdown(doc: CanvasExportDoc) -> ExportBundle {
+    export_canvas_doc_to_markdown(doc)
+}
