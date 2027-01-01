@@ -78,7 +78,7 @@ priv const RS_ST_SEL_H: u64 = 136u64
 
 // ---- 2. Separate Direct Win32 / GDI / CRT Extern Service (NO @indirect!) ----
 
-@repr(C)
+@repr(C) @derive(Copy)
 priv struct RsRect {
     left: i32,
     top: i32,
@@ -86,7 +86,7 @@ priv struct RsRect {
     bottom: i32,
 }
 
-@repr(C)
+@repr(C) @derive(Copy)
 priv struct RsPoint {
     x: i32,
     y: i32,
@@ -108,7 +108,7 @@ priv struct RsWndClassExW {
     h_icon_sm: u64,
 }
 
-extern service RegionSnipWin32 {
+pub extern service RegionSnipWin32 {
     fn get_system_metrics(idx: i32) -> i32 = "GetSystemMetrics"
     fn get_dc(hwnd: u64) -> u64 = "GetDC"
     fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
@@ -146,6 +146,7 @@ extern service RegionSnipWin32 {
         param: u64,
     ) -> u64 = "CreateWindowExW"
     fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
     fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow"
     fn set_focus(hwnd: u64) -> u64 = "SetFocus"
     fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
@@ -174,7 +175,7 @@ extern service RegionSnipWin32 {
 
 // ---- 3. Separate @c_symbol Service for @export WndProc (Guards #1 & #2) ----
 
-extern service RegionSnipWndProcSym {
+pub extern service RegionSnipWndProcSym {
     @c_symbol("bn_region_snip_wnd_proc")
     fn wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
 }
@@ -610,7 +611,6 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
             return 0i64
         }
         if msg == RS_WM_LBUTTONUP {
-            let _ = RegionSnipWin32.release_capture()
             let vx = rs_rd_u64(st + RS_ST_VX).to_i32()
             let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
             let vw = rs_rd_u64(st + RS_ST_VW).to_i32()
@@ -650,6 +650,7 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
             rs_wr_u64(st + RS_ST_OUTCOME, RS_OUTCOME_SELECTED)
             rs_wr_u64(st + RS_ST_DONE, 1u64)
             rs_wr_u64(st + RS_ST_DRAGGING, 0u64)
+            let _ = RegionSnipWin32.release_capture()
             return 0i64
         }
         if (msg == RS_WM_KEYDOWN && wparam == RS_VK_ESCAPE) || msg == RS_WM_RBUTTONDOWN || msg == RS_WM_CAPTURECHANGED {
@@ -701,12 +702,29 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
         let bright_dc = RegionSnipWin32.create_compatible_dc(screen_dc)
         let dim_dc = RegionSnipWin32.create_compatible_dc(screen_dc)
         let back_dc = RegionSnipWin32.create_compatible_dc(screen_dc)
+        if bright_dc == 0u64 || dim_dc == 0u64 || back_dc == 0u64 {
+            if bright_dc != 0u64 { let _ = RegionSnipWin32.delete_dc(bright_dc) }
+            if dim_dc != 0u64 { let _ = RegionSnipWin32.delete_dc(dim_dc) }
+            if back_dc != 0u64 { let _ = RegionSnipWin32.delete_dc(back_dc) }
+            let _ = RegionSnipWin32.release_dc(0u64, screen_dc)
+            return rs_fail("CreateCompatibleDC failed for overlay")
+        }
         let bright_bits: u64 = 0u64
         let dim_bits: u64 = 0u64
         let back_bits: u64 = 0u64
         let bright_dib = RegionSnipWin32.create_dib_section(bright_dc, bmi.view_of(), RS_DIB_RGB_COLORS, mut bright_bits, 0u64, 0u32)
         let dim_dib = RegionSnipWin32.create_dib_section(dim_dc, bmi.view_of(), RS_DIB_RGB_COLORS, mut dim_bits, 0u64, 0u32)
         let back_dib = RegionSnipWin32.create_dib_section(back_dc, bmi.view_of(), RS_DIB_RGB_COLORS, mut back_bits, 0u64, 0u32)
+        if bright_dib == 0u64 || dim_dib == 0u64 || back_dib == 0u64 || bright_bits == 0u64 || dim_bits == 0u64 || back_bits == 0u64 {
+            if bright_dib != 0u64 { let _ = RegionSnipWin32.delete_object(bright_dib) }
+            if dim_dib != 0u64 { let _ = RegionSnipWin32.delete_object(dim_dib) }
+            if back_dib != 0u64 { let _ = RegionSnipWin32.delete_object(back_dib) }
+            let _ = RegionSnipWin32.delete_dc(bright_dc)
+            let _ = RegionSnipWin32.delete_dc(dim_dc)
+            let _ = RegionSnipWin32.delete_dc(back_dc)
+            let _ = RegionSnipWin32.release_dc(0u64, screen_dc)
+            return rs_fail("CreateDIBSection failed for overlay")
+        }
         let old_bright = RegionSnipWin32.select_object(bright_dc, bright_dib)
         let old_dim = RegionSnipWin32.select_object(dim_dc, dim_dib)
         let old_back = RegionSnipWin32.select_object(back_dc, back_dib)
@@ -726,6 +744,19 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
 
         let heap = RegionSnipWin32.get_process_heap()
         let st = RegionSnipWin32.heap_alloc(heap, RS_HEAP_ZERO_MEMORY, RS_ST_BYTES_EXT)
+        if st == 0u64 {
+            let _ = RegionSnipWin32.select_object(bright_dc, old_bright)
+            let _ = RegionSnipWin32.select_object(dim_dc, old_dim)
+            let _ = RegionSnipWin32.select_object(back_dc, old_back)
+            let _ = RegionSnipWin32.delete_object(bright_dib)
+            let _ = RegionSnipWin32.delete_object(dim_dib)
+            let _ = RegionSnipWin32.delete_object(back_dib)
+            let _ = RegionSnipWin32.delete_dc(bright_dc)
+            let _ = RegionSnipWin32.delete_dc(dim_dc)
+            let _ = RegionSnipWin32.delete_dc(back_dc)
+            let _ = RegionSnipWin32.release_dc(0u64, screen_dc)
+            return rs_fail("HeapAlloc failed for overlay state")
+        }
         rs_wr_u64(st + RS_ST_VX, vbounds.x.to_i64().to_u64())
         rs_wr_u64(st + RS_ST_VY, vbounds.y.to_i64().to_u64())
         rs_wr_u64(st + RS_ST_VW, vbounds.width.to_i64().to_u64())
@@ -761,7 +792,7 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
                 RS_WS_EX_TOPMOST | RS_WS_EX_TOOLWINDOW,
                 cls_name.view_of(),
                 title.view_of(),
-                RS_WS_POPUP | RS_WS_VISIBLE,
+                RS_WS_POPUP,
                 vbounds.x,
                 vbounds.y,
                 vbounds.width,
@@ -775,8 +806,10 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
 
         if hwnd != 0u64 {
             let _ = RegionSnipWin32.set_window_long_ptr_w(hwnd, RS_GWLP_USERDATA, st)
+            let _ = RegionSnipWin32.show_window(hwnd, 5i32)
             let _ = RegionSnipWin32.set_foreground_window(hwnd)
             let _ = RegionSnipWin32.set_focus(hwnd)
+            let _ = RegionSnipWin32.invalidate_rect(hwnd, 0u64, 0i32)
             let _ = RegionSnipWin32.update_window(hwnd)
 
             let msg_buf = Vec.with_capacity<u8>(48u64)
