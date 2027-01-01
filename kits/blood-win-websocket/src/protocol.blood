@@ -1,0 +1,485 @@
+namespace blood_win_websocket
+
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_CONTROL_PAYLOAD_BYTES: u64 = 125u64
+pub const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 15000u64
+pub const DEFAULT_KEEPALIVE_TIMEOUT_MS: u64 = 10000u64
+
+pub enum WsError {
+    InvalidUrl(str)
+    InvalidHeader(str)
+    InvalidFrame(str)
+    MessageTooLarge
+    InvalidCloseCode(u16)
+    InvalidUtf8
+    QueueFull
+    Cancelled
+    NotConnected
+    AlreadyConnected
+    ConnectionFailed(u32)
+    UpgradeFailed(u32)
+    SendFailed(u32)
+    ReceiveFailed(u32)
+    CloseFailed(u32)
+    KeepaliveTimeout
+    Closed(u16, str)
+}
+
+@derive(Copy, Eq)
+pub enum WsOpcode {
+    Continuation
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+pub enum WsMessage {
+    Text(str)
+    Binary(Vec<u8>)
+    Close(u16, str)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+}
+
+pub struct WsFrame {
+    pub opcode: WsOpcode
+    pub fin: bool
+    pub payload: Vec<u8>
+}
+
+pub fn is_valid_close_code(code: u16) -> bool {
+    if code >= 1000u16 && code <= 1003u16 {
+        return true
+    }
+    if code >= 1007u16 && code <= 1011u16 {
+        return true
+    }
+    if code >= 3000u16 && code <= 4999u16 {
+        return true
+    }
+    false
+}
+
+pub struct FragmentAssembler {
+    pub max_message_bytes: u64
+    in_progress: bool
+    kind_is_text: bool
+    buf: Vec<u8>
+}
+
+pub fn FragmentAssembler.new(max_message_bytes: u64) -> FragmentAssembler {
+    FragmentAssembler {
+        max_message_bytes: max_message_bytes,
+        in_progress: false,
+        kind_is_text: false,
+        buf: Vec.new<u8>(),
+    }
+}
+
+pub fn FragmentAssembler.default() -> FragmentAssembler {
+    FragmentAssembler.new(DEFAULT_MAX_MESSAGE_BYTES)
+}
+
+pub fn FragmentAssembler.reset(mut a: FragmentAssembler) {
+    a.in_progress = false
+    a.kind_is_text = false
+    a.buf.clear()
+}
+
+pub fn FragmentAssembler.is_in_progress(a: FragmentAssembler) -> bool {
+    a.in_progress
+}
+
+pub fn FragmentAssembler.buffered_bytes(a: FragmentAssembler) -> u64 {
+    a.buf.len()
+}
+
+pub fn FragmentAssembler.push_frame(mut a: FragmentAssembler, move frame: WsFrame) -> Result<Option<WsMessage>, WsError> {
+    match frame.opcode {
+        .Ping => {
+            if !frame.fin {
+                return .Err(.InvalidFrame("fragmented ping frame"))
+            }
+            if frame.payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+                return .Err(.InvalidFrame("ping payload exceeds 125 bytes"))
+            }
+            return .Ok(.Some(.Ping(frame.payload)))
+        }
+        .Pong => {
+            if !frame.fin {
+                return .Err(.InvalidFrame("fragmented pong frame"))
+            }
+            if frame.payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+                return .Err(.InvalidFrame("pong payload exceeds 125 bytes"))
+            }
+            return .Ok(.Some(.Pong(frame.payload)))
+        }
+        .Close => {
+            if !frame.fin {
+                return .Err(.InvalidFrame("fragmented close frame"))
+            }
+            if frame.payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+                return .Err(.InvalidFrame("close payload exceeds 125 bytes"))
+            }
+            let n = frame.payload.len()
+            if n == 0u64 {
+                return .Ok(.Some(.Close(1000u16, "")))
+            }
+            if n == 1u64 {
+                return .Err(.InvalidFrame("close payload must be 0 or >= 2 bytes"))
+            }
+            let hi = frame.payload[0].to_u16()
+            let lo = frame.payload[1].to_u16()
+            let code = (hi << 8) | lo
+            if !is_valid_close_code(code) {
+                return .Err(.InvalidCloseCode(code))
+            }
+            let reason = if n > 2u64 {
+                let s = try {
+                    std.text.from_utf8_slice(frame.payload[2..n])?
+                } catch {
+                    _ => return .Err(.InvalidUtf8)
+                }
+                s
+            } else {
+                ""
+            }
+            return .Ok(.Some(.Close(code, reason)))
+        }
+        .Text => {
+            if a.in_progress {
+                a.reset()
+                return .Err(.InvalidFrame("unexpected text frame during fragmentation"))
+            }
+            if frame.payload.len() > a.max_message_bytes {
+                a.reset()
+                return .Err(.MessageTooLarge)
+            }
+            if frame.fin {
+                let s = try {
+                    std.text.from_utf8_slice(frame.payload.view_of())?
+                } catch {
+                    _ => return .Err(.InvalidUtf8)
+                }
+                return .Ok(.Some(.Text(s)))
+            }
+            a.in_progress = true
+            a.kind_is_text = true
+            a.buf.clear()
+            for i in 0..frame.payload.len() {
+                a.buf.push(frame.payload[i])
+            }
+            return .Ok(.None)
+        }
+        .Binary => {
+            if a.in_progress {
+                a.reset()
+                return .Err(.InvalidFrame("unexpected binary frame during fragmentation"))
+            }
+            if frame.payload.len() > a.max_message_bytes {
+                a.reset()
+                return .Err(.MessageTooLarge)
+            }
+            if frame.fin {
+                return .Ok(.Some(.Binary(frame.payload)))
+            }
+            a.in_progress = true
+            a.kind_is_text = false
+            a.buf.clear()
+            for i in 0..frame.payload.len() {
+                a.buf.push(frame.payload[i])
+            }
+            return .Ok(.None)
+        }
+        .Continuation => {
+            if !a.in_progress {
+                return .Err(.InvalidFrame("unexpected continuation frame"))
+            }
+            let next_len = a.buf.len() + frame.payload.len()
+            if next_len > a.max_message_bytes {
+                a.reset()
+                return .Err(.MessageTooLarge)
+            }
+            for i in 0..frame.payload.len() {
+                a.buf.push(frame.payload[i])
+            }
+            if !frame.fin {
+                return .Ok(.None)
+            }
+            let is_text = a.kind_is_text
+            let out = Vec.with_capacity<u8>(a.buf.len())
+            for i in 0..a.buf.len() {
+                out.push(a.buf[i])
+            }
+            a.reset()
+            if is_text {
+                let s = try {
+                    std.text.from_utf8_slice(out.view_of())?
+                } catch {
+                    _ => return .Err(.InvalidUtf8)
+                }
+                return .Ok(.Some(.Text(s)))
+            }
+            return .Ok(.Some(.Binary(out)))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct KeepalivePolicy {
+    pub interval_ms: u64
+    pub timeout_ms: u64
+}
+
+pub fn KeepalivePolicy.default() -> KeepalivePolicy {
+    KeepalivePolicy {
+        interval_ms: DEFAULT_KEEPALIVE_INTERVAL_MS,
+        timeout_ms: DEFAULT_KEEPALIVE_TIMEOUT_MS,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum KeepaliveAction {
+    None
+    SendPing
+    TimedOut
+}
+
+@derive(Copy)
+pub struct KeepaliveState {
+    pub policy: KeepalivePolicy
+    pub last_activity_ms: u64
+    pub ping_sent_ms: Option<u64>
+}
+
+pub fn KeepaliveState.new(policy: KeepalivePolicy, now_ms: u64) -> KeepaliveState {
+    KeepaliveState {
+        policy: policy,
+        last_activity_ms: now_ms,
+        ping_sent_ms: .None,
+    }
+}
+
+pub fn KeepaliveState.on_activity(mut k: KeepaliveState, now_ms: u64) {
+    k.last_activity_ms = now_ms
+    k.ping_sent_ms = .None
+}
+
+pub fn KeepaliveState.on_ping_sent(mut k: KeepaliveState, now_ms: u64) {
+    k.ping_sent_ms = .Some(now_ms)
+}
+
+pub fn KeepaliveState.on_pong(mut k: KeepaliveState, now_ms: u64) {
+    k.last_activity_ms = now_ms
+    k.ping_sent_ms = .None
+}
+
+pub fn KeepaliveState.poll(k: KeepaliveState, now_ms: u64) -> KeepaliveAction {
+    match k.ping_sent_ms {
+        .Some(sent_at) => {
+            if k.policy.timeout_ms > 0u64 && now_ms >= sent_at && (now_ms - sent_at) >= k.policy.timeout_ms {
+                return .TimedOut
+            }
+            return .None
+        }
+        .None => {
+            if k.policy.interval_ms > 0u64 && now_ms >= k.last_activity_ms && (now_ms - k.last_activity_ms) >= k.policy.interval_ms {
+                return .SendPing
+            }
+            return .None
+        }
+    }
+}
+
+pub fn new_header_map() -> std.SecureMap<str, str> {
+    let key_bytes: [u8; 16] = [
+        0x42u8, 0x6Cu8, 0x6Fu8, 0x6Fu8,
+        0x64u8, 0x57u8, 0x53u8, 0x30u8,
+        0x31u8, 0x32u8, 0x33u8, 0x34u8,
+        0x35u8, 0x36u8, 0x37u8, 0x38u8,
+    ]
+    std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(key_bytes))
+}
+
+pub fn has_crlf_or_nul(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '\r' || c == '\n' || c == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_control_chars(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    let raw = std.bytes.of_str(name)
+    if raw.len() == 0u64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 0x21u8 || c > 0x7Eu8 || c == ':' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_header_value(val: str) -> bool {
+    let raw = std.bytes.of_str(val)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '\r' || c == '\n' || c == 0u8 {
+            return false
+        }
+        if c < 0x20u8 && c != '\t' {
+            return false
+        }
+        if c == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_header_pair(name: str, value: str) -> Result<(), WsError> {
+    if !is_valid_header_name(name) {
+        return .Err(.InvalidHeader("invalid header name"))
+    }
+    if !is_valid_header_value(value) {
+        return .Err(.InvalidHeader("invalid header value"))
+    }
+    .Ok(())
+}
+
+priv fn ascii_lower_str(data: [u8]) -> Result<str, WsError> {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let c = data[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let s = try {
+        b.to_str()?
+    } catch {
+        _ => return .Err(.InvalidHeader("non-utf8 header name"))
+    }
+    .Ok(s)
+}
+
+priv fn slice_to_str(data: [u8]) -> Result<str, WsError> {
+    let s = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        _ => return .Err(.InvalidHeader("non-utf8 header value"))
+    }
+    .Ok(s)
+}
+
+pub fn parse_raw_headers(raw: str) -> Result<std.SecureMap<str, str>, WsError> {
+    let map = new_header_map()
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    let line_idx: u64 = 0
+    while i < n {
+        let line_start = i
+        let line_end = i
+        let found_crlf = false
+        while i < n {
+            let c = bytes[i]
+            if c == 0u8 || c == '\n' {
+                return .Err(.InvalidHeader("unexpected bare LF or NUL in headers"))
+            }
+            if c == '\r' {
+                if i + 1 >= n || bytes[i + 1] != '\n' {
+                    return .Err(.InvalidHeader("bare CR in headers"))
+                }
+                line_end = i
+                i += 2
+                found_crlf = true
+                break
+            }
+            i += 1
+        }
+        if !found_crlf {
+            line_end = i
+        }
+        if line_end == line_start {
+            line_idx += 1
+            continue
+        }
+        // Skip HTTP status line if present on first line.
+        if line_idx == 0u64 && line_end - line_start >= 5u64 &&
+            bytes[line_start] == 'H' && bytes[line_start + 1] == 'T' &&
+            bytes[line_start + 2] == 'T' && bytes[line_start + 3] == 'P' &&
+            bytes[line_start + 4] == '/' {
+            line_idx += 1
+            continue
+        }
+        let colon: u64 = line_start
+        let found_colon = false
+        while colon < line_end {
+            if bytes[colon] == ':' {
+                found_colon = true
+                break
+            }
+            colon += 1
+        }
+        if !found_colon || colon == line_start {
+            return .Err(.InvalidHeader("missing colon in header line"))
+        }
+        let name_str = ascii_lower_str(bytes[line_start..colon])?
+        let vs = colon + 1
+        while vs < line_end && (bytes[vs] == ' ' || bytes[vs] == '\t') {
+            vs += 1
+        }
+        let ve = line_end
+        while ve > vs && (bytes[ve - 1] == ' ' || bytes[ve - 1] == '\t') {
+            ve -= 1
+        }
+        let val_str = slice_to_str(bytes[vs..ve])?
+        validate_header_pair(name_str, val_str)?
+        map.insert(move name_str, move val_str)
+        line_idx += 1
+    }
+    .Ok(map)
+}
+
+pub fn format_request_headers(headers: std.SecureMap<str, str>) -> Result<str, WsError> {
+    let keys = headers.keys_view()
+    let vals = headers.values_view()
+    let b = std.bytes.Bytes.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = vals[i]
+        validate_header_pair(k, v)?
+        b.push_str(k)
+        b.push_str(": ")
+        b.push_str(v)
+        b.push_str("\r\n")
+    }
+    let s = try {
+        b.to_str()?
+    } catch {
+        _ => return .Err(.InvalidHeader("failed to encode request headers"))
+    }
+    .Ok(s)
+}

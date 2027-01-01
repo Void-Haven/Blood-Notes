@@ -1,0 +1,13 @@
+namespace blood_win_websocket
+
+// RFC 6455 WinHTTP WebSocket Client Kit (100% pure Blood 0.0.26).
+//
+// Modules in this namespace:
+// - protocol.blood: WsError, WsOpcode, WsMessage, WsFrame, FragmentAssembler,
+//                   close-code validation, KeepalivePolicy/KeepaliveState,
+//                   and std.SecureMap-backed header parsing/validation.
+// - queue.blood:    BoundedQueue<T> (fixed-capacity ring buffer with backpressure)
+//                   and CancelToken.
+// - winhttp_ws.blood: WinHttpWs extern service, strict ws:// / wss:// URL parser,
+//                     UTF-16 helpers, and lazy WinHttpWsHandle lifecycle.
+// - client.blood:   WsConfig, WinHttpWsTransport, MockWsTransport, and WsClient.
