@@ -1,0 +1,70 @@
+/// Pure-Blood 24 kHz mono PCM16 WAV encoder for Kokoro TTS audio output.
+namespace g1_g2_kokoro
+
+/// Convert a normalized float32 audio sample in [-1.0, 1.0] to signed 16-bit PCM.
+pub fn f32_to_pcm16(sample: f32) -> i16 {
+    let clamped = if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else {
+        sample
+    }
+    let scaled = clamped * 32767.0f32
+    if scaled >= 32767.0f32 {
+        32767i16
+    } else if scaled <= -32768.0f32 {
+        -32768i16
+    } else {
+        scaled.to_i32().to_i16()
+    }
+}
+
+/// Encode mono float32 samples into a standard RIFF WAVE PCM16 byte buffer.
+pub fn encode_wav_pcm16(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let num_samples = samples.len()
+    let data_bytes = (num_samples * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let byte_rate = sample_rate * 2u32
+    let out = std.bytes.Bytes.with_capacity(44u64 + num_samples * 2u64)
+
+    // RIFF header
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+
+    // fmt chunk
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)       // PCM chunk size
+    out.push_u16_le(1u16)        // PCM format = 1
+    out.push_u16_le(1u16)        // mono = 1 channel
+    out.push_u32_le(sample_rate) // sample rate (24000 Hz)
+    out.push_u32_le(byte_rate)   // byte rate = sample_rate * channels * bits/8
+    out.push_u16_le(2u16)        // block align = 2
+    out.push_u16_le(16u16)       // bits per sample = 16
+
+    // data chunk
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..num_samples {
+        let pcm = f32_to_pcm16(samples[i])
+        out.push_u16_le(pcm.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "encode_wav_pcm16_header" {
+    let samples: Vec<f32> = [0.0f32, 0.5f32, -0.5f32, 1.5f32, -1.5f32]
+    let wav = encode_wav_pcm16(samples.view_of(), 24000u32)
+    assert(wav.len() == 44u64 + 10u64)
+    assert(wav[0] == 82u8) // 'R'
+    assert(wav[1] == 73u8) // 'I'
+    assert(wav[2] == 70u8) // 'F'
+    assert(wav[3] == 70u8) // 'F'
+    assert(wav[8] == 87u8) // 'W'
+    assert(wav[9] == 65u8) // 'A'
+    assert(wav[10] == 86u8) // 'V'
+    assert(wav[11] == 69u8) // 'E'
+    assert(f32_to_pcm16(1.5f32) == 32767i16)
+    assert(f32_to_pcm16(-1.5f32) == -32767i16)
+}

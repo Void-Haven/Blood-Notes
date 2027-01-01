@@ -1,0 +1,4 @@
+/// blood_win_onnx — Zero-dependency Win64 ONNX Runtime C-ABI, session lifecycle, and STORE-ZIP `.npy` voice loader for Blood 0.0.26.
+namespace blood_win_onnx
+
+pub const VERSION: str = "0.1.0"

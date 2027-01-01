@@ -1,0 +1,313 @@
+/// Live Gate G1 (55x voices-v1.0.bin seek, Kokoro ONNX inference, 20-cycle RAM unload)
+/// and Gate G2 (Pure-Blood English G2P on 20 tricky sentences) runner.
+namespace g1_g2_kokoro
+
+fn println_out(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) catch { e => std.sys.Stdio.eprintln("stdout err: $e") }
+}
+
+fn format_f64_2(v: f64) -> str {
+    let neg = v < 0.0f64
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 100.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let prefix = if neg { "-" } else { "" }
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "$prefix$whole.$pad$frac"
+}
+
+fn format_f64_3(v: f64) -> str {
+    let neg = v < 0.0f64
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 1000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let prefix = if neg { "-" } else { "" }
+    let pad = if frac < 10u64 {
+        "00"
+    } else if frac < 100u64 {
+        "0"
+    } else {
+        ""
+    }
+    "$prefix$whole.$pad$frac"
+}
+
+fn run_kokoro_once(
+    rt: OrtRuntime,
+    session: u64,
+    mem_info: u64,
+    tokens: [i64],
+    voice: VoiceNpy,
+) -> Result<Vec<f32>, str> needs { std.Unsafe, OrtVtbl, std.mem.Arena } {
+    let tok_len = tokens.len()
+    let row_idx = if tok_len >= 2u64 {
+        let p = tok_len - 2u64
+        if p >= voice.rows { voice.rows - 1u64 } else { p }
+    } else {
+        0u64
+    }
+    let style = match voice_npy_row(voice, row_idx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let speed: Vec<f32> = [1.0f32]
+
+    let tok_shape: Vec<i64> = [1i64, tok_len.to_i64()]
+    let style_shape: Vec<i64> = [1i64, 256i64]
+    let speed_shape: Vec<i64> = [1i64]
+
+    let t_tok = match ort_create_tensor_i64(rt, mem_info, tokens, tok_shape.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let t_style = match ort_create_tensor_f32(rt, mem_info, style.view_of(), style_shape.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            ort_release_value(rt, t_tok)
+            return .Err(e)
+        }
+    }
+    let t_speed = match ort_create_tensor_f32(rt, mem_info, speed.view_of(), speed_shape.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            ort_release_value(rt, t_style)
+            ort_release_value(rt, t_tok)
+            return .Err(e)
+        }
+    }
+
+    let n_tokens = std.ffi.CStr.from_str("tokens") catch { _ => return .Err("cstr tokens") }
+    let n_style = std.ffi.CStr.from_str("style") catch { _ => return .Err("cstr style") }
+    let n_speed = std.ffi.CStr.from_str("speed") catch { _ => return .Err("cstr speed") }
+    let n_audio = std.ffi.CStr.from_str("audio") catch { _ => return .Err("cstr audio") }
+
+    let in_names: Vec<u64> = [
+        n_tokens.as_ptr(),
+        n_style.as_ptr(),
+        n_speed.as_ptr(),
+    ]
+    let in_vals: Vec<u64> = [t_tok, t_style, t_speed]
+    let out_names: Vec<u64> = [n_audio.as_ptr()]
+
+    let outs = match ort_run(rt, session, in_names.view_of(), in_vals.view_of(), out_names.view_of()) {
+        .Ok(v) => v
+        .Err(e) => {
+            ort_release_value(rt, t_speed)
+            ort_release_value(rt, t_style)
+            ort_release_value(rt, t_tok)
+            return .Err(e)
+        }
+    }
+
+    let audio_res: Result<Vec<f32>, str> = if outs.len() > 0u64 && outs[0] != 0u64 {
+        match ort_read_tensor_f32(rt, outs[0]) {
+            .Ok(t) => .Ok(t.data)
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Err("ort_run returned empty output")
+    }
+
+    for i in 0..outs.len() {
+        if outs[i] != 0u64 {
+            ort_release_value(rt, outs[i])
+        }
+    }
+    ort_release_value(rt, t_speed)
+    ort_release_value(rt, t_style)
+    ort_release_value(rt, t_tok)
+    // Keep backing buffers alive until after ort_run + ort_release_value (CreateTensorWithDataAsOrtValue borrows them).
+    let _keep = tokens.len() + style.len() + speed.len()
+    if _keep == 0u64 {
+        return .Err("unreachable")
+    }
+    audio_res
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.mem.Arena } {
+    provide { std.sys.Host, Kernel32Onnx, Kernel32File, OrtVtbl, WinProbeApi } {
+        let freq = qpc_freq()
+        let model_env = std.sys.Env.var("BLOOD_KOKORO_MODEL") ?? ""
+        let voices_env = std.sys.Env.var("BLOOD_KOKORO_VOICES") ?? ""
+        if model_env.is_empty() || voices_env.is_empty() {
+            std.sys.Stdio.eprintln("ERROR: set BLOOD_ORT_DLL, BLOOD_KOKORO_MODEL, BLOOD_KOKORO_VOICES")
+            return 1u8
+        }
+
+        let model_path = resolve_kokoro_model_path(model_env)
+        let _ = std.sys.Fs.make_dir_all("out") catch { e => std.sys.Stdio.eprintln("mkdir out err: $e") }
+
+        // --- GATE G1 PART A: voices-v1.0.bin STORE-ZIP single-entry seek (<1ms) ---
+        let t0 = qpc_now()
+        let voice = match read_zip_npy_voice(voices_env, "af_heart.npy") {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("G1 VOICE SEEK FAILED: $e")
+                return 2u8
+            }
+        }
+        let t1 = qpc_now()
+        let seek_ms = qpc_elapsed_ms(t0, t1, freq)
+        println_out("G1_VOICE_SEEK entry=af_heart.npy rows=${voice.rows} cols=${voice.cols} seek_ms=${format_f64_3(seek_ms)}")
+
+        // --- GATE G1 PART B: Load ORT >= 1.18 ---
+        let rt = match ort_load_from_env() {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Stdio.eprintln("G1 ORT LOAD FAILED: $e")
+                return 3u8
+            }
+        }
+        println_out("G1_ORT_LOADED version=${rt.version_str}")
+
+        let env = match ort_create_env(rt, ORT_LOGGING_LEVEL_ERROR, "blood_notes_g1") {
+            .Ok(e) => e
+            .Err(err) => {
+                std.sys.Stdio.eprintln("G1 CREATE ENV FAILED: $err")
+                ort_unload(rt)
+                return 4u8
+            }
+        }
+        let mem_info = match ort_create_cpu_memory_info(rt, ORT_ARENA_ALLOCATOR, ORT_MEM_TYPE_DEFAULT) {
+            .Ok(m) => m
+            .Err(err) => {
+                std.sys.Stdio.eprintln("G1 MEM INFO FAILED: $err")
+                ort_release_env(rt, env)
+                ort_unload(rt)
+                return 5u8
+            }
+        }
+
+        // --- GATE G1 PART C: 20 Consecutive load -> infer -> release cycles ---
+        let sample_tokens = text_to_tokens("Hello from pure Blood Notes Kokoro synthesis.")
+        println_out("G1_SAMPLE_TOKENS len=${sample_tokens.len()} t0=${sample_tokens[0]} t1=${sample_tokens[1]} t2=${sample_tokens[2]} style0=${format_f64_3(voice.data[0].to_f64())}")
+        let base_snap = snapshot_process_mem()
+        println_out("G1_BASELINE priv_mib=${format_f64_2(bytes_to_mib(base_snap.private_bytes))} handles=${base_snap.handle_count}")
+
+        let cycle1_rtf = 0.0f64
+        let first_after_mib = 0.0f64
+        let last_after_mib = 0.0f64
+        let max_active_mib = 0.0f64
+
+        for cycle in 1..=20u64 {
+            let before = snapshot_process_mem()
+            let opts = match ort_create_session_options_default(rt) {
+                .Ok(o) => o
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("G1 OPTS FAILED cycle=$cycle: $err")
+                    return 6u8
+                }
+            }
+            let sess = match ort_create_session(rt, env, model_path, opts) {
+                .Ok(s) => s
+                .Err(err) => {
+                    ort_release_session_options(rt, opts)
+                    std.sys.Stdio.eprintln("G1 SESSION FAILED cycle=$cycle: $err")
+                    return 7u8
+                }
+            }
+
+            let ti0 = qpc_now()
+            let audio = match run_kokoro_once(rt, sess, mem_info, sample_tokens.view_of(), voice) {
+                .Ok(a) => a
+                .Err(err) => {
+                    ort_release_session(rt, sess)
+                    ort_release_session_options(rt, opts)
+                    std.sys.Stdio.eprintln("G1 INFER FAILED cycle=$cycle: $err")
+                    return 8u8
+                }
+            }
+            let ti1 = qpc_now()
+            let infer_ms = qpc_elapsed_ms(ti0, ti1, freq)
+            let audio_sec = audio.len().to_f64() / 24000.0f64
+            let rtf = if audio_sec > 0.0f64 { (infer_ms / 1000.0f64) / audio_sec } else { 0.0f64 }
+            if cycle == 1u64 {
+                cycle1_rtf = rtf
+                let wav_bytes = encode_wav_pcm16(audio.view_of(), 24000u32)
+                let _ = std.sys.Fs.write("out/g1_cycle1.wav", wav_bytes) catch { e => std.sys.Stdio.eprintln("wav write err: $e") }
+            }
+
+            let active = snapshot_process_mem()
+            let active_mib = bytes_to_mib(active.private_bytes)
+            if active_mib > max_active_mib {
+                max_active_mib = active_mib
+            }
+
+            ort_release_session(rt, sess)
+            ort_release_session_options(rt, opts)
+            let after = snapshot_process_mem()
+            let after_mib = bytes_to_mib(after.private_bytes)
+            if cycle == 1u64 {
+                first_after_mib = after_mib
+            }
+            if cycle == 20u64 {
+                last_after_mib = after_mib
+            }
+
+            let line = "G1_CYCLE c=$cycle before_mib=${format_f64_2(bytes_to_mib(before.private_bytes))} active_mib=${format_f64_2(active_mib)} after_mib=${format_f64_2(after_mib)} handles=${before.handle_count}/${active.handle_count}/${after.handle_count} samples=${audio.len()} infer_ms=${format_f64_2(infer_ms)} rtf=${format_f64_3(rtf)}"
+            println_out(line)
+        }
+
+        let drift_mib = last_after_mib - first_after_mib
+        println_out("G1_SUMMARY cycle1_rtf=${format_f64_3(cycle1_rtf)} max_active_mib=${format_f64_2(max_active_mib)} first_after_mib=${format_f64_2(first_after_mib)} last_after_mib=${format_f64_2(last_after_mib)} drift_mib=${format_f64_2(drift_mib)}")
+
+        // --- GATE G2: 20 Tricky English Sentences through Pure-Blood G2P + Live Kokoro ---
+        let g2_opts = match ort_create_session_options_default(rt) {
+            .Ok(o) => o
+            .Err(err) => {
+                std.sys.Stdio.eprintln("G2 OPTS FAILED: $err")
+                return 9u8
+            }
+        }
+        let g2_sess = match ort_create_session(rt, env, model_path, g2_opts) {
+            .Ok(s) => s
+            .Err(err) => {
+                ort_release_session_options(rt, g2_opts)
+                std.sys.Stdio.eprintln("G2 SESSION FAILED: $err")
+                return 10u8
+            }
+        }
+
+        let sentences = gate_g2_sentences()
+        let g2_ok = 0u64
+        for i in 0..sentences.len() {
+            let s = sentences[i]
+            let ipa = text_to_ipa(s)
+            let toks = ipa_to_tokens(ipa)
+            let ts0 = qpc_now()
+            match run_kokoro_once(rt, g2_sess, mem_info, toks.view_of(), voice) {
+                .Ok(audio) => {
+                    let ts1 = qpc_now()
+                    let ms = qpc_elapsed_ms(ts0, ts1, freq)
+                    let dur_s = audio.len().to_f64() / 24000.0f64
+                    let rtf = if dur_s > 0.0f64 { (ms / 1000.0f64) / dur_s } else { 0.0f64 }
+                    let idx1 = i + 1u64
+                    let wav = encode_wav_pcm16(audio.view_of(), 24000u32)
+                    let _ = std.sys.Fs.write("out/g2_s$idx1.wav", wav) catch { e => std.sys.Stdio.eprintln("g2 wav write err: $e") }
+                    println_out("G2_SENTENCE idx=$idx1 tokens=${toks.len()} samples=${audio.len()} dur_s=${format_f64_2(dur_s)} infer_ms=${format_f64_2(ms)} rtf=${format_f64_3(rtf)}")
+                    if audio.len() > 1000u64 {
+                        g2_ok += 1u64
+                    }
+                }
+                .Err(err) => {
+                    let idx1 = i + 1u64
+                    std.sys.Stdio.eprintln("G2_SENTENCE idx=$idx1 FAILED: $err")
+                }
+            }
+        }
+        println_out("G2_SUMMARY passed=$g2_ok/${sentences.len()}")
+
+        ort_release_session(rt, g2_sess)
+        ort_release_session_options(rt, g2_opts)
+        ort_release_memory_info(rt, mem_info)
+        ort_release_env(rt, env)
+        ort_unload(rt)
+        0u8
+    }
+    }
+}
