@@ -318,6 +318,9 @@ test "sapi_commands_hr_hex_and_cli_flags" {
     assert(format_hr_hex(-2147467259i32) == "0x80004005")
 
     assert(match_live_voice_command("Screenshot!") == .Some(ACTION_SCREENSHOT))
+    assert(match_live_voice_command("screen shot") == .Some(ACTION_SCREENSHOT))
+    assert(match_live_voice_command("take screenshot") == .Some(ACTION_SCREENSHOT))
+    assert(match_live_voice_command("Take a screenshot!") == .Some(ACTION_SCREENSHOT))
     assert(match_live_voice_command("  translate this  ") == .Some(ACTION_TRANSLATE_REGION))
     assert(match_live_voice_command("Clip that.") == .Some(ACTION_CLIP_REPLAY))
     assert(match_live_voice_command("New note") == .Some(ACTION_NEW_NOTE))
@@ -520,6 +523,8 @@ test "wave_b_settings_popover_and_dogfood_proof_cli" {
     assert(match t_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_THEME, _ => false })
     let r_out = ui_hit_test_and_click(mut ui, pop.replay_row_rect.x + 10i32, pop.replay_row_rect.y + 10i32)
     assert(match r_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_REPLAY, _ => false })
+    let v_out = ui_hit_test_and_click(mut ui, pop.voice_cmds_row_rect.x + 10i32, pop.voice_cmds_row_rect.y + 10i32)
+    assert(match v_out { .RunToolbarAction(id) => id == ACTION_TOGGLE_VOICE_COMMANDS, _ => false })
     let _ = ui_hit_test_and_click(mut ui, 20i32, 400i32)
     assert(!ui.settings_open)
 

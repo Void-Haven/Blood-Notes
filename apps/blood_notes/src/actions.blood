@@ -1044,6 +1044,62 @@ pub fn action_open_external_uri(hwnd: u64, uri: str) needs { BnActionWin32 } {
 
 // ---- Unified Action Dispatcher (Toolbar Buttons + Hotkeys + Shortcuts) ----
 
+priv fn ui_format_mic_status(ui: RuntimeUiState) -> str {
+    if ui.app.shell.mic_kill_switch_active {
+        return "Mic: Muted"
+    }
+    let cmd_lbl = if ui.app.shell.voice_commands_enabled { "Live" } else { "OFF" }
+    let dict_lbl = if ui.app.shell.dictation_active { "ON" } else { "OFF" }
+    "Voice Cmds: ${cmd_lbl} | Dictate: ${dict_lbl}"
+}
+
+priv fn ui_sync_voice_engine(hwnd: u64, mut ui: RuntimeUiState) -> bool needs {
+    BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, std.Unsafe,
+} {
+    if ui.app.shell.mic_kill_switch_active {
+        if ui.dictation_ctx != 0u64 {
+            dictation_stop(ui.dictation_ctx)
+            ui.dictation_ctx = 0u64
+        }
+        ui.app.shell.voice_state = VoiceGrammarState.MutedByKillSwitch
+        ui.app.mic_status = ui_format_mic_status(ui)
+        return true
+    }
+    let want_cmd = ui.app.shell.voice_commands_enabled
+    let want_dict = ui.app.shell.dictation_active
+    if !want_cmd && !want_dict {
+        if ui.dictation_ctx != 0u64 {
+            dictation_stop(ui.dictation_ctx)
+            ui.dictation_ctx = 0u64
+        }
+        ui.app.shell.voice_state = VoiceGrammarState.Idle
+        ui.app.mic_status = ui_format_mic_status(ui)
+        return true
+    }
+    if ui.dictation_ctx != 0u64 {
+        dictation_set_commands_enabled(ui.dictation_ctx, want_cmd)
+        dictation_set_free_speech(ui.dictation_ctx, want_dict)
+        ui.app.shell.voice_state = VoiceGrammarState.Listening
+        ui.app.mic_status = ui_format_mic_status(ui)
+        return true
+    }
+    match dictation_start_ex(hwnd, want_cmd, want_dict) {
+        .Ok(ctx) => {
+            ui.dictation_ctx = ctx
+            ui.app.shell.voice_state = VoiceGrammarState.Listening
+            ui.app.mic_status = ui_format_mic_status(ui)
+            true
+        }
+        .Err(err) => {
+            ui.app.shell.dictation_active = false
+            ui.app.shell.voice_state = VoiceGrammarState.Idle
+            ui.app.mic_status = "Mic: Error"
+            ui_show_toast(mut ui, "SAPI5 Init Failed", err)
+            false
+        }
+    }
+}
+
 pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
@@ -1196,43 +1252,34 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
             ui_show_toast(mut ui, "Mic Muted", "Unmute Mic Kill Switch (Ctrl+Shift+M) first")
             return
         }
-        if ui.app.shell.dictation_active {
-            ui.app.shell.dictation_active = false
-            ui.app.shell.voice_state = VoiceGrammarState.Idle
-            if ui.dictation_ctx != 0u64 {
-                dictation_stop(ui.dictation_ctx)
-                ui.dictation_ctx = 0u64
-            }
-            ui.app.mic_status = "Mic: Idle"
-            ui_show_toast(mut ui, "Dictation Stopped", "SAPI5 recognizer unloaded (0% idle CPU)")
-        } else {
-            match dictation_start(hwnd, true) {
-                .Ok(ctx) => {
-                    ui.dictation_ctx = ctx
-                    ui.app.shell.dictation_active = true
-                    ui.app.shell.voice_state = VoiceGrammarState.Listening
-                    let mode = dictation_mode_name(ctx)
-                    ui.app.mic_status = "Mic: Listening (${mode})"
-                    ui_show_toast(mut ui, "Dictation Live", "SAPI5 (${mode}) — speak or say a command")
-                }
-                .Err(err) => {
-                    ui.app.shell.dictation_active = false
-                    ui.app.shell.voice_state = VoiceGrammarState.Idle
-                    ui.app.mic_status = "Mic: Error"
-                    ui_show_toast(mut ui, "Dictation Init Failed", err)
-                }
+        let next_dict = !ui.app.shell.dictation_active
+        ui.app.shell.dictation_active = next_dict
+        if ui_sync_voice_engine(hwnd, mut ui) {
+            if next_dict {
+                let mode = if ui.dictation_ctx != 0u64 { dictation_mode_name(ui.dictation_ctx) } else { "inproc" }
+                ui_show_toast(mut ui, "Dictation ON", "SAPI5 (${mode}) — live dictation active; Voice Cmds stay live")
+            } else {
+                let body = if ui.app.shell.voice_commands_enabled { "Dictation off; Voice Commands remain live" } else { "SAPI5 recognizer stopped (0% idle CPU)" }
+                ui_show_toast(mut ui, "Dictation OFF", body)
             }
         }
         return
     }
+    if action_id == ACTION_TOGGLE_VOICE_COMMANDS {
+        let next_cmd = !ui.app.shell.voice_commands_enabled
+        ui.app.shell.voice_commands_enabled = next_cmd
+        if !ui.app.shell.mic_kill_switch_active {
+            let _ = ui_sync_voice_engine(hwnd, mut ui)
+        } else {
+            ui.app.mic_status = ui_format_mic_status(ui)
+        }
+        ui_show_toast(mut ui, "Voice Commands", if next_cmd { "Always-live voice commands ON" } else { "Voice commands OFF" })
+        return
+    }
     if action_id == ACTION_MIC_KILL_SWITCH {
         let muted = shell_toggle_mic_kill_switch(mut ui.app.shell)
-        if muted && ui.dictation_ctx != 0u64 {
-            dictation_stop(ui.dictation_ctx)
-            ui.dictation_ctx = 0u64
-        }
-        ui.app.mic_status = if muted { "Mic: MUTED" } else { "Mic: Idle" }
-        ui_show_toast(mut ui, "Mic Kill Switch", if muted { "Microphone hard-muted" } else { "Microphone unmuted" })
+        let _ = ui_sync_voice_engine(hwnd, mut ui)
+        ui_show_toast(mut ui, "Mic Kill Switch", if muted { "Microphone hard-muted (commands + dictation off)" } else { "Microphone unmuted — restoring voice state" })
         return
     }
     if action_id == ACTION_STOP_READING {

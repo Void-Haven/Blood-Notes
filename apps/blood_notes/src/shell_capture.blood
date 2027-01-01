@@ -14,6 +14,7 @@ pub const ACTION_EXPORT_MD: u32        = 110u32
 pub const ACTION_NEW_NOTE: u32         = 111u32
 pub const ACTION_TOGGLE_REPLAY: u32    = 112u32
 pub const ACTION_INSERT_FLOWCHART: u32 = 113u32
+pub const ACTION_TOGGLE_VOICE_COMMANDS: u32 = 117u32
 
 @derive(Copy, Eq)
 pub enum VoiceGrammarState {
@@ -26,6 +27,7 @@ pub enum VoiceGrammarState {
 pub struct ShellCaptureController {
     pub hotkeys: blood_win_shell.HotkeyRegistry
     pub voice_state: VoiceGrammarState
+    pub voice_commands_enabled: bool
     pub dictation_active: bool
     pub mic_kill_switch_active: bool
     pub last_action_id: u32
@@ -48,16 +50,17 @@ pub fn shell_capture_new() -> ShellCaptureController {
     ShellCaptureController {
         hotkeys: reg,
         voice_state: VoiceGrammarState.Idle,
+        voice_commands_enabled: true,
         dictation_active: false,
         mic_kill_switch_active: false,
         last_action_id: 0u32,
     }
 }
 
-/// Maps the 9 offline SAPI5 voice commands to canonical action IDs (consumed, never typed).
+/// Maps offline SAPI5 voice commands to canonical action IDs (consumed, never typed).
 pub fn match_voice_command(phrase: str) -> Option<u32> {
     if phrase == "clip that" { return .Some(ACTION_CLIP_REPLAY) }
-    if phrase == "screenshot" { return .Some(ACTION_SCREENSHOT) }
+    if phrase == "screenshot" || phrase == "screen shot" || phrase == "take screenshot" || phrase == "take a screenshot" { return .Some(ACTION_SCREENSHOT) }
     if phrase == "translate this" { return .Some(ACTION_TRANSLATE_REGION) }
     if phrase == "start dictation" || phrase == "stop dictation" { return .Some(ACTION_TOGGLE_DICTATION) }
     if phrase == "start recording" || phrase == "stop recording" { return .Some(ACTION_TOGGLE_RECORDING) }

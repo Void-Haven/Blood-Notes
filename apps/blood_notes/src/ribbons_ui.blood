@@ -11,7 +11,7 @@ pub const ACTION_AUTO_ORGANIZE: u32    = 116u32
 
 pub const CHROME_RIBBON_HEIGHT: i32    = 42i32
 pub const SETTINGS_POPOVER_W: i32      = 296i32
-pub const SETTINGS_POPOVER_H: i32      = 222i32
+pub const SETTINGS_POPOVER_H: i32      = 264i32
 
 // ---- Private Local GDI Helpers (Standalone, Zero Edits to gdi_render.blood) ----
 priv fn rib_point_in_rect(r: ChromeRect, x: i32, y: i32) -> bool {
@@ -250,6 +250,7 @@ pub enum SettingsHitAction {
     None,
     ToggleTheme,
     ToggleReplay,
+    ToggleVoiceCommands,
     ClosePopover,
 }
 
@@ -257,6 +258,7 @@ pub struct SettingsPopoverLayout {
     pub panel_rect: ChromeRect,
     pub theme_row_rect: ChromeRect,
     pub replay_row_rect: ChromeRect,
+    pub voice_cmds_row_rect: ChromeRect,
     pub voice_status_rect: ChromeRect,
     pub onnx_status_rect: ChromeRect,
 }
@@ -281,8 +283,9 @@ pub fn compute_settings_popover(toolbar: ChromeRect) -> SettingsPopoverLayout {
         panel_rect: ChromeRect { x: px, y: py, w: pw, h: ph },
         theme_row_rect: ChromeRect { x: row_x, y: py + 42i32, w: row_w, h: row_h },
         replay_row_rect: ChromeRect { x: row_x, y: py + 84i32, w: row_w, h: row_h },
-        voice_status_rect: ChromeRect { x: row_x, y: py + 136i32, w: row_w, h: 28i32 },
-        onnx_status_rect: ChromeRect { x: row_x, y: py + 172i32, w: row_w, h: 28i32 },
+        voice_cmds_row_rect: ChromeRect { x: row_x, y: py + 126i32, w: row_w, h: row_h },
+        voice_status_rect: ChromeRect { x: row_x, y: py + 178i32, w: row_w, h: 28i32 },
+        onnx_status_rect: ChromeRect { x: row_x, y: py + 214i32, w: row_w, h: 28i32 },
     }
 }
 
@@ -295,6 +298,9 @@ pub fn hit_test_settings_popover(layout: SettingsPopoverLayout, x: i32, y: i32) 
     }
     if rib_point_in_rect(layout.replay_row_rect, x, y) {
         return .ToggleReplay
+    }
+    if rib_point_in_rect(layout.voice_cmds_row_rect, x, y) {
+        return .ToggleVoiceCommands
     }
     .None
 }
@@ -333,6 +339,7 @@ pub fn draw_settings_popover(
     layout: SettingsPopoverLayout,
     is_dark: bool,
     replay_armed: bool,
+    voice_cmds_enabled: bool,
     sapi_status: str,
     onnx_status: str,
 ) needs { BnGdiWin32 } {
@@ -347,12 +354,14 @@ pub fn draw_settings_popover(
 
     let theme_pill = if is_dark { "Night" } else { "Day" }
     let replay_pill = if replay_armed { "ON" } else { "OFF" }
+    let voice_pill = if voice_cmds_enabled { "LIVE" } else { "OFF" }
 
     draw_settings_toggle_row(hdc, cache, colors, layout.theme_row_rect, "Night / Day Theme", theme_pill, is_dark, is_dark)
     draw_settings_toggle_row(hdc, cache, colors, layout.replay_row_rect, "Replay Buffer", replay_pill, replay_armed, is_dark)
+    draw_settings_toggle_row(hdc, cache, colors, layout.voice_cmds_row_rect, "Voice Commands", voice_pill, voice_cmds_enabled, is_dark)
 
     // Divider above status readouts
-    rib_draw_line(hdc, p.x + 12i32, p.y + 127i32, p.x + p.w - 12i32, p.y + 127i32, 1i32, colors.border)
+    rib_draw_line(hdc, p.x + 12i32, p.y + 169i32, p.x + p.w - 12i32, p.y + 169i32, 1i32, colors.border)
 
     let vs = layout.voice_status_rect
     rib_fill_round_box(hdc, vs.x, vs.y, vs.w, vs.h, 5i32, colors.bg, colors.border, 1i32)

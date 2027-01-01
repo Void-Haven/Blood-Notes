@@ -833,17 +833,21 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
                     match dictation_pop_event(ui.dictation_ctx) {
                         .Some(vev) => {
                             if vev.kind == BN_VOICE_EV_INTERIM {
-                                ui.app.status_message = "Hearing: ${vev.text}"
+                                if ui.app.shell.dictation_active {
+                                    ui.app.status_message = "Hearing: ${vev.text}"
+                                }
                             } else if vev.kind == BN_VOICE_EV_FINAL_TEXT {
-                                ui_insert_text(mut ui, "${vev.text} ")
-                                ui.app.status_message = "Dictated: ${vev.text}"
+                                if ui.app.shell.dictation_active {
+                                    ui_insert_text(mut ui, "${vev.text} ")
+                                    ui.app.status_message = "Dictated: ${vev.text}"
+                                }
                             } else if vev.kind == BN_VOICE_EV_COMMAND {
                                 action_dispatch(hwnd, mut ui, vev.cmd_id.to_u32())
                             } else if vev.kind == BN_VOICE_EV_ERROR {
                                 ui.app.shell.dictation_active = false
                                 ui.app.shell.voice_state = VoiceGrammarState.Idle
                                 ui.app.mic_status = "Mic: Error"
-                                ui_show_toast(mut ui, "Dictation Error", vev.text)
+                                ui_show_toast(mut ui, "Voice Engine Error", vev.text)
                             }
                             dirty = true
                         }
@@ -920,6 +924,10 @@ pub fn run_interactive_gui() -> u8 needs {
     let _ = BnWin32Ui.SetWindowLongPtrW(hwnd, BN_GWLP_USERDATA, mb)
 
     let gdi = gdi_cache_new()
+    // Auto-start lightweight always-live Voice Commands (Dictate OFF, 0% idle CPU)
+    if !ui.app.shell.mic_kill_switch_active && ui.app.shell.voice_commands_enabled {
+        let _ = ui_sync_voice_engine(hwnd, mut ui)
+    }
     // Render initial dark-slate Welcome frame BEFORE showing window (zero white flash!)
     sync_mailbox_render(hwnd, mb, mut gdi, mut ui)
     let _ = BnWin32Ui.ShowWindow(hwnd, BN_SW_SHOW)
