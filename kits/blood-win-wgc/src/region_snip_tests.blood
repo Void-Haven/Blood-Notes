@@ -1,0 +1,114 @@
+/// Offline & live-snapshot unit tests for blood_win_wgc region_snip.blood.
+namespace blood_win_wgc
+
+test "rs_normalize_drag_rect_all_four_directions_and_negative_coords" {
+    // Dual-monitor virtual desktop: left monitor at x=-1920..0, primary at 0..1920
+    let bounds = SnipRect { x: -1920i32, y: -120i32, width: 3840i32, height: 1200i32 }
+
+    // TL -> BR on left monitor (negative x)
+    let r1 = normalize_drag_rect(-1000i32, -50i32, -400i32, 250i32, bounds)
+    assert(r1.x == -1000i32 && r1.y == -50i32 && r1.width == 600i32 && r1.height == 300i32)
+
+    // BR -> TL
+    let r2 = normalize_drag_rect(-400i32, 250i32, -1000i32, -50i32, bounds)
+    assert(r2 == r1)
+
+    // TR -> BL
+    let r3 = normalize_drag_rect(-400i32, -50i32, -1000i32, 250i32, bounds)
+    assert(r3 == r1)
+
+    // BL -> TR
+    let r4 = normalize_drag_rect(-1000i32, 250i32, -400i32, -50i32, bounds)
+    assert(r4 == r1)
+}
+
+test "rs_normalize_drag_rect_clamp_and_degenerate" {
+    let bounds = SnipRect { x: -100i32, y: 0i32, width: 200i32, height: 100i32 }
+
+    // Out-of-bounds clamped cleanly
+    let r1 = normalize_drag_rect(-250i32, -50i32, 250i32, 150i32, bounds)
+    assert(r1.x == -100i32 && r1.y == 0i32 && r1.width == 200i32 && r1.height == 100i32)
+
+    // Zero-size drag
+    let r2 = normalize_drag_rect(10i32, 10i32, 10i32, 50i32, bounds)
+    assert(r2.width == 0i32 && r2.height == 0i32)
+
+    // Invalid bounds
+    let bad = SnipRect { x: 0i32, y: 0i32, width: 0i32, height: 100i32 }
+    let r3 = normalize_drag_rect(0i32, 0i32, 50i32, 50i32, bad)
+    assert(r3.width == 0i32 && r3.height == 0i32)
+}
+
+test "rs_crop_virtual_bgra_region_multimonitor_and_errors" {
+    // Synthetic 4x2 virtual desktop spanning x=-2..+2, y=0..2
+    let vb = SnipRect { x: -2i32, y: 0i32, width: 4i32, height: 2i32 }
+    let src = Vec.with_capacity<u8>(32u64)
+    for y in 0i32..2i32 {
+        for x in 0i32..4i32 {
+            src.push((x * 10i32 + y).to_u8())   // B
+            src.push((x * 20i32 + y).to_u8())   // G
+            src.push((x * 30i32 + y).to_u8())   // R
+            src.push(0x11u8)                    // A (must become 0xFF)
+        }
+    }
+
+    provide { RegionSnipWin32, std.Unsafe } {
+        // Straddle across x=-1..+1 (2x2 crop)
+        let sel = SnipRect { x: -1i32, y: 0i32, width: 2i32, height: 2i32 }
+        let res = crop_virtual_bgra_region(src.view_of(), 4i32, 2i32, vb, sel)
+        match res {
+            Result.Ok(out) => {
+                assert(out.len() == 16u64)
+                // Pixel (0,0) in crop is src (x=1,y=0)
+                assert(out[0u64] == 10u8 && out[1u64] == 20u8 && out[2u64] == 30u8 && out[3u64] == 0xFFu8)
+                // Pixel (1,1) in crop is src (x=2,y=1)
+                assert(out[12u64] == 21u8 && out[13u64] == 41u8 && out[14u64] == 61u8 && out[15u64] == 0xFFu8)
+            },
+            Result.Err(_) => assert(false),
+        }
+
+        // Out-of-bounds selection must fail
+        let oob = SnipRect { x: 1i32, y: 0i32, width: 2i32, height: 1i32 }
+        match crop_virtual_bgra_region(src.view_of(), 4i32, 2i32, vb, oob) {
+            Result.Ok(_) => assert(false),
+            Result.Err(_) => assert(true),
+        }
+    }
+}
+
+test "rs_compute_canvas_card_size_aspect_ratio" {
+    // Tall portrait snip
+    let (tw, th) = compute_canvas_card_size(200i32, 1000i32, 400i32, 500i32, 64i32)
+    assert(tw == 100i32 && th == 500i32)
+
+    // Wide ultrawide snip
+    let (ww, wh) = compute_canvas_card_size(3440i32, 1440i32, 688i32, 500i32, 64i32)
+    assert(ww == 688i32 && wh == 288i32)
+
+    // Tiny square snip scales up to min_dim
+    let (sw, sh) = compute_canvas_card_size(16i32, 16i32, 400i32, 400i32, 64i32)
+    assert(sw == 64i32 && sh == 64i32)
+
+    // 4K screen scales down cleanly
+    let (kw, kh) = compute_canvas_card_size(3840i32, 2160i32, 960i32, 960i32, 64i32)
+    assert(kw == 960i32 && kh == 540i32)
+}
+
+test "rs_capture_virtual_desktop_bgra_live" {
+    provide { RegionSnipWin32, std.Unsafe } {
+        match capture_virtual_desktop_bgra() {
+            Result.Ok((vb, bgra)) => {
+                assert(vb.width > 0i32 && vb.height > 0i32)
+                assert(bgra.len() == vb.width.to_u64() * vb.height.to_u64() * 4u64)
+                let cw = if vb.width > 32i32 { 32i32 } else { vb.width }
+                let ch = if vb.height > 32i32 { 32i32 } else { vb.height }
+                let sel = SnipRect { x: vb.x, y: vb.y, width: cw, height: ch }
+                match crop_virtual_bgra_region(bgra.view_of(), vb.width, vb.height, vb, sel) {
+                    Result.Ok(cropped) => assert(cropped.len() == cw.to_u64() * ch.to_u64() * 4u64),
+                    Result.Err(_) => assert(false),
+                }
+            },
+            Result.Err(_) => assert(false),
+        }
+    }
+}
