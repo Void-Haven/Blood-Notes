@@ -1,0 +1,78 @@
+/// Text selection anchor/active model and per-line highlight span queries.
+namespace blood_win_text
+
+@derive(Copy)
+pub struct Selection {
+    pub anchor: CaretPos
+    pub active: CaretPos
+}
+
+pub fn selection_empty(pos: CaretPos) -> Selection {
+    Selection {
+        anchor: pos,
+        active: pos,
+    }
+}
+
+pub fn selection_is_empty(sel: Selection) -> bool {
+    caret_cmp(sel.anchor, sel.active) == 0i32
+}
+
+pub fn selection_ordered(sel: Selection) -> (CaretPos, CaretPos) {
+    if caret_cmp(sel.anchor, sel.active) <= 0i32 {
+        (sel.anchor, sel.active)
+    } else {
+        (sel.active, sel.anchor)
+    }
+}
+
+pub fn selection_extend(sel: Selection, new_active: CaretPos) -> Selection {
+    Selection {
+        anchor: sel.anchor,
+        active: new_active,
+    }
+}
+
+pub fn selection_collapse(pos: CaretPos) -> Selection {
+    selection_empty(pos)
+}
+
+/// Compute the `(has_highlight, start_col, end_col)` UTF-16 span on `line_idx`
+/// for rendering selection highlight rectangles.
+pub fn selection_line_span(
+    sel: Selection,
+    line_idx: u64,
+    line_len_utf16: u32
+) -> (bool, u32, u32) {
+    if selection_is_empty(sel) {
+        return (false, 0u32, 0u32)
+    }
+    let (start_pos, end_pos) = selection_ordered(sel)
+    if line_idx < start_pos.line || line_idx > end_pos.line {
+        return (false, 0u32, 0u32)
+    }
+    let raw_start = if line_idx == start_pos.line {
+        start_pos.col_utf16
+    } else {
+        0u32
+    }
+    let raw_end = if line_idx == end_pos.line {
+        end_pos.col_utf16
+    } else {
+        line_len_utf16
+    }
+    let start_col = if raw_start > line_len_utf16 {
+        line_len_utf16
+    } else {
+        raw_start
+    }
+    let end_col = if raw_end > line_len_utf16 {
+        line_len_utf16
+    } else {
+        raw_end
+    }
+    if start_col >= end_col && line_idx == end_pos.line {
+        return (false, start_col, end_col)
+    }
+    (true, start_col, end_col)
+}

@@ -1,0 +1,24 @@
+Package {
+    name: "blood_win_text",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "d3d11",
+                "dxgi",
+                "d2d1",
+                "dwrite",
+                "windowscodecs",
+                "imm32",
+                "kernel32",
+                "user32",
+                "ole32",
+                "uuid",
+            ],
+        },
+    },
+}

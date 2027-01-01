@@ -1,0 +1,492 @@
+/// Strict 32 MB VRAM LRU image cache, viewport zoom/pan transform, and
+/// WIC decode + scale + Direct2D bitmap creation pipeline.
+///
+/// Pure-Blood 0.0.26. Uses `GfxComVtbl` and `GfxWinApi` from `com_gfx.blood`.
+namespace blood_win_text
+
+// ---- Strict 32 MB VRAM LRU Cache ----
+
+pub const IMAGE_CACHE_MAX_BYTES: u64 = 33554432u64
+
+@derive(Copy)
+pub struct ImageCacheEntry {
+    pub occupied: bool
+    pub key_hash: u64
+    pub width: u32
+    pub height: u32
+    pub byte_size: u64
+    pub bitmap_ptr: u64
+    pub last_used_tick: u64
+}
+
+pub struct ImageCache {
+    pub entries: Vec<ImageCacheEntry>
+    pub used_bytes: u64
+    pub max_bytes: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn image_cache_new(max_bytes: u64) -> ImageCache {
+    ImageCache {
+        entries: Vec.with_capacity<ImageCacheEntry>(16u64),
+        used_bytes: 0u64,
+        max_bytes: max_bytes,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+pub fn image_cache_pixel_bytes(width: u32, height: u32) -> u64 {
+    width.to_u64() * height.to_u64() * 4u64
+}
+
+pub fn image_cache_lookup(mut cache: ImageCache, key_hash: u64) -> u64 {
+    let n = cache.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.entries[i].occupied && cache.entries[i].key_hash == key_hash {
+            cache.tick += 1u64
+            cache.entries[i].last_used_tick = cache.tick
+            cache.hits += 1u64
+            return cache.entries[i].bitmap_ptr
+        }
+        i += 1u64
+    }
+    cache.misses += 1u64
+    0u64
+}
+
+pub fn image_cache_insert(
+    mut cache: ImageCache,
+    key_hash: u64,
+    width: u32,
+    height: u32,
+    bitmap_ptr: u64,
+    mut evicted_ptrs: Vec<u64>
+) -> bool {
+    let byte_size = image_cache_pixel_bytes(width, height)
+    if byte_size > cache.max_bytes {
+        return false
+    }
+
+    // If key_hash already exists, retire the previous entry first.
+    let n = cache.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.entries[i].occupied && cache.entries[i].key_hash == key_hash {
+            let old_ptr = cache.entries[i].bitmap_ptr
+            let old_bytes = cache.entries[i].byte_size
+            if old_ptr != 0u64 && old_ptr != bitmap_ptr {
+                evicted_ptrs.push(old_ptr)
+            }
+            if cache.used_bytes >= old_bytes {
+                cache.used_bytes -= old_bytes
+            } else {
+                cache.used_bytes = 0u64
+            }
+            cache.entries[i].occupied = false
+            cache.entries[i].bitmap_ptr = 0u64
+            cache.entries[i].byte_size = 0u64
+            break
+        }
+        i += 1u64
+    }
+
+    // Evict least-recently-used entries until the new image fits within max_bytes.
+    while cache.used_bytes + byte_size > cache.max_bytes {
+        let victim_found = false
+        let victim_idx: u64 = 0u64
+        let victim_tick: u64 = 0u64
+        let j: u64 = 0u64
+        let count = cache.entries.len()
+        while j < count {
+            if cache.entries[j].occupied {
+                let t = cache.entries[j].last_used_tick
+                if !victim_found || t < victim_tick {
+                    victim_found = true
+                    victim_idx = j
+                    victim_tick = t
+                }
+            }
+            j += 1u64
+        }
+        if !victim_found {
+            break
+        }
+        let v_ptr = cache.entries[victim_idx].bitmap_ptr
+        let v_bytes = cache.entries[victim_idx].byte_size
+        if v_ptr != 0u64 {
+            evicted_ptrs.push(v_ptr)
+        }
+        if cache.used_bytes >= v_bytes {
+            cache.used_bytes -= v_bytes
+        } else {
+            cache.used_bytes = 0u64
+        }
+        cache.entries[victim_idx].occupied = false
+        cache.entries[victim_idx].bitmap_ptr = 0u64
+        cache.entries[victim_idx].byte_size = 0u64
+        cache.evictions += 1u64
+    }
+
+    cache.tick += 1u64
+    let entry = ImageCacheEntry {
+        occupied: true,
+        key_hash: key_hash,
+        width: width,
+        height: height,
+        byte_size: byte_size,
+        bitmap_ptr: bitmap_ptr,
+        last_used_tick: cache.tick,
+    }
+
+    // Reuse an unoccupied slot if available; otherwise append.
+    let k: u64 = 0u64
+    let total = cache.entries.len()
+    let placed = false
+    while k < total {
+        if !cache.entries[k].occupied {
+            cache.entries[k] = entry
+            placed = true
+            break
+        }
+        k += 1u64
+    }
+    if !placed {
+        cache.entries.push(entry)
+    }
+
+    cache.used_bytes += byte_size
+    true
+}
+
+pub fn image_cache_release_evicted(evicted_ptrs: [u64]) needs { GfxComVtbl, std.Unsafe } {
+    let n = evicted_ptrs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = evicted_ptrs[i]
+        if p != 0u64 {
+            com_release(p)
+        }
+        i += 1u64
+    }
+}
+
+pub fn image_cache_release_all(mut cache: ImageCache) needs { GfxComVtbl, std.Unsafe } {
+    let n = cache.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.entries[i].occupied && cache.entries[i].bitmap_ptr != 0u64 {
+            com_release(cache.entries[i].bitmap_ptr)
+        }
+        i += 1u64
+    }
+    cache.entries.clear()
+    cache.used_bytes = 0u64
+}
+
+// ---- Zoom / Pan Viewport Transform ----
+
+@derive(Copy)
+pub struct ImageViewportTransform {
+    pub zoom: f32
+    pub pan_x: f32
+    pub pan_y: f32
+    pub min_zoom: f32
+    pub max_zoom: f32
+}
+
+pub fn image_transform_default() -> ImageViewportTransform {
+    ImageViewportTransform {
+        zoom: 1.0f32,
+        pan_x: 0.0f32,
+        pan_y: 0.0f32,
+        min_zoom: 0.25f32,
+        max_zoom: 8.0f32,
+    }
+}
+
+pub fn image_transform_zoom_at(
+    mut tr: ImageViewportTransform,
+    factor: f32,
+    focus_x: f32,
+    focus_y: f32
+) {
+    if factor <= 0.0f32 || tr.zoom <= 0.0f32 {
+        return
+    }
+    let old_zoom = tr.zoom
+    let new_zoom = old_zoom * factor
+    if new_zoom < tr.min_zoom {
+        new_zoom = tr.min_zoom
+    }
+    if new_zoom > tr.max_zoom {
+        new_zoom = tr.max_zoom
+    }
+    let ratio = new_zoom / old_zoom
+    tr.pan_x = focus_x - (focus_x - tr.pan_x) * ratio
+    tr.pan_y = focus_y - (focus_y - tr.pan_y) * ratio
+    tr.zoom = new_zoom
+}
+
+pub fn image_transform_pan(mut tr: ImageViewportTransform, dx: f32, dy: f32) {
+    tr.pan_x += dx
+    tr.pan_y += dy
+}
+
+pub fn image_transform_reset(mut tr: ImageViewportTransform) {
+    tr.zoom = 1.0f32
+    tr.pan_x = 0.0f32
+    tr.pan_y = 0.0f32
+}
+
+pub fn image_transform_dest_rect(
+    tr: ImageViewportTransform,
+    img_w: f32,
+    img_h: f32
+) -> (f32, f32, f32, f32) {
+    let left = tr.pan_x
+    let top = tr.pan_y
+    let right = tr.pan_x + img_w * tr.zoom
+    let bottom = tr.pan_y + img_h * tr.zoom
+    (left, top, right, bottom)
+}
+
+// ---- WIC Decode + Scale + Direct2D Bitmap Creation ----
+
+pub fn wic_create_factory() -> u64 needs { GfxWinApi, std.Unsafe } {
+    let factory: u64 = 0u64
+    let hr = GfxWinApi.CoCreateInstance(
+        clsid_wic_imaging_factory(),
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid_iwic_imaging_factory(),
+        mut factory
+    )
+    if hr < 0i32 {
+        return 0u64
+    }
+    factory
+}
+
+pub fn wic_decode_and_scale_to_d2d_bitmap(
+    wic_factory: u64,
+    d2d_ctx: u64,
+    scratch: u64,
+    path_utf8: str,
+    max_w: u32,
+    max_h: u32
+) -> (u64, u32, u32) needs { GfxComVtbl, GfxWinApi, std.Unsafe } {
+    if wic_factory == 0u64 || d2d_ctx == 0u64 || scratch == 0u64 {
+        return (0u64, 0u32, 0u32)
+    }
+
+    let wpath = to_wstr(path_utf8)
+
+    // 1. Create decoder from filename (PNG / JPEG / BMP / etc.)
+    let fp_dec = vtbl_slot(wic_factory, VTBL_WIC_FAC_CREATE_DECODER_FROM_FILE)
+    if fp_dec == 0u64 {
+        return (0u64, 0u32, 0u32)
+    }
+    let decoder: u64 = 0u64
+    let hr_dec = GfxComVtbl.wic_fac_create_decoder_from_file(
+        fp_dec,
+        wic_factory,
+        wpath.view_of(),
+        0u64,
+        GENERIC_READ,
+        WIC_DECODE_METADATA_CACHE_ON_LOAD,
+        mut decoder
+    )
+    if hr_dec < 0i32 || decoder == 0u64 {
+        return (0u64, 0u32, 0u32)
+    }
+
+    // 2. Get frame 0
+    let fp_frame = vtbl_slot(decoder, VTBL_WIC_DECODER_GET_FRAME)
+    let frame: u64 = 0u64
+    let hr_frame = if fp_frame != 0u64 {
+        GfxComVtbl.wic_decoder_get_frame(fp_frame, decoder, 0u32, mut frame)
+    } else {
+        -1i32
+    }
+    if hr_frame < 0i32 || frame == 0u64 {
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    // 3. Query source dimensions
+    let fp_size = vtbl_slot(frame, VTBL_WIC_SRC_GET_SIZE)
+    let src_w: u32 = 0u32
+    let src_h: u32 = 0u32
+    let hr_size = if fp_size != 0u64 {
+        GfxComVtbl.wic_src_get_size(fp_size, frame, mut src_w, mut src_h)
+    } else {
+        -1i32
+    }
+    if hr_size < 0i32 || src_w == 0u32 || src_h == 0u32 {
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    // 4. Optional aspect-preserving downscale via IWICBitmapScaler
+    let dst_w: u32 = src_w
+    let dst_h: u32 = src_h
+    let need_scale = (max_w > 0u32 && src_w > max_w) || (max_h > 0u32 && src_h > max_h)
+    let scaler: u64 = 0u64
+    let conv_src: u64 = frame
+
+    if need_scale {
+        let sx = if max_w > 0u32 && src_w > max_w {
+            max_w.to_f64() / src_w.to_f64()
+        } else {
+            1.0f64
+        }
+        let sy = if max_h > 0u32 && src_h > max_h {
+            max_h.to_f64() / src_h.to_f64()
+        } else {
+            1.0f64
+        }
+        let scale = if sx < sy { sx } else { sy }
+        let scaled_w = (src_w.to_f64() * scale).to_u32()
+        let scaled_h = (src_h.to_f64() * scale).to_u32()
+        dst_w = if scaled_w == 0u32 { 1u32 } else { scaled_w }
+        dst_h = if scaled_h == 0u32 { 1u32 } else { scaled_h }
+
+        let fp_mk_scaler = vtbl_slot(wic_factory, VTBL_WIC_FAC_CREATE_BITMAP_SCALER)
+        let hr_mk_scaler = if fp_mk_scaler != 0u64 {
+            GfxComVtbl.wic_fac_create_bitmap_scaler(fp_mk_scaler, wic_factory, mut scaler)
+        } else {
+            -1i32
+        }
+        if hr_mk_scaler < 0i32 || scaler == 0u64 {
+            com_release(frame)
+            com_release(decoder)
+            return (0u64, 0u32, 0u32)
+        }
+
+        let fp_init_scaler = vtbl_slot(scaler, VTBL_WIC_SCALER_INITIALIZE)
+        let hr_init_scaler = if fp_init_scaler != 0u64 {
+            GfxComVtbl.wic_scaler_initialize(fp_init_scaler, scaler, frame, dst_w, dst_h, WIC_INTERP_FANT)
+        } else {
+            -1i32
+        }
+        if hr_init_scaler < 0i32 {
+            com_release(scaler)
+            com_release(frame)
+            com_release(decoder)
+            return (0u64, 0u32, 0u32)
+        }
+        conv_src = scaler
+    }
+
+    // 5. Convert to 32bppPBGRA via IWICFormatConverter
+    let fp_mk_conv = vtbl_slot(wic_factory, VTBL_WIC_FAC_CREATE_FMT_CONVERTER)
+    let conv: u64 = 0u64
+    let hr_mk_conv = if fp_mk_conv != 0u64 {
+        GfxComVtbl.wic_fac_create_fmt_converter(fp_mk_conv, wic_factory, mut conv)
+    } else {
+        -1i32
+    }
+    if hr_mk_conv < 0i32 || conv == 0u64 {
+        com_release(scaler)
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    let fp_init_conv = vtbl_slot(conv, VTBL_WIC_CONV_INITIALIZE)
+    let hr_init_conv = if fp_init_conv != 0u64 {
+        GfxComVtbl.wic_conv_initialize(
+            fp_init_conv,
+            conv,
+            conv_src,
+            guid_wic_pixel_format_32bpp_pbgra(),
+            WIC_DITHER_TYPE_NONE,
+            0u64,
+            0.0f64,
+            WIC_PALETTE_TYPE_CUSTOM
+        )
+    } else {
+        -1i32
+    }
+    if hr_init_conv < 0i32 {
+        com_release(conv)
+        com_release(scaler)
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    // 6. Copy 32bppPBGRA pixels into a temporary heap buffer
+    let buf_bytes_u64 = image_cache_pixel_bytes(dst_w, dst_h)
+    if buf_bytes_u64 == 0u64 || buf_bytes_u64 > 0xFFFFFFFFu64 {
+        com_release(conv)
+        com_release(scaler)
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    let stride = dst_w * 4u32
+    let buf_bytes = buf_bytes_u64.to_u32()
+    let pixels = gfx_alloc_zero(buf_bytes_u64)
+    if pixels == 0u64 {
+        com_release(conv)
+        com_release(scaler)
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    let fp_copy = vtbl_slot(conv, VTBL_WIC_SRC_COPY_PIXELS)
+    let hr_copy = if fp_copy != 0u64 {
+        GfxComVtbl.wic_src_copy_pixels(fp_copy, conv, 0u64, stride, buf_bytes, pixels)
+    } else {
+        -1i32
+    }
+    if hr_copy < 0i32 {
+        gfx_free(pixels)
+        com_release(conv)
+        com_release(scaler)
+        com_release(frame)
+        com_release(decoder)
+        return (0u64, 0u32, 0u32)
+    }
+
+    // 7. Create ID2D1Bitmap on the D2D1 render target / device context
+    // D2D1_BITMAP_PROPERTIES at scratch + 16 (16 bytes):
+    //   format (u32), alphaMode (u32), dpiX (f32), dpiY (f32)
+    let size_u64 = pack_size_u(scratch, dst_w, dst_h)
+    let props_ptr = scratch + 16u64
+    wr_u32(props_ptr, 0u64, DXGI_FORMAT_B8G8R8A8_UNORM)
+    wr_u32(props_ptr, 4u64, DXGI_ALPHA_MODE_PREMULTIPLIED)
+    wr_f32(props_ptr, 8u64, 96.0f32)
+    wr_f32(props_ptr, 12u64, 96.0f32)
+
+    let fp_bmp = vtbl_slot(d2d_ctx, VTBL_ID2D1RT_CREATE_BITMAP)
+    let bitmap: u64 = 0u64
+    let hr_bmp = if fp_bmp != 0u64 {
+        GfxComVtbl.d2d1_rt_create_bitmap(fp_bmp, d2d_ctx, size_u64, pixels, stride, props_ptr, mut bitmap)
+    } else {
+        -1i32
+    }
+
+    // 8. Release temporary pixel buffer and all intermediate WIC COM objects
+    gfx_free(pixels)
+    com_release(conv)
+    com_release(scaler)
+    com_release(frame)
+    com_release(decoder)
+
+    if hr_bmp < 0i32 || bitmap == 0u64 {
+        return (0u64, 0u32, 0u32)
+    }
+    (bitmap, dst_w, dst_h)
+}

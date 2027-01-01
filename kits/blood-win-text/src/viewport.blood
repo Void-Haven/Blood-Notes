@@ -1,0 +1,175 @@
+/// Virtualized block-list viewport over 100k+ lines and mixed inline block cards
+/// (text, image, translation, video, flowchart) without `IDWriteInlineObject`.
+namespace blood_win_text
+
+pub const BLOCK_KIND_TEXT: u8             = 0u8
+pub const BLOCK_KIND_IMAGE_CARD: u8       = 1u8
+pub const BLOCK_KIND_TRANSLATION_CARD: u8 = 2u8
+pub const BLOCK_KIND_VIDEO_CARD: u8       = 3u8
+pub const BLOCK_KIND_FLOWCHART_CARD: u8   = 4u8
+
+@derive(Copy)
+pub struct ViewportBlock {
+    pub block_idx: u64
+    pub kind: u8
+    pub y_top: f32
+    pub height: f32
+    pub gen: u32
+}
+
+@derive(Copy)
+pub struct ScrollbarMetrics {
+    pub visible: bool
+    pub thumb_y: f32
+    pub thumb_h: f32
+    pub track_h: f32
+}
+
+@derive(Copy)
+pub struct ViewportState {
+    pub scroll_y: f32
+    pub total_height: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub gutter_width: f32
+    pub line_count: u64
+    pub wheel_lines_per_notch: f32
+    pub default_line_h: f32
+}
+
+/// Auto-width line-number gutter based on digit count of `line_count` (min 3 digits + padding).
+pub fn compute_gutter_width(line_count: u64, char_w: f32) -> f32 {
+    let digits: u64 = 1u64
+    let n = line_count
+    while n >= 10u64 {
+        n = n / 10u64
+        digits += 1u64
+    }
+    if digits < 3u64 {
+        digits = 3u64
+    }
+    let cw = if char_w > 0.0f32 { char_w } else { 8.0f32 }
+    (digits.to_f32() * cw) + 16.0f32
+}
+
+pub fn viewport_new(view_w: f32, view_h: f32, default_line_h: f32) -> ViewportState {
+    let line_h = if default_line_h > 0.0f32 { default_line_h } else { 20.0f32 }
+    ViewportState {
+        scroll_y: 0.0f32,
+        total_height: 0.0f32,
+        view_w: if view_w >= 0.0f32 { view_w } else { 0.0f32 },
+        view_h: if view_h >= 0.0f32 { view_h } else { 0.0f32 },
+        gutter_width: compute_gutter_width(1u64, 8.0f32),
+        line_count: 0u64,
+        wheel_lines_per_notch: 3.0f32,
+        default_line_h: line_h,
+    }
+}
+
+pub fn viewport_clamp_scroll(mut vp: ViewportState) {
+    let max_scroll = vp.total_height - vp.view_h
+    if max_scroll < 0.0f32 {
+        max_scroll = 0.0f32
+    }
+    if vp.scroll_y < 0.0f32 {
+        vp.scroll_y = 0.0f32
+    }
+    if vp.scroll_y > max_scroll {
+        vp.scroll_y = max_scroll
+    }
+}
+
+pub fn viewport_update_doc_metrics(mut vp: ViewportState, line_count: u64, total_height: f32, char_w: f32) {
+    vp.line_count = line_count
+    vp.total_height = if total_height >= 0.0f32 { total_height } else { 0.0f32 }
+    vp.gutter_width = compute_gutter_width(line_count, char_w)
+    viewport_clamp_scroll(mut vp)
+}
+
+/// Smooth wheel scroll: positive `wheel_delta` scrolls up, negative scrolls down.
+pub fn viewport_scroll_wheel(mut vp: ViewportState, wheel_delta: i32) -> f32 {
+    let delta_y = -(wheel_delta.to_f32() / 120.0f32) * vp.wheel_lines_per_notch * vp.default_line_h
+    vp.scroll_y = vp.scroll_y + delta_y
+    viewport_clamp_scroll(mut vp)
+    vp.scroll_y
+}
+
+/// O(log N) binary search for the first block whose bottom (`y_top + height`) is > `scroll_y`.
+pub fn viewport_first_visible_block(blocks: [ViewportBlock], scroll_y: f32) -> u64 {
+    let n = blocks.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let blk = blocks[mid]
+        if blk.y_top + blk.height <= scroll_y {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns `[first, end_exclusive)` of blocks intersecting `[scroll_y, scroll_y + view_h)`.
+pub fn viewport_visible_range(blocks: [ViewportBlock], scroll_y: f32, view_h: f32) -> (u64, u64) {
+    let n = blocks.len()
+    if n == 0u64 || view_h <= 0.0f32 {
+        return (0u64, 0u64)
+    }
+    let first = viewport_first_visible_block(blocks, scroll_y)
+    if first >= n {
+        return (n, n)
+    }
+    let view_bottom = scroll_y + view_h
+    let lo = first
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if blocks[mid].y_top < view_bottom {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (first, lo)
+}
+
+pub fn compute_scrollbar_metrics(vp: ViewportState, min_thumb_h: f32) -> ScrollbarMetrics {
+    let track_h = if vp.view_h > 0.0f32 { vp.view_h } else { 0.0f32 }
+    if track_h <= 0.0f32 || vp.total_height <= vp.view_h {
+        return ScrollbarMetrics {
+            visible: false,
+            thumb_y: 0.0f32,
+            thumb_h: 0.0f32,
+            track_h: track_h,
+        }
+    }
+
+    let min_h = if min_thumb_h > 0.0f32 { min_thumb_h } else { 24.0f32 }
+    let raw_thumb = (vp.view_h / vp.total_height) * track_h
+    let thumb_h = if raw_thumb < min_h { min_h } else { raw_thumb }
+    if thumb_h > track_h {
+        thumb_h = track_h
+    }
+
+    let max_scroll = vp.total_height - vp.view_h
+    let ratio = if max_scroll > 0.0f32 { vp.scroll_y / max_scroll } else { 0.0f32 }
+    if ratio < 0.0f32 {
+        ratio = 0.0f32
+    }
+    if ratio > 1.0f32 {
+        ratio = 1.0f32
+    }
+
+    let thumb_y = ratio * (track_h - thumb_h)
+    ScrollbarMetrics {
+        visible: true,
+        thumb_y: thumb_y,
+        thumb_h: thumb_h,
+        track_h: track_h,
+    }
+}

@@ -1,0 +1,179 @@
+/// Fixed-size 128-slot `IDWriteTextLayout` ring cache with explicit COM release
+/// on eviction/teardown, plus reusable per-frame scratch buffers.
+namespace blood_win_text
+
+pub const RING_SLOTS: u64 = 128u64
+
+@derive(Copy)
+pub struct RingSlot {
+    pub occupied: bool
+    pub line_idx: u64
+    pub line_gen: u32
+    pub layout_ptr: u64
+    pub block_kind: u8
+}
+
+pub struct LayoutRing {
+    pub slots: Vec<RingSlot>
+    pub cursor: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn ring_empty_slot() -> RingSlot {
+    RingSlot {
+        occupied: false,
+        line_idx: 0u64,
+        line_gen: 0u32,
+        layout_ptr: 0u64,
+        block_kind: 0u8,
+    }
+}
+
+pub fn ring_new() -> LayoutRing {
+    let slots = Vec.with_capacity<RingSlot>(RING_SLOTS)
+    let i: u64 = 0u64
+    while i < RING_SLOTS {
+        slots.push(ring_empty_slot())
+        i += 1u64
+    }
+    LayoutRing {
+        slots: slots,
+        cursor: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+pub fn ring_lookup(mut ring: LayoutRing, line_idx: u64, line_gen: u32) -> u64 {
+    let n = ring.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot = ring.slots[i]
+        if slot.occupied && slot.line_idx == line_idx && slot.line_gen == line_gen && slot.layout_ptr != 0u64 {
+            ring.hits += 1u64
+            return slot.layout_ptr
+        }
+        i += 1u64
+    }
+    ring.misses += 1u64
+    0u64
+}
+
+/// Insert a layout into the fixed ring cache.
+/// Returns the displaced/evicted `layout_ptr` (or `0u64` if none) so the caller can release it.
+pub fn ring_insert(
+    mut ring: LayoutRing,
+    line_idx: u64,
+    line_gen: u32,
+    layout_ptr: u64,
+    block_kind: u8
+) -> u64 {
+    let n = ring.slots.len()
+    if n == 0u64 {
+        return 0u64
+    }
+
+    // Replace existing slot for the same line_idx in place to avoid duplicates.
+    let i: u64 = 0u64
+    while i < n {
+        let slot = ring.slots[i]
+        if slot.occupied && slot.line_idx == line_idx {
+            let old_ptr = slot.layout_ptr
+            ring.slots[i] = RingSlot {
+                occupied: true,
+                line_idx: line_idx,
+                line_gen: line_gen,
+                layout_ptr: layout_ptr,
+                block_kind: block_kind,
+            }
+            if old_ptr != 0u64 && old_ptr != layout_ptr {
+                ring.evictions += 1u64
+                return old_ptr
+            }
+            return 0u64
+        }
+        i += 1u64
+    }
+
+    let idx = ring.cursor % n
+    let old = ring.slots[idx]
+    let evicted: u64 = 0u64
+    if old.occupied && old.layout_ptr != 0u64 {
+        evicted = old.layout_ptr
+        ring.evictions += 1u64
+    }
+    ring.slots[idx] = RingSlot {
+        occupied: true,
+        line_idx: line_idx,
+        line_gen: line_gen,
+        layout_ptr: layout_ptr,
+        block_kind: block_kind,
+    }
+    ring.cursor = (idx + 1u64) % n
+    evicted
+}
+
+/// Invalidate any cached slot for `line_idx`, returning its `layout_ptr` (or `0u64`).
+pub fn ring_invalidate_line(mut ring: LayoutRing, line_idx: u64) -> u64 {
+    let n = ring.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot = ring.slots[i]
+        if slot.occupied && slot.line_idx == line_idx {
+            let old_ptr = slot.layout_ptr
+            ring.slots[i] = ring_empty_slot()
+            return old_ptr
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ring_occupied_count(ring: LayoutRing) -> u64 {
+    let n = ring.slots.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if ring.slots[i].occupied {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn ring_release_all(mut ring: LayoutRing) needs { GfxComVtbl, std.Unsafe } {
+    let n = ring.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot = ring.slots[i]
+        if slot.occupied && slot.layout_ptr != 0u64 {
+            com_release(slot.layout_ptr)
+        }
+        ring.slots[i] = ring_empty_slot()
+        i += 1u64
+    }
+    ring.cursor = 0u64
+}
+
+// ---- Reusable Per-Frame Scratch Buffers ----
+
+pub struct FrameScratch {
+    pub tmp_u8: Vec<u8>
+    pub tmp_u16: Vec<u16>
+}
+
+pub fn frame_scratch_new() -> FrameScratch {
+    FrameScratch {
+        tmp_u8: Vec.with_capacity<u8>(4096u64),
+        tmp_u16: Vec.with_capacity<u16>(2048u64),
+    }
+}
+
+pub fn frame_scratch_reset(mut s: FrameScratch) {
+    s.tmp_u8.clear()
+    s.tmp_u16.clear()
+}

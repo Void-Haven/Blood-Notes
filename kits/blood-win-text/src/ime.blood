@@ -1,0 +1,115 @@
+/// IMM32 CJK IME composition state tracking and candidate window anchor syncing.
+namespace blood_win_text
+
+@derive(Copy)
+pub struct ImeAnchorRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+@derive(Copy)
+pub struct ImeState {
+    pub composing: bool
+    pub anchor: ImeAnchorRect
+    pub caret_line: u64
+    pub caret_col: u32
+}
+
+pub fn ime_state_new() -> ImeState {
+    ImeState {
+        composing: false,
+        anchor: ImeAnchorRect {
+            x: 0i32,
+            y: 0i32,
+            width: 0i32,
+            height: 0i32,
+        },
+        caret_line: 0u64,
+        caret_col: 0u32,
+    }
+}
+
+/// Clamp caret coordinates inside `[0, view_w]` and `[0, view_h]` for IME anchor positioning.
+pub fn ime_compute_anchor_rect(
+    caret_x: f32,
+    caret_y: f32,
+    view_w: i32,
+    view_h: i32
+) -> ImeAnchorRect {
+    let max_x = if view_w > 0i32 { view_w } else { 0i32 }
+    let max_y = if view_h > 0i32 { view_h } else { 0i32 }
+
+    let raw_x = caret_x.to_i32()
+    let raw_y = caret_y.to_i32()
+
+    let cx = if raw_x < 0i32 {
+        0i32
+    } else if raw_x > max_x {
+        max_x
+    } else {
+        raw_x
+    }
+    let cy = if raw_y < 0i32 {
+        0i32
+    } else if raw_y > max_y {
+        max_y
+    } else {
+        raw_y
+    }
+
+    ImeAnchorRect {
+        x: cx,
+        y: cy,
+        width: max_x,
+        height: max_y,
+    }
+}
+
+pub fn ime_on_start_composition(
+    mut st: ImeState,
+    caret_line: u64,
+    caret_col: u32,
+    anchor: ImeAnchorRect
+) {
+    st.composing = true
+    st.caret_line = caret_line
+    st.caret_col = caret_col
+    st.anchor = anchor
+}
+
+pub fn ime_on_composition(mut st: ImeState, anchor: ImeAnchorRect) {
+    st.composing = true
+    st.anchor = anchor
+}
+
+pub fn ime_on_end_composition(mut st: ImeState) {
+    st.composing = false
+}
+
+/// Sync the IMM32 composition window position for `hwnd` using a caller-provided
+/// 28-byte `COMPOSITIONFORM` scratch buffer at `form_ptr`.
+pub fn ime_sync_window(
+    hwnd: u64,
+    st: ImeState,
+    form_ptr: u64
+) -> bool needs { GfxWinApi, std.Unsafe } {
+    if hwnd == 0u64 || form_ptr == 0u64 {
+        return false
+    }
+    let himc = GfxWinApi.ImmGetContext(hwnd)
+    if himc == 0u64 {
+        return false
+    }
+    write_composition_form(
+        form_ptr,
+        st.anchor.x,
+        st.anchor.y,
+        st.anchor.width,
+        st.anchor.height
+    )
+    let ok = GfxWinApi.ImmSetCompositionWindow(himc, form_ptr) != 0i32
+    let _ = GfxWinApi.ImmReleaseContext(hwnd, himc)
+    ok
+}
