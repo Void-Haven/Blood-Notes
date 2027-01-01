@@ -1,0 +1,341 @@
+/// Behavioral & live Windows WIC tests for `wic_exif_decode.blood`.
+namespace blood_win_text
+
+fn make_3x2_distinct_bgra() -> Vec<u8> {
+    // 6 distinct pixels (B, G, R, A) laid out in 3x2 row-major order:
+    //   row 0: P0=(10,0,0,255)  P1=(20,0,0,255)  P2=(30,0,0,255)
+    //   row 1: P3=(40,0,0,255)  P4=(50,0,0,255)  P5=(60,0,0,255)
+    let buf = Vec.with_capacity<u8>(24u64)
+    let ids: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        buf.push(ids[i])
+        buf.push((i.to_u8() + 1u8) * 10u8)
+        buf.push(200u8 - i.to_u8() * 10u8)
+        buf.push(255u8)
+        i += 1u64
+    }
+    buf
+}
+
+fn px_b(buf: [u8], w: u32, x: u32, y: u32) -> u8 {
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    buf[off]
+}
+
+test "exif_orientations_all_8" {
+    let src = make_3x2_distinct_bgra()
+
+    // 1: identity (3x2) -> row0=[10,20,30], row1=[40,50,60]
+    let (o1, w1, h1) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 1u32)
+    assert(w1 == 3u32 && h1 == 2u32)
+    assert(px_b(o1.view_of(), w1, 0u32, 0u32) == 10u8)
+    assert(px_b(o1.view_of(), w1, 2u32, 0u32) == 30u8)
+    assert(px_b(o1.view_of(), w1, 0u32, 1u32) == 40u8)
+    assert(px_b(o1.view_of(), w1, 2u32, 1u32) == 60u8)
+
+    // 2: flip-H (3x2) -> row0=[30,20,10], row1=[60,50,40]
+    let (o2, w2, h2) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 2u32)
+    assert(w2 == 3u32 && h2 == 2u32)
+    assert(px_b(o2.view_of(), w2, 0u32, 0u32) == 30u8)
+    assert(px_b(o2.view_of(), w2, 2u32, 0u32) == 10u8)
+    assert(px_b(o2.view_of(), w2, 0u32, 1u32) == 60u8)
+    assert(px_b(o2.view_of(), w2, 2u32, 1u32) == 40u8)
+
+    // 3: rot-180 (3x2) -> row0=[60,50,40], row1=[30,20,10]
+    let (o3, w3, h3) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 3u32)
+    assert(w3 == 3u32 && h3 == 2u32)
+    assert(px_b(o3.view_of(), w3, 0u32, 0u32) == 60u8)
+    assert(px_b(o3.view_of(), w3, 2u32, 0u32) == 40u8)
+    assert(px_b(o3.view_of(), w3, 0u32, 1u32) == 30u8)
+    assert(px_b(o3.view_of(), w3, 2u32, 1u32) == 10u8)
+
+    // 4: flip-V (3x2) -> row0=[40,50,60], row1=[10,20,30]
+    let (o4, w4, h4) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 4u32)
+    assert(w4 == 3u32 && h4 == 2u32)
+    assert(px_b(o4.view_of(), w4, 0u32, 0u32) == 40u8)
+    assert(px_b(o4.view_of(), w4, 2u32, 0u32) == 60u8)
+    assert(px_b(o4.view_of(), w4, 0u32, 1u32) == 10u8)
+    assert(px_b(o4.view_of(), w4, 2u32, 1u32) == 30u8)
+
+    // 5: transpose (2x3) -> [10,40], [20,50], [30,60]
+    let (o5, w5, h5) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 5u32)
+    assert(w5 == 2u32 && h5 == 3u32)
+    assert(px_b(o5.view_of(), w5, 0u32, 0u32) == 10u8)
+    assert(px_b(o5.view_of(), w5, 1u32, 0u32) == 40u8)
+    assert(px_b(o5.view_of(), w5, 0u32, 2u32) == 30u8)
+    assert(px_b(o5.view_of(), w5, 1u32, 2u32) == 60u8)
+
+    // 6: rot-90-CW (2x3) -> [40,10], [50,20], [60,30]
+    let (o6, w6, h6) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 6u32)
+    assert(w6 == 2u32 && h6 == 3u32)
+    assert(px_b(o6.view_of(), w6, 0u32, 0u32) == 40u8)
+    assert(px_b(o6.view_of(), w6, 1u32, 0u32) == 10u8)
+    assert(px_b(o6.view_of(), w6, 0u32, 2u32) == 60u8)
+    assert(px_b(o6.view_of(), w6, 1u32, 2u32) == 30u8)
+
+    // 7: transverse (2x3) -> [60,30], [50,20], [40,10]
+    let (o7, w7, h7) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 7u32)
+    assert(w7 == 2u32 && h7 == 3u32)
+    assert(px_b(o7.view_of(), w7, 0u32, 0u32) == 60u8)
+    assert(px_b(o7.view_of(), w7, 1u32, 0u32) == 30u8)
+    assert(px_b(o7.view_of(), w7, 0u32, 2u32) == 40u8)
+    assert(px_b(o7.view_of(), w7, 1u32, 2u32) == 10u8)
+
+    // 8: rot-270-CW (2x3) -> [30,60], [20,50], [10,40]
+    let (o8, w8, h8) = apply_exif_orientation_bgra(src.view_of(), 3u32, 2u32, 8u32)
+    assert(w8 == 2u32 && h8 == 3u32)
+    assert(px_b(o8.view_of(), w8, 0u32, 0u32) == 30u8)
+    assert(px_b(o8.view_of(), w8, 1u32, 0u32) == 60u8)
+    assert(px_b(o8.view_of(), w8, 0u32, 2u32) == 10u8)
+    assert(px_b(o8.view_of(), w8, 1u32, 2u32) == 40u8)
+}
+
+fn make_solid_bgra(pixels: u64, v: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pixels * 4u64)
+    let i: u64 = 0u64
+    while i < pixels * 4u64 {
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+test "per_card_bgra_cache_lru" {
+    // Cap = 32 bytes (2 entries of 16 bytes each)
+    let cache = per_card_bgra_cache_new(32u64)
+    assert(per_card_bgra_put(mut cache, "a.png", 2i32, 2i32, make_solid_bgra(4u64, 1u8)))
+    assert(per_card_bgra_put(mut cache, "b.png", 2i32, 2i32, make_solid_bgra(4u64, 2u8)))
+    assert(cache.used_bytes == 32u64)
+
+    // Touch "a.png" so "b.png" becomes LRU
+    match per_card_bgra_find_index(mut cache, "a.png") {
+        .Some(idx) => { assert(cache.entries[idx].bgra[0u64] == 1u8) }
+        .None => { assert(false) }
+    }
+    assert(cache.hits == 1u64)
+
+    // Inserting "c.png" evicts "b.png"
+    assert(per_card_bgra_put(mut cache, "c.png", 2i32, 2i32, make_solid_bgra(4u64, 3u8)))
+    assert(cache.evictions == 1u64)
+    assert(cache.used_bytes == 32u64)
+
+    match per_card_bgra_find_index(mut cache, "b.png") {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+    assert(cache.misses == 1u64)
+
+    // Replace "a.png" in place
+    assert(per_card_bgra_put(mut cache, "a.png", 2i32, 2i32, make_solid_bgra(4u64, 9u8)))
+    match per_card_bgra_find_index(mut cache, "a.png") {
+        .Some(idx) => { assert(cache.entries[idx].bgra[0u64] == 9u8) }
+        .None => { assert(false) }
+    }
+
+    // Remove "c.png"
+    assert(per_card_bgra_remove(mut cache, "c.png"))
+    assert(!per_card_bgra_remove(mut cache, "missing.png"))
+    assert(cache.used_bytes == 16u64)
+}
+
+fn push_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        i += 1u64
+    }
+    (s2 << 16u32) | s1
+}
+
+fn push_png_chunk(mut out: Vec<u8>, t0: u8, t1: u8, t2: u8, t3: u8, payload: [u8]) {
+    push_be_u32(mut out, payload.len().to_u32())
+    let crc_buf = Vec.with_capacity<u8>(4u64 + payload.len())
+    crc_buf.push(t0)
+    crc_buf.push(t1)
+    crc_buf.push(t2)
+    crc_buf.push(t3)
+    let i: u64 = 0u64
+    while i < payload.len() {
+        crc_buf.push(payload[i])
+        i += 1u64
+    }
+    let crc = crc32_ieee(crc_buf.view_of())
+    let j: u64 = 0u64
+    while j < crc_buf.len() {
+        out.push(crc_buf[j])
+        j += 1u64
+    }
+    push_be_u32(mut out, crc)
+}
+
+fn build_test_png_4x3_rgba() -> Vec<u8> {
+    // Minimal valid uncompressed 4x3 RGBA PNG
+    let out = Vec.with_capacity<u8>(256u64)
+    // PNG signature
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let s: u64 = 0u64
+    while s < 8u64 {
+        out.push(sig[s])
+        s += 1u64
+    }
+    // IHDR: 4x3, bit depth 8, color type 6 (RGBA)
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    push_be_u32(mut ihdr, 4u32)
+    push_be_u32(mut ihdr, 3u32)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_png_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())
+
+    // Raw scanlines: 3 rows * (1 filter byte + 4*4 RGBA bytes) = 51 bytes
+    let raw = Vec.with_capacity<u8>(51u64)
+    let y: u32 = 0u32
+    while y < 3u32 {
+        raw.push(0u8) // filter type 0 (None)
+        let x: u32 = 0u32
+        while x < 4u32 {
+            let r = (x * 60u32).to_u8()
+            let g = (y * 80u32).to_u8()
+            let b = 123u8
+            let a = 255u8
+            raw.push(r)
+            raw.push(g)
+            raw.push(b)
+            raw.push(a)
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    // Wrap raw in a single stored zlib block
+    let z = Vec.with_capacity<u8>(64u64)
+    z.push(0x78u8) // CMF
+    z.push(0x01u8) // FLG
+    z.push(0x01u8) // BFINAL=1, BTYPE=00 (stored)
+    let len16: u16 = raw.len().to_u16()
+    let nlen16: u16 = len16 ^ 0xFFFFu16
+    z.push((len16 & 0xFFu16).to_u8())
+    z.push(((len16 >> 8u16) & 0xFFu16).to_u8())
+    z.push((nlen16 & 0xFFu16).to_u8())
+    z.push(((nlen16 >> 8u16) & 0xFFu16).to_u8())
+    let k: u64 = 0u64
+    while k < raw.len() {
+        z.push(raw[k])
+        k += 1u64
+    }
+    push_be_u32(mut z, adler32(raw.view_of()))
+    push_png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, z.view_of())
+
+    // IEND
+    let iend = Vec.with_capacity<u8>(0u64)
+    push_png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, iend.view_of())
+    out
+}
+
+extern service WicTestWinFs {
+    fn CreateFileW(
+        @ptr name: [u16],
+        access: u32,
+        share: u32,
+        sec: u64,
+        disp: u32,
+        flags: u32,
+        tmpl: u64
+    ) -> u64 = "CreateFileW"
+    fn WriteFile(
+        handle: u64,
+        @ptr buf: [u8],
+        len: u32,
+        mut out_written: u32,
+        overlapped: u64
+    ) -> i32 = "WriteFile"
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle"
+    fn DeleteFileW(@ptr name: [u16]) -> i32 = "DeleteFileW"
+}
+
+test "live_wic_decode_png_4x3" {
+    let path = "blood_notes_wic_exif_test_4x3.png"
+    let wpath = to_wstr(path)
+    let png = build_test_png_4x3_rgba()
+
+    provide { std.Unsafe } {
+        provide { WicTestWinFs } {
+            provide { GfxWinApi } {
+                provide { GfxComVtbl } {
+                    provide { WicExifWinApi } {
+                        provide { WicExifComVtbl } {
+                            // GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2, FILE_ATTRIBUTE_NORMAL = 0x80
+                            let h = WicTestWinFs.CreateFileW(wpath.view_of(), 0x40000000u32, 0u32, 0u64, 2u32, 0x80u32, 0u64)
+                            assert(h != 0u64 && h != 0xFFFFFFFFFFFFFFFFu64)
+                            let written: u32 = 0u32
+                            let wok = WicTestWinFs.WriteFile(h, png.view_of(), png.len().to_u32(), mut written, 0u64)
+                            let _ = WicTestWinFs.CloseHandle(h)
+                            assert(wok != 0i32 && written == png.len().to_u32())
+
+                            let decoded = wic_decode_file_bgra(path)
+                            let _ = WicTestWinFs.DeleteFileW(wpath.view_of())
+
+                            assert(decoded.ok)
+                            assert(decoded.width == 4u32)
+                            assert(decoded.height == 3u32)
+                            assert(decoded.exif_orientation == 1u32)
+                            assert(decoded.bgra.len() == 48u64)
+
+                            // Verify BGRA order at (0,0), (3,0), (2,2)
+                            assert(decoded.bgra[0u64] == 123u8) // B
+                            assert(decoded.bgra[1u64] == 0u8)   // G
+                            assert(decoded.bgra[2u64] == 0u8)   // R
+                            assert(decoded.bgra[3u64] == 255u8) // A
+
+                            let p30 = (0u64 * 4u64 + 3u64) * 4u64
+                            assert(decoded.bgra[p30] == 123u8)        // B
+                            assert(decoded.bgra[p30 + 1u64] == 0u8)   // G
+                            assert(decoded.bgra[p30 + 2u64] == 180u8) // R (3*60)
+                            assert(decoded.bgra[p30 + 3u64] == 255u8) // A
+
+                            let p22 = (2u64 * 4u64 + 2u64) * 4u64
+                            assert(decoded.bgra[p22] == 123u8)        // B
+                            assert(decoded.bgra[p22 + 1u64] == 160u8) // G (2*80)
+                            assert(decoded.bgra[p22 + 2u64] == 120u8) // R (2*60)
+                            assert(decoded.bgra[p22 + 3u64] == 255u8) // A
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

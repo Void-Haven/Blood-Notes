@@ -1,0 +1,535 @@
+/// Pure-Blood 0.0.26 Windows WIC full-image BGRA decoder, EXIF orientation
+/// (1..8) query & pixel transform, and bounded per-card BGRA LRU cache.
+///
+/// Strictly separates:
+///   - `WicExifComVtbl`: `@indirect` WIC metadata COM vtable dispatch ONLY.
+///   - `WicExifWinApi` : direct Win32 OLE/PropVariant imports ONLY.
+///
+/// Reuses `GfxComVtbl`, `GfxWinApi`, `GfxGuid`, `clsid_wic_imaging_factory`,
+/// `iid_iwic_imaging_factory`, `VTBL_WIC_*`, `to_wstr`, `com_release`,
+/// `vtbl_slot`, `gfx_alloc_zero`, `gfx_free` from `com_gfx.blood`.
+namespace blood_win_text
+
+// ---- Constants ----
+
+pub const COINIT_APARTMENTTHREADED: u32 = 2u32
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+
+// IWICBitmapFrameDecode::GetMetadataQueryReader (IUnknown:3 + IWICBitmapSource:5 = 8)
+pub const VTBL_WIC_FRAME_GET_METADATA_QUERY_READER: u64 = 8u64
+// IWICMetadataQueryReader::GetMetadataByName (IUnknown:3 + 3 = 6)
+pub const VTBL_WIC_META_GET_BY_NAME: u64 = 6u64
+
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+
+pub const PER_CARD_BGRA_DEFAULT_MAX_BYTES: u64 = 134217728u64
+
+pub fn guid_wic_pixel_format_32bpp_bgra() -> GfxGuid {
+    // {6fddc324-4e03-4bfe-b185-3d77768dc90f}
+    gfx_guid(0x6fddc324u32, 0x4e03u16, 0x4bfeu16, 0xb1u8, 0x85u8, 0x3du8, 0x77u8, 0x76u8, 0x8du8, 0xc9u8, 0x0fu8)
+}
+
+// ---- Strictly separated direct Win32 OLE/PropVariant imports ----
+
+pub extern service WicExifWinApi {
+    fn CoInitializeEx(reserved: u64, co_init: u32) -> i32 = "CoInitializeEx"
+    fn CoUninitialize() = "CoUninitialize"
+    fn PropVariantClear(pvar: u64) -> i32 = "PropVariantClear"
+}
+
+// ---- Strictly separated @indirect WIC Metadata COM Vtable Service ----
+
+pub extern service WicExifComVtbl {
+    @indirect fn wic_frame_get_metadata_query_reader(fp: u64, obj: u64, mut out_reader: u64) -> i32
+    @indirect fn wic_meta_get_by_name(fp: u64, obj: u64, @ptr name_w: [u16], pvar_ptr: u64) -> i32
+}
+
+// ---- Decoded BGRA Image ----
+
+pub struct WicDecodedBgra {
+    pub ok: bool
+    pub width: u32
+    pub height: u32
+    pub exif_orientation: u32
+    pub bgra: Vec<u8>
+}
+
+pub fn wic_decoded_bgra_empty() -> WicDecodedBgra {
+    WicDecodedBgra {
+        ok: false,
+        width: 0u32,
+        height: 0u32,
+        exif_orientation: 1u32,
+        bgra: Vec.with_capacity<u8>(0u64),
+    }
+}
+
+fn wic_meta_try_read_orientation(reader: u64, name: str, pvar_ptr: u64) -> u32 needs { WicExifComVtbl, WicExifWinApi, std.Unsafe } {
+    if reader == 0u64 || pvar_ptr == 0u64 {
+        return 0u32
+    }
+    let fp = vtbl_slot(reader, VTBL_WIC_META_GET_BY_NAME)
+    if fp == 0u64 {
+        return 0u32
+    }
+    let name_w = to_wstr(name)
+    let hr = WicExifComVtbl.wic_meta_get_by_name(fp, reader, name_w.view_of(), pvar_ptr)
+    if hr < 0i32 {
+        return 0u32
+    }
+    let vt = rd_u16(pvar_ptr, 0u64)
+    let val: u32 = 0u32
+    if vt == VT_UI2 {
+        val = rd_u16(pvar_ptr, 8u64).to_u32()
+    } else if vt == VT_UI4 {
+        val = rd_u32(pvar_ptr, 8u64)
+    } else if vt == VT_I2 {
+        let s = rd_u16(pvar_ptr, 8u64).to_i32()
+        if s >= 1i32 && s <= 8i32 {
+            val = s.to_u32()
+        }
+    } else if vt == VT_I4 {
+        let s = rd_u32(pvar_ptr, 8u64).to_i32()
+        if s >= 1i32 && s <= 8i32 {
+            val = s.to_u32()
+        }
+    }
+    let _ = WicExifWinApi.PropVariantClear(pvar_ptr)
+    if val >= 1u32 && val <= 8u32 { val } else { 0u32 }
+}
+
+/// Query EXIF orientation (`1..8`) from an `IWICBitmapFrameDecode`.
+/// Returns `1u32` safely if metadata is absent or unreadable.
+pub fn wic_query_exif_orientation(frame_ptr: u64) -> u32 needs { WicExifComVtbl, WicExifWinApi, GfxComVtbl, GfxWinApi, std.Unsafe } {
+    if frame_ptr == 0u64 {
+        return 1u32
+    }
+    let fp_get = vtbl_slot(frame_ptr, VTBL_WIC_FRAME_GET_METADATA_QUERY_READER)
+    if fp_get == 0u64 {
+        return 1u32
+    }
+    let reader: u64 = 0u64
+    let hr = WicExifComVtbl.wic_frame_get_metadata_query_reader(fp_get, frame_ptr, mut reader)
+    if hr < 0i32 || reader == 0u64 {
+        return 1u32
+    }
+    let pvar_ptr = gfx_alloc_zero(24u64)
+    if pvar_ptr == 0u64 {
+        com_release(reader)
+        return 1u32
+    }
+    let orient = wic_meta_try_read_orientation(reader, "System.Photo.Orientation", pvar_ptr)
+    if orient == 0u32 {
+        orient = wic_meta_try_read_orientation(reader, "/app1/ifd/{ushort=274}", pvar_ptr)
+    }
+    if orient == 0u32 {
+        orient = wic_meta_try_read_orientation(reader, "/ifd/{ushort=274}", pvar_ptr)
+    }
+    gfx_free(pvar_ptr)
+    com_release(reader)
+    if orient >= 1u32 && orient <= 8u32 { orient } else { 1u32 }
+}
+
+/// Apply standard EXIF orientation transform (`1..8`) to a 32bpp BGRA pixel buffer.
+pub fn apply_exif_orientation_bgra(
+    bgra: [u8],
+    width: u32,
+    height: u32,
+    orientation: u32
+) -> (Vec<u8>, u32, u32) {
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if width == 0u32 || height == 0u32 || bgra.len() < expected {
+        let out = Vec.with_capacity<u8>(0u64)
+        return (out, 0u32, 0u32)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let swap = orientation >= 5u32 && orientation <= 8u32
+    let dw = if swap { h } else { w }
+    let dh = if swap { w } else { h }
+
+    let out = Vec.with_capacity<u8>(expected)
+    let k: u64 = 0u64
+    while k < expected {
+        out.push(0u8)
+        k += 1u64
+    }
+
+    let sy: u64 = 0u64
+    while sy < h {
+        let sx: u64 = 0u64
+        while sx < w {
+            let dx: u64 = sx
+            let dy: u64 = sy
+            if orientation == 2u32 {
+                dx = w - 1u64 - sx
+                dy = sy
+            } else if orientation == 3u32 {
+                dx = w - 1u64 - sx
+                dy = h - 1u64 - sy
+            } else if orientation == 4u32 {
+                dx = sx
+                dy = h - 1u64 - sy
+            } else if orientation == 5u32 {
+                dx = sy
+                dy = sx
+            } else if orientation == 6u32 {
+                dx = h - 1u64 - sy
+                dy = sx
+            } else if orientation == 7u32 {
+                dx = h - 1u64 - sy
+                dy = w - 1u64 - sx
+            } else if orientation == 8u32 {
+                dx = sy
+                dy = w - 1u64 - sx
+            }
+            let src_off = (sy * w + sx) * 4u64
+            let dst_off = (dy * dw + dx) * 4u64
+            out[dst_off] = bgra[src_off]
+            out[dst_off + 1u64] = bgra[src_off + 1u64]
+            out[dst_off + 2u64] = bgra[src_off + 2u64]
+            out[dst_off + 3u64] = bgra[src_off + 3u64]
+            sx += 1u64
+        }
+        sy += 1u64
+    }
+
+    (out, dw.to_u32(), dh.to_u32())
+}
+
+/// Decode an image file at full resolution into 32bpp BGRA with EXIF orientation applied.
+pub fn wic_decode_file_bgra(path_utf8: str) -> WicDecodedBgra needs { WicExifComVtbl, WicExifWinApi, GfxComVtbl, GfxWinApi, std.Unsafe } {
+    let hr_co = WicExifWinApi.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED)
+    let did_co_init = hr_co == 0i32 || hr_co == 1i32
+    if hr_co < 0i32 && hr_co != RPC_E_CHANGED_MODE {
+        return wic_decoded_bgra_empty()
+    }
+
+    let factory: u64 = 0u64
+    let hr_fac = GfxWinApi.CoCreateInstance(
+        clsid_wic_imaging_factory(),
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid_iwic_imaging_factory(),
+        mut factory
+    )
+    if hr_fac < 0i32 || factory == 0u64 {
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let wpath = to_wstr(path_utf8)
+    let fp_dec = vtbl_slot(factory, VTBL_WIC_FAC_CREATE_DECODER_FROM_FILE)
+    let decoder: u64 = 0u64
+    let hr_dec = if fp_dec != 0u64 {
+        GfxComVtbl.wic_fac_create_decoder_from_file(
+            fp_dec,
+            factory,
+            wpath.view_of(),
+            0u64,
+            GENERIC_READ,
+            WIC_DECODE_METADATA_CACHE_ON_LOAD,
+            mut decoder
+        )
+    } else {
+        -1i32
+    }
+    if hr_dec < 0i32 || decoder == 0u64 {
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let fp_frame = vtbl_slot(decoder, VTBL_WIC_DECODER_GET_FRAME)
+    let frame: u64 = 0u64
+    let hr_frame = if fp_frame != 0u64 {
+        GfxComVtbl.wic_decoder_get_frame(fp_frame, decoder, 0u32, mut frame)
+    } else {
+        -1i32
+    }
+    if hr_frame < 0i32 || frame == 0u64 {
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let fp_size = vtbl_slot(frame, VTBL_WIC_SRC_GET_SIZE)
+    let src_w: u32 = 0u32
+    let src_h: u32 = 0u32
+    let hr_size = if fp_size != 0u64 {
+        GfxComVtbl.wic_src_get_size(fp_size, frame, mut src_w, mut src_h)
+    } else {
+        -1i32
+    }
+    if hr_size < 0i32 || src_w == 0u32 || src_h == 0u32 {
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let orient = wic_query_exif_orientation(frame)
+
+    let fp_mk_conv = vtbl_slot(factory, VTBL_WIC_FAC_CREATE_FMT_CONVERTER)
+    let conv: u64 = 0u64
+    let hr_mk_conv = if fp_mk_conv != 0u64 {
+        GfxComVtbl.wic_fac_create_fmt_converter(fp_mk_conv, factory, mut conv)
+    } else {
+        -1i32
+    }
+    if hr_mk_conv < 0i32 || conv == 0u64 {
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let fp_init_conv = vtbl_slot(conv, VTBL_WIC_CONV_INITIALIZE)
+    let hr_init_conv = if fp_init_conv != 0u64 {
+        GfxComVtbl.wic_conv_initialize(
+            fp_init_conv,
+            conv,
+            frame,
+            guid_wic_pixel_format_32bpp_bgra(),
+            WIC_DITHER_TYPE_NONE,
+            0u64,
+            0.0f64,
+            WIC_PALETTE_TYPE_CUSTOM
+        )
+    } else {
+        -1i32
+    }
+    if hr_init_conv < 0i32 {
+        com_release(conv)
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let total_bytes_u64 = src_w.to_u64() * src_h.to_u64() * 4u64
+    if total_bytes_u64 == 0u64 || total_bytes_u64 > 0xFFFFFFFFu64 {
+        com_release(conv)
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let raw_ptr = gfx_alloc_zero(total_bytes_u64)
+    if raw_ptr == 0u64 {
+        com_release(conv)
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let stride = src_w * 4u32
+    let fp_copy = vtbl_slot(conv, VTBL_WIC_SRC_COPY_PIXELS)
+    let hr_copy = if fp_copy != 0u64 {
+        GfxComVtbl.wic_src_copy_pixels(fp_copy, conv, 0u64, stride, total_bytes_u64.to_u32(), raw_ptr)
+    } else {
+        -1i32
+    }
+    if hr_copy < 0i32 {
+        gfx_free(raw_ptr)
+        com_release(conv)
+        com_release(frame)
+        com_release(decoder)
+        com_release(factory)
+        if did_co_init { WicExifWinApi.CoUninitialize() }
+        return wic_decoded_bgra_empty()
+    }
+
+    let pixels = Vec.with_capacity<u8>(total_bytes_u64)
+    let i: u64 = 0u64
+    while i < total_bytes_u64 {
+        let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(raw_ptr + i)
+        pixels.push(std.ffi.Ptr.read<u8>(p))
+        i += 1u64
+    }
+
+    gfx_free(raw_ptr)
+    com_release(conv)
+    com_release(frame)
+    com_release(decoder)
+    com_release(factory)
+    if did_co_init {
+        WicExifWinApi.CoUninitialize()
+    }
+
+    if orient != 1u32 {
+        let (rotated, out_w, out_h) = apply_exif_orientation_bgra(pixels.view_of(), src_w, src_h, orient)
+        return WicDecodedBgra {
+            ok: true,
+            width: out_w,
+            height: out_h,
+            exif_orientation: orient,
+            bgra: rotated,
+        }
+    }
+
+    WicDecodedBgra {
+        ok: true,
+        width: src_w,
+        height: src_h,
+        exif_orientation: 1u32,
+        bgra: pixels,
+    }
+}
+
+// ---- Per-Card Bounded LRU BGRA Image Store ----
+
+pub struct CachedBgraImage {
+    pub key: str
+    pub width: i32
+    pub height: i32
+    pub byte_size: u64
+    pub last_tick: u64
+    pub bgra: Vec<u8>
+}
+
+pub struct PerCardBgraCache {
+    pub entries: Vec<CachedBgraImage>
+    pub used_bytes: u64
+    pub max_bytes: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+pub fn per_card_bgra_cache_new(max_bytes: u64) -> PerCardBgraCache {
+    PerCardBgraCache {
+        entries: Vec.with_capacity<CachedBgraImage>(8u64),
+        used_bytes: 0u64,
+        max_bytes: max_bytes,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+pub fn per_card_bgra_find_index(mut cache: PerCardBgraCache, key: str) -> Option<u64> {
+    let n = cache.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.entries[i].key == key {
+            cache.tick += 1u64
+            cache.entries[i].last_tick = cache.tick
+            cache.hits += 1u64
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    cache.misses += 1u64
+    .None
+}
+
+pub fn per_card_bgra_remove(mut cache: PerCardBgraCache, key: str) -> bool {
+    let n = cache.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cache.entries[i].key == key {
+            let b = cache.entries[i].byte_size
+            if cache.used_bytes >= b {
+                cache.used_bytes -= b
+            } else {
+                cache.used_bytes = 0u64
+            }
+            try { let _ = cache.entries.remove(i)? } catch { _ => {} }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn per_card_bgra_put(
+    mut cache: PerCardBgraCache,
+    key: str,
+    width: i32,
+    height: i32,
+    bgra: Vec<u8>
+) -> bool {
+    let byte_size = bgra.len()
+    if width <= 0i32 || height <= 0i32 || byte_size > cache.max_bytes {
+        return false
+    }
+
+    // Replace existing key if present.
+    let _ = per_card_bgra_remove(mut cache, key)
+
+    // Evict least-recently-used entries until the new image fits.
+    while cache.used_bytes + byte_size > cache.max_bytes && cache.entries.len() > 0u64 {
+        let victim_idx: u64 = 0u64
+        let victim_tick: u64 = cache.entries[0u64].last_tick
+        let j: u64 = 1u64
+        let count = cache.entries.len()
+        while j < count {
+            if cache.entries[j].last_tick < victim_tick {
+                victim_tick = cache.entries[j].last_tick
+                victim_idx = j
+            }
+            j += 1u64
+        }
+        let v_bytes = cache.entries[victim_idx].byte_size
+        if cache.used_bytes >= v_bytes {
+            cache.used_bytes -= v_bytes
+        } else {
+            cache.used_bytes = 0u64
+        }
+        try { let _ = cache.entries.remove(victim_idx)? } catch { _ => {} }
+        cache.evictions += 1u64
+    }
+
+    cache.tick += 1u64
+    cache.entries.push(CachedBgraImage {
+        key: key.clone(),
+        width: width,
+        height: height,
+        byte_size: byte_size,
+        last_tick: cache.tick,
+        bgra: bgra.clone(),
+    })
+    cache.used_bytes += byte_size
+    true
+}
+
+pub fn per_card_bgra_ensure_loaded(
+    mut cache: PerCardBgraCache,
+    path_utf8: str
+) -> Option<u64> needs { WicExifComVtbl, WicExifWinApi, GfxComVtbl, GfxWinApi, std.Unsafe } {
+    let existing = per_card_bgra_find_index(mut cache, path_utf8)
+    match existing {
+        .Some(idx) => { return .Some(idx) }
+        .None => {}
+    }
+    let decoded = wic_decode_file_bgra(path_utf8)
+    if !decoded.ok {
+        return .None
+    }
+    let ok = per_card_bgra_put(
+        mut cache,
+        path_utf8,
+        decoded.width.to_i32(),
+        decoded.height.to_i32(),
+        decoded.bgra
+    )
+    if !ok {
+        return .None
+    }
+    let n = cache.entries.len()
+    if n == 0u64 { .None } else { .Some(n - 1u64) }
+}
