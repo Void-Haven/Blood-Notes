@@ -1,11 +1,9 @@
 Package {
     name: "blood_win_media",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: [
-            "*",
-            "@indirect",
-        ],
+        symbols: ["BitBlt", "bwm_screen_rec_thread", "bwm_video_play_thread", "CloseHandle", "CoCreateInstance", "CoInitializeEx", "CoTaskMemFree", "CoUninitialize", "CreateCompatibleDC", "CreateDIBSection", "CreateEventW", "CreateFileW", "CreateThread", "D3D11CreateDevice", "DeleteCriticalSection", "DeleteDC", "DeleteFileW", "DeleteObject", "EnterCriticalSection", "GetDC", "GetProcessHeap", "GetSystemMetrics", "GetTempPathW", "HeapAlloc", "HeapFree", "InitializeCriticalSection", "LeaveCriticalSection", "MFCreateAttributes", "MFCreateDXGIDeviceManager", "MFCreateMediaType", "MFCreateMemoryBuffer", "MFCreateSample", "MFCreateSinkWriterFromURL", "MFCreateSourceReaderFromURL", "MFShutdown", "MFStartup", "MFTEnumEx", "PostMessageW", "PropVariantClear", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReleaseDC", "ResetEvent", "SelectObject", "SetEvent", "Sleep", "WaitForSingleObject", "WriteFile", "@indirect"],
         windows: Link {
             libs: [
                 "d3d11",

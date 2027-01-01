@@ -1,11 +1,9 @@
 Package {
     name: "blood_win_canvas",
     version: "0.1.0",
+    caps: [],
     ffi: Ffi {
-        symbols: [
-            "*",
-            "@indirect",
-        ],
+        symbols: ["GetMouseMovePointsEx", "GetPointerPenInfo", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ShellExecuteW", "@indirect"],
         windows: Link {
             libs: [
                 "d2d1",
