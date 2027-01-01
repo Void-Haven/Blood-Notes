@@ -232,13 +232,26 @@ pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe,
 } {
+    if ui.snip_in_progress {
+        return
+    }
     if hwnd != 0u64 {
+        let now_ms = BnSapiWinApi.GetTickCount64()
+        if ui.last_snip_end_tick != 0u64 && now_ms >= ui.last_snip_end_tick && (now_ms - ui.last_snip_end_tick) < 1500u64 {
+            return
+        }
+        ui.snip_in_progress = true
+        dictation_set_command_busy(ui.dictation_ctx, true)
         let _ = BnWin32Ui.ShowWindow(hwnd, 0i32)
         BnSapiWinApi.Sleep(120u32)
-        let snip = blood_win_wgc.capture_region_interactive(hwnd)
+        let snip = blood_win_wgc.capture_region_interactive(0u64)
         let _ = BnWin32Ui.ShowWindow(hwnd, 5i32)
         let _ = BnWin32Ui.SetForegroundWindow(hwnd)
         let _ = BnWin32Ui.InvalidateRect(hwnd, 0u64, 0i32)
+        dictation_drain_command(ui.dictation_ctx, ACTION_SCREENSHOT.to_u64())
+        ui.last_snip_end_tick = BnSapiWinApi.GetTickCount64()
+        dictation_set_command_busy(ui.dictation_ctx, false)
+        ui.snip_in_progress = false
 
         match snip.outcome {
             .Cancelled => {

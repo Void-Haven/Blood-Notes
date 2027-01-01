@@ -151,6 +151,8 @@ pub struct RuntimeUiState {
     pub image_pan_last_x: i32
     pub image_pan_last_y: i32
     pub last_edit_kind: u32
+    pub snip_in_progress: bool
+    pub last_snip_end_tick: u64
 }
 
 pub fn empty_rect() -> ChromeRect {
@@ -263,6 +265,8 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         image_pan_last_x: 0i32,
         image_pan_last_y: 0i32,
         last_edit_kind: LAST_EDIT_TEXT,
+        snip_in_progress: false,
+        last_snip_end_tick: 0u64,
     }
 }
 
