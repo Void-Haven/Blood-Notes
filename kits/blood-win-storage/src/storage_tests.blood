@@ -1,0 +1,514 @@
+namespace blood_win_storage
+
+priv fn make_test_dir(tag: str) -> str needs { WinStorageIo, WinBCrypt } {
+    let base = match get_temp_dir() {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert(false)
+            ""
+        }
+    }
+    let id = match generate_uuid_v4() {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert(false)
+            ""
+        }
+    }
+    let dir = if base.ends_with("\\") {
+        "${base}bws_${tag}_${id}"
+    } else {
+        "${base}\\bws_${tag}_${id}"
+    }
+    match ensure_dir_all(dir) {
+        .Ok(_) => ()
+        .Err(_) => assert(false)
+    }
+    dir
+}
+
+priv fn test_bytes_to_str(data: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        buf.push_byte(data[i])
+        i += 1u64
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn test_read_text(path: str) -> str needs { WinStorageIo } {
+    let raw = match read_file_all(path) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    test_bytes_to_str(raw)
+}
+
+// ============================================================================
+// 1. SHA-256 Tests
+// ============================================================================
+
+test "sha256 NIST test vectors" {
+    provide { WinBCrypt } {
+        let h_empty = match sha256_hex(std.bytes.of_str("")) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(h_empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+        let h_abc = match sha256_hex(std.bytes.of_str("abc")) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(h_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        let h_nist = match sha256_hex(std.bytes.of_str(msg)) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(h_nist == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    }
+}
+
+test "sha256 streaming matches one-shot" {
+    provide { WinBCrypt } {
+        let full = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        let expected = match sha256_hex(std.bytes.of_str(full)) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+
+        let st = match new_sha256() {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(sha256_update(st, std.bytes.of_str("abcdbcdecdefdefgefgh")).is_ok())
+        assert(sha256_update(st, std.bytes.of_str("")).is_ok())
+        assert(sha256_update(st, std.bytes.of_str("fghighijhijkijkljklm")).is_ok())
+        assert(sha256_update(st, std.bytes.of_str("klmnlmnomnopnopq")).is_ok())
+        let digest = match sha256_finish(st) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        let streamed_hex = match to_hex_lower(digest.view_of()) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(streamed_hex == expected)
+    }
+}
+
+test "sha256_file_hex multi-chunk matches sha256_hex" {
+    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+        let dir = make_test_dir("sha256_file")
+        let path = "${dir}\\large_payload.bin"
+
+        // 100,000 bytes (> 65536 chunk size) to exercise multi-chunk streaming
+        let total: u64 = 100000u64
+        let data = Vec.with_capacity<u8>(total)
+        let i: u64 = 0u64
+        while i < total {
+            data.push(((i * 31u64 + 17u64) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+
+        assert(atomic_write_file(path, data.view_of()).is_ok())
+
+        let expected = match sha256_hex(data.view_of()) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        let from_file = match sha256_file_hex(path) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(from_file == expected)
+
+        let _ = delete_file(path)
+        let _ = remove_dir(dir)
+    }
+}
+
+// ============================================================================
+// 2. Atomic File I/O Tests
+// ============================================================================
+
+test "atomic_write_text create and replace without leftover temp files" {
+    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+        let dir = make_test_dir("atomic_io")
+        let target = "${dir}\\doc.vitae"
+
+        // Brand new file (MoveFileExW path)
+        let v1 = "first version of note\nline 2"
+        assert(atomic_write_text(target, v1).is_ok())
+        assert(test_read_text(target) == v1)
+
+        // Replace existing file (ReplaceFileW path)
+        let v2 = "second version replaced atomically"
+        assert(atomic_write_text(target, v2).is_ok())
+        assert(test_read_text(target) == v2)
+
+        // Verify no leftover .tmp.* files in directory
+        let vault = match new_vault(dir) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        let entries = match vault_list_notes(vault) {
+            .Ok(es) => es,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(entries.len() == 1u64)
+        assert(entries[0].name == "doc.vitae")
+
+        let _ = delete_file(target)
+        let _ = remove_dir(dir)
+    }
+}
+
+// ============================================================================
+// 3. WAL I/O Tests
+// ============================================================================
+
+test "wal append replay and torn tail recovery" {
+    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+        let dir = make_test_dir("wal_io")
+        let wal_path = "${dir}\\journal.wal"
+
+        let h = open_wal_append(wal_path)
+        assert(h != INVALID_HANDLE_VALUE)
+
+        let r1 = append_wal_frame_buffered(h, 1u64, std.bytes.of_str("frame-one"))
+        assert(r1.is_ok())
+        let r2 = append_wal_frame_buffered(h, 2u64, std.bytes.of_str("frame-two-payload"))
+        assert(r2.is_ok())
+        assert(wal_checkpoint_flush(h).is_ok())
+        let r3 = append_wal_frame(h, 3u64, std.bytes.of_str("frame-three-durable"))
+        assert(r3.is_ok())
+        close_file(h)
+
+        // Clean replay
+        let rep1 = match replay_wal_file(wal_path) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(!rep1.had_torn_tail)
+        assert(rep1.discarded_tail_bytes == 0u64)
+        assert(rep1.frames.len() == 3u64)
+        assert(rep1.frames[0].seq == 1u64)
+        assert(test_bytes_to_str(rep1.frames[0].payload) == "frame-one")
+        assert(rep1.frames[1].seq == 2u64)
+        assert(test_bytes_to_str(rep1.frames[1].payload) == "frame-two-payload")
+        assert(rep1.frames[2].seq == 3u64)
+        assert(test_bytes_to_str(rep1.frames[2].payload) == "frame-three-durable")
+
+        // Simulate crash / torn tail by appending partial garbage bytes
+        let h_corrupt = open_wal_append(wal_path)
+        assert(h_corrupt != INVALID_HANDLE_VALUE)
+        let garbage = std.bytes.of_str("VWAL_PARTIAL_CORRUPT_TAIL")
+        assert(write_all(h_corrupt, garbage))
+        assert(flush_file(h_corrupt))
+        close_file(h_corrupt)
+
+        let rep2 = match replay_wal_file(wal_path) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(rep2.had_torn_tail)
+        assert(rep2.discarded_tail_bytes == garbage.len())
+        assert(rep2.frames.len() == 3u64)
+        assert(rep2.valid_end_offset == rep1.valid_end_offset)
+
+        // Truncate torn tail and verify clean replay
+        assert(truncate_wal_file(wal_path, rep2.valid_end_offset).is_ok())
+
+        let rep3 = match replay_wal_file(wal_path) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(!rep3.had_torn_tail)
+        assert(rep3.discarded_tail_bytes == 0u64)
+        assert(rep3.frames.len() == 3u64)
+        assert(rep3.valid_end_offset == rep1.valid_end_offset)
+
+        let _ = delete_file(wal_path)
+        let _ = remove_dir(dir)
+    }
+}
+
+// ============================================================================
+// 4. Vault Manager Tests
+// ============================================================================
+
+test "generate_uuid_v4 format and uniqueness" {
+    provide { WinBCrypt } {
+        let u1 = match generate_uuid_v4() {
+            .Ok(u) => u,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        let u2 = match generate_uuid_v4() {
+            .Ok(u) => u,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+
+        assert(u1 != u2)
+        let raw = std.bytes.of_str(u1)
+        assert(raw.len() == 36u64)
+        assert(raw[8] == 45u8)
+        assert(raw[13] == 45u8)
+        assert(raw[18] == 45u8)
+        assert(raw[23] == 45u8)
+        // Version '4' (ASCII 52) at index 14
+        assert(raw[14] == 52u8)
+        // Variant '8', '9', 'a', or 'b' at index 19
+        let v = raw[19]
+        let valid_variant = (v == 56u8) || (v == 57u8) || (v == 97u8) || (v == 98u8)
+        assert(valid_variant)
+    }
+}
+
+test "to_long_path and is_safe_note_name" {
+    assert(to_long_path("C:\\foo\\bar") == "\\\\?\\C:\\foo\\bar")
+    assert(to_long_path("\\\\?\\C:\\x") == "\\\\?\\C:\\x")
+
+    assert(is_safe_note_name("note-1.vitae"))
+    assert(!is_safe_note_name(""))
+    assert(!is_safe_note_name("."))
+    assert(!is_safe_note_name(".."))
+    assert(!is_safe_note_name("a/b"))
+    assert(!is_safe_note_name("a\\b"))
+    assert(!is_safe_note_name("a:b"))
+    assert(!is_safe_note_name("a*b"))
+}
+
+test "vault create list rename and default_vault_root" {
+    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+        let dir = make_test_dir("vault_ops")
+        let vault = match new_vault(dir) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+
+        let created = match vault_create_note(vault, "alpha.vitae", std.bytes.of_str("hello vault")) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(test_read_text(created) == "hello vault")
+
+        let list1 = match vault_list_notes(vault) {
+            .Ok(es) => es,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(list1.len() == 1u64)
+        assert(list1[0].name == "alpha.vitae")
+        assert(!list1[0].is_dir)
+
+        let renamed = match vault_rename_note(vault, "alpha.vitae", "beta.vitae") {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(test_read_text(renamed) == "hello vault")
+
+        let list2 = match vault_list_notes(vault) {
+            .Ok(es) => es,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(list2.len() == 1u64)
+        assert(list2[0].name == "beta.vitae")
+
+        let def_root = match default_vault_root() {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                ""
+            }
+        }
+        assert(def_root.ends_with("BloodNotes\\notes"))
+
+        let _ = delete_file(renamed)
+        let _ = remove_dir(dir)
+    }
+}
+
+// ============================================================================
+// 5. Backup, Restore, Prune & Conflict Copy Tests
+// ============================================================================
+
+test "backup snapshot dedup restore prune and conflict copy" {
+    provide { WinStorageIo, WinBCrypt, std.sys.Host } {
+        let root = make_test_dir("backup_ops")
+        let vault_dir = "${root}\\vault"
+        let backup_dir = "${root}\\backup"
+        let restore1_dir = "${root}\\restore1"
+        let restore3_dir = "${root}\\restore3"
+        let conflict_dir = "${root}\\conflicts"
+
+        assert(ensure_dir_all(vault_dir).is_ok())
+        assert(atomic_write_text("${vault_dir}\\a.vitae", "alpha-v1").is_ok())
+        assert(atomic_write_text("${vault_dir}\\b.vitae", "beta-v1").is_ok())
+
+        // Snapshot 1: writes objects
+        let s1 = match create_snapshot(vault_dir, backup_dir, "20270101T000001Z", 1001u64) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(s1.files_backed_up == 2u64)
+        assert(s1.objects_written > 0u64)
+        assert(s1.objects_written == 2u64)
+        assert(s1.objects_deduped == 0u64)
+
+        // Snapshot 2: identical files -> 100% deduped
+        let s2 = match create_snapshot(vault_dir, backup_dir, "20270101T000002Z", 1002u64) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(s2.files_backed_up == 2u64)
+        assert(s2.objects_written == 0u64)
+        assert(s2.objects_deduped == 2u64)
+
+        // Modify one file, Snapshot 3: writes 1 new object, dedupes 1 unchanged file
+        assert(atomic_write_text("${vault_dir}\\a.vitae", "alpha-v2-modified").is_ok())
+        let s3 = match create_snapshot(vault_dir, backup_dir, "20270101T000003Z", 1003u64) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(s3.files_backed_up == 2u64)
+        assert(s3.objects_written == 1u64)
+        assert(s3.objects_deduped == 1u64)
+
+        // Restore snap 1 into fresh temp dir -> exact original contents
+        let restored1 = match restore_snapshot(backup_dir, "20270101T000001Z", restore1_dir) {
+            .Ok(n) => n,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(restored1 == 2u64)
+        assert(test_read_text("${restore1_dir}\\a.vitae") == "alpha-v1")
+        assert(test_read_text("${restore1_dir}\\b.vitae") == "beta-v1")
+
+        // Prune keeping last 1 snapshot -> removes snap 1 & snap 2, GCs alpha-v1 object
+        let pruned = match prune_snapshots(backup_dir, 1u64) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(pruned.snapshots_removed == 2u64)
+        assert(pruned.objects_removed >= 1u64)
+
+        // Snap 3 still restores cleanly
+        let restored3 = match restore_snapshot(backup_dir, "20270101T000003Z", restore3_dir) {
+            .Ok(n) => n,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(restored3 == 2u64)
+        assert(test_read_text("${restore3_dir}\\a.vitae") == "alpha-v2-modified")
+        assert(test_read_text("${restore3_dir}\\b.vitae") == "beta-v1")
+
+        // Conflict copy naming and atomic write
+        assert(conflict_copy_name("notes.vitae", "20270101T000000Z") == "notes.conflict-20270101T000000Z.vitae")
+        let cpath = match write_conflict_copy(
+            conflict_dir,
+            "notes.vitae",
+            "20270101T000000Z",
+            std.bytes.of_str("conflicting content")
+        ) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(cpath.ends_with("notes.conflict-20270101T000000Z.vitae"))
+        assert(test_read_text(cpath) == "conflicting content")
+    }
+}

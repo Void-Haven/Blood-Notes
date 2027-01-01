@@ -1,0 +1,346 @@
+namespace blood_win_storage
+
+@derive(std.Json)
+pub struct BackupFileEntry {
+    pub name: str,
+    pub sha256: str,
+    pub size: u64,
+}
+
+@derive(std.Json)
+pub struct BackupManifest {
+    pub snapshot_id: str,
+    pub created_ts: u64,
+    pub files: Vec<BackupFileEntry>,
+}
+
+@derive(Copy)
+pub struct BackupResult {
+    pub files_backed_up: u64,
+    pub objects_written: u64,
+    pub objects_deduped: u64,
+}
+
+@derive(Copy)
+pub struct PruneResult {
+    pub snapshots_removed: u64,
+    pub objects_removed: u64,
+}
+
+priv fn new_secure_set() -> Result<std.SecureMap<str, bool>, str> needs { std.sys.Random } {
+    try {
+        Result.Ok(std.SecureMap.new<str, bool>()?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("failed to initialize std.SecureMap")
+    }
+}
+
+priv fn bytes_to_utf8_str(data: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        buf.push_byte(data[i])
+        i += 1u64
+    }
+    try {
+        Result.Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => Result.Err("invalid UTF-8 in manifest file")
+    }
+}
+
+priv fn decode_manifest(text: str) -> Result<BackupManifest, str> {
+    try {
+        Result.Ok(std.json.decode<BackupManifest>(text)?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("failed to decode BackupManifest JSON")
+    }
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let min_len = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ba[i] != bb[i] {
+            return ba[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ba.len() < bb.len()
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && str_less_than(key, items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn list_entries(dir: str, want_dirs: bool) -> Result<Vec<str>, str> needs { WinStorageIo } {
+    let out = Vec.new<str>()
+    let pattern = "${dir}\\*"
+    let wpat = utf8_to_utf16_z(pattern)
+    let find_data = Vec.filled<u8>(WIN32_FIND_DATAW_SIZE, 0u8)
+    let h = WinStorageIo.FindFirstFileExW(
+        wpat.view_of(),
+        FIND_EX_INFO_BASIC,
+        mut find_data.items.slice_mut(0u64, WIN32_FIND_DATAW_SIZE),
+        FIND_EX_SEARCH_NAME_MATCH,
+        0u64,
+        FIND_FIRST_EX_LARGE_FETCH
+    )
+    keep_u16(wpat)
+    if h == INVALID_HANDLE_VALUE {
+        let err = WinStorageIo.GetLastError()
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return .Ok(out)
+        }
+        return .Err("FindFirstFileExW failed for ${dir}: error ${err}")
+    }
+
+    let keep_going = true
+    while keep_going {
+        let attr = rd32_le(find_data.view_of(), WIN32_FIND_DATAW_ATTR_OFF)
+        let is_reparse = (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+        let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+        if !is_reparse && is_dir == want_dirs {
+            let name = utf16le_bytes_to_utf8(
+                find_data.view_of(),
+                WIN32_FIND_DATAW_NAME_OFF,
+                WIN32_FIND_DATAW_NAME_MAX_WCHARS
+            )
+            if !name.is_empty() && name != "." && name != ".." {
+                out.push(name)
+            }
+        }
+        let next_ok = WinStorageIo.FindNextFileW(
+            h,
+            mut find_data.items.slice_mut(0u64, WIN32_FIND_DATAW_SIZE)
+        )
+        if next_ok == 0i32 {
+            keep_going = false
+        }
+    }
+
+    let _ = WinStorageIo.FindClose(h)
+    .Ok(out)
+}
+
+pub fn create_snapshot(
+    vault_root: str,
+    backup_root: str,
+    snapshot_id: str,
+    created_ts: u64
+) -> Result<BackupResult, str> needs { WinStorageIo, WinBCrypt, std.sys.Random } {
+    if !is_safe_note_name(snapshot_id) {
+        return .Err("unsafe snapshot_id: ${snapshot_id}")
+    }
+
+    let objects_dir = "${backup_root}\\objects"
+    let snap_dir = "${backup_root}\\snapshots\\${snapshot_id}"
+    ensure_dir_all(objects_dir)?
+    ensure_dir_all(snap_dir)?
+
+    let files = list_entries(vault_root, false)?
+    sort_strings(mut files)
+
+    let seen = new_secure_set()?
+    let entries = Vec.with_capacity<BackupFileEntry>(files.len())
+    let files_backed_up: u64 = 0u64
+    let objects_written: u64 = 0u64
+    let objects_deduped: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < files.len() {
+        let name = files[i].clone()
+        let src_path = "${vault_root}\\${name}"
+        let data = read_file_all(src_path)?
+        let hash = sha256_hex(data.view_of())?
+        let obj_path = "${objects_dir}\\${hash}"
+
+        if seen.contains_str(hash) || file_exists(obj_path) {
+            seen.insert(hash.clone(), true)
+            objects_deduped += 1u64
+        } else {
+            atomic_write_file(obj_path, data.view_of())?
+            seen.insert(hash.clone(), true)
+            objects_written += 1u64
+        }
+
+        entries.push(BackupFileEntry {
+            name: name,
+            sha256: hash,
+            size: data.len(),
+        })
+        files_backed_up += 1u64
+        i += 1u64
+    }
+
+    let manifest = BackupManifest {
+        snapshot_id: snapshot_id.clone(),
+        created_ts: created_ts,
+        files: entries,
+    }
+    let manifest_json = std.json.encode(manifest)
+    let manifest_path = "${snap_dir}\\manifest.json"
+    atomic_write_text(manifest_path, manifest_json)?
+
+    .Ok(BackupResult {
+        files_backed_up: files_backed_up,
+        objects_written: objects_written,
+        objects_deduped: objects_deduped,
+    })
+}
+
+pub fn restore_snapshot(
+    backup_root: str,
+    snapshot_id: str,
+    target_dir: str
+) -> Result<u64, str> needs { WinStorageIo, WinBCrypt, std.sys.Random } {
+    if !is_safe_note_name(snapshot_id) {
+        return .Err("unsafe snapshot_id: ${snapshot_id}")
+    }
+
+    let manifest_path = "${backup_root}\\snapshots\\${snapshot_id}\\manifest.json"
+    let raw_manifest = read_file_all(manifest_path)?
+    let manifest_text = bytes_to_utf8_str(raw_manifest)?
+    let manifest = decode_manifest(manifest_text)?
+
+    ensure_dir_all(target_dir)?
+
+    let seen_names = new_secure_set()?
+    let objects_dir = "${backup_root}\\objects"
+    let restored: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < manifest.files.len() {
+        let entry = manifest.files[i]
+        if !is_safe_note_name(entry.name) {
+            return .Err("unsafe file name in manifest: ${entry.name}")
+        }
+        if !is_safe_note_name(entry.sha256) {
+            return .Err("unsafe sha256 in manifest: ${entry.sha256}")
+        }
+        if seen_names.contains_str(entry.name) {
+            return .Err("duplicate file name in manifest: ${entry.name}")
+        }
+        seen_names.insert(entry.name.clone(), true)
+
+        let obj_path = "${objects_dir}\\${entry.sha256}"
+        let data = read_file_all(obj_path)?
+        let actual_hash = sha256_hex(data.view_of())?
+        if actual_hash != entry.sha256 {
+            return .Err("object checksum mismatch for ${entry.name}: expected ${entry.sha256}, got ${actual_hash}")
+        }
+
+        let dst_path = "${target_dir}\\${entry.name}"
+        atomic_write_file(dst_path, data.view_of())?
+        restored += 1u64
+        i += 1u64
+    }
+
+    .Ok(restored)
+}
+
+pub fn prune_snapshots(
+    backup_root: str,
+    keep_last: u64
+) -> Result<PruneResult, str> needs { WinStorageIo, std.sys.Random } {
+    let snaps_root = "${backup_root}\\snapshots"
+    let objects_dir = "${backup_root}\\objects"
+
+    let snaps = list_entries(snaps_root, true)?
+    sort_strings(mut snaps)
+
+    let total = snaps.len()
+    let to_remove: u64 = if total > keep_last { total - keep_last } else { 0u64 }
+    let snapshots_removed: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < to_remove {
+        let snap_id = snaps[i].clone()
+        let snap_dir = "${snaps_root}\\${snap_id}"
+        let manifest_path = "${snap_dir}\\manifest.json"
+        if file_exists(manifest_path) {
+            let _ = delete_file(manifest_path)
+        }
+        if remove_dir(snap_dir) {
+            snapshots_removed += 1u64
+        }
+        i += 1u64
+    }
+
+    let live = new_secure_set()?
+    let k = to_remove
+    while k < total {
+        let snap_id = snaps[k].clone()
+        let manifest_path = "${snaps_root}\\${snap_id}\\manifest.json"
+        if file_exists(manifest_path) {
+            let raw_manifest = read_file_all(manifest_path)?
+            let manifest_text = bytes_to_utf8_str(raw_manifest)?
+            let manifest = decode_manifest(manifest_text)?
+            let j: u64 = 0u64
+            while j < manifest.files.len() {
+                live.insert(manifest.files[j].sha256.clone(), true)
+                j += 1u64
+            }
+        }
+        k += 1u64
+    }
+
+    let objects = list_entries(objects_dir, false)?
+    let objects_removed: u64 = 0u64
+    let m: u64 = 0u64
+    while m < objects.len() {
+        let obj_name = objects[m].clone()
+        if !live.contains_str(obj_name) {
+            let obj_path = "${objects_dir}\\${obj_name}"
+            if delete_file(obj_path) {
+                objects_removed += 1u64
+            }
+        }
+        m += 1u64
+    }
+
+    .Ok(PruneResult {
+        snapshots_removed: snapshots_removed,
+        objects_removed: objects_removed,
+    })
+}
+
+pub fn conflict_copy_name(filename: str, timestamp_tag: str) -> str {
+    if filename.ends_with(".vitae") {
+        let stem = filename[0..(filename.len() - 6u64)]
+        return "${stem}.conflict-${timestamp_tag}.vitae"
+    }
+    "${filename}.conflict-${timestamp_tag}.vitae"
+}
+
+pub fn write_conflict_copy(
+    dir: str,
+    filename: str,
+    timestamp_tag: str,
+    data: [u8]
+) -> Result<str, str> needs { WinStorageIo, WinBCrypt } {
+    if !is_safe_note_name(filename) {
+        return .Err("unsafe filename: ${filename}")
+    }
+    if !is_safe_note_name(timestamp_tag) {
+        return .Err("unsafe timestamp_tag: ${timestamp_tag}")
+    }
+    ensure_dir_all(dir)?
+    let cname = conflict_copy_name(filename, timestamp_tag)
+    let full_path = "${dir}\\${cname}"
+    atomic_write_file(full_path, data)?
+    .Ok(full_path)
+}

@@ -1,0 +1,286 @@
+namespace blood_win_storage
+
+pub const FO_DELETE: u32           = 3u32
+pub const FOF_SILENT: u16          = 0x0004u16
+pub const FOF_NOCONFIRMATION: u16  = 0x0010u16
+pub const FOF_ALLOWUNDO: u16       = 0x0040u16
+pub const FOF_NOERRORUI: u16       = 0x0400u16
+
+@repr(C)
+@derive(Copy)
+pub struct SHFILEOPSTRUCTW {
+    pub hwnd: u64,
+    pub wFunc: u32,
+    pub pFrom: u64,
+    pub pTo: u64,
+    pub fFlags: u16,
+    pub fAnyOperationsAborted: i32,
+    pub hNameMappings: u64,
+    pub lpszProgressTitle: u64,
+}
+
+pub extern service VaultShellWin {
+    fn SHFileOperationW(mut op: SHFILEOPSTRUCTW) -> i32 = "SHFileOperationW";
+    fn ptr_of_u16(@ptr buf: [u16], val: i32, count: u64) -> u64 = "memset";
+}
+
+pub struct VaultConfig {
+    pub root_dir: str,
+}
+
+pub struct VaultNoteEntry {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+}
+
+pub fn default_vault_root() -> Result<str, str> needs { WinStorageIo } {
+    match get_env_var("LOCALAPPDATA") {
+        .Some(base) => .Ok("${base}\\BloodNotes\\notes"),
+        .None => .Err("LOCALAPPDATA environment variable is not set"),
+    }
+}
+
+pub fn new_vault(root_dir: str) -> Result<VaultConfig, str> needs { WinStorageIo } {
+    match ensure_dir_all(root_dir) {
+        .Ok(_) => .Ok(VaultConfig { root_dir: root_dir.clone() }),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn uuid_hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+pub fn generate_uuid_v4() -> Result<str, str> needs { WinBCrypt } {
+    let b = match random_bytes(16u64) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    b[6] = (b[6] & 0x0Fu8) | 0x40u8
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let byte = b[i]
+        out.push_byte(uuid_hex_nibble((byte >> 4) & 0x0Fu8))
+        out.push_byte(uuid_hex_nibble(byte & 0x0Fu8))
+        i += 1u64
+    }
+    try {
+        Result.Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Result.Err("failed to encode UUID v4 as UTF-8")
+    }
+}
+
+priv fn normalize_slashes_from(path: str, start: u64) -> str {
+    let raw = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.with_capacity(raw.len() - start)
+    let i = start
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == 47u8 {
+            out.push_byte(92u8)
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+pub fn to_long_path(path: str) -> str {
+    if path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") {
+        return path.clone()
+    }
+    if path.starts_with("\\\\") {
+        let rest = normalize_slashes_from(path, 2u64)
+        return "\\\\?\\UNC\\${rest}"
+    }
+    let raw = std.bytes.of_str(path)
+    if raw.len() >= 3u64 {
+        let c0 = raw[0]
+        let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+        if is_alpha && raw[1] == 58u8 && (raw[2] == 92u8 || raw[2] == 47u8) {
+            let norm = normalize_slashes_from(path, 0u64)
+            return "\\\\?\\${norm}"
+        }
+    }
+    path.clone()
+}
+
+pub fn is_safe_note_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let raw = std.bytes.of_str(name)
+    let n = raw.len()
+    let last = raw[n - 1u64]
+    if last == 46u8 || last == 32u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 32u8
+            || b == 47u8
+            || b == 92u8
+            || b == 58u8
+            || b == 42u8
+            || b == 63u8
+            || b == 34u8
+            || b == 60u8
+            || b == 62u8
+            || b == 124u8
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_reparse_point_path(path: str) -> bool needs { WinStorageIo } {
+    let attr = path_attributes(path)
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+}
+
+pub fn vault_create_note(vault: VaultConfig, filename: str, initial_data: [u8]) -> Result<str, str> needs { WinStorageIo, WinBCrypt } {
+    if !is_safe_note_name(filename) {
+        return .Err("unsafe note filename: ${filename}")
+    }
+    if is_reparse_point_path(vault.root_dir) {
+        return .Err("vault root is a reparse point")
+    }
+    let full_path = "${vault.root_dir}\\${filename}"
+    if is_reparse_point_path(full_path) {
+        return .Err("target note path is a reparse point")
+    }
+    match atomic_write_file(full_path, initial_data) {
+        .Ok(_) => .Ok(full_path),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn vault_list_notes(vault: VaultConfig) -> Result<Vec<VaultNoteEntry>, str> needs { WinStorageIo } {
+    if is_reparse_point_path(vault.root_dir) {
+        return .Err("vault root is a reparse point")
+    }
+    let pattern = utf8_to_utf16_z("${vault.root_dir}\\*")
+    let find_data = Vec.filled<u8>(WIN32_FIND_DATAW_SIZE, 0u8)
+    let h = WinStorageIo.FindFirstFileExW(
+        pattern.view_of(),
+        FIND_EX_INFO_BASIC,
+        mut find_data.items.slice_mut(0u64, WIN32_FIND_DATAW_SIZE),
+        FIND_EX_SEARCH_NAME_MATCH,
+        0u64,
+        FIND_FIRST_EX_LARGE_FETCH
+    )
+    keep_u16(pattern)
+
+    let entries = Vec.new<VaultNoteEntry>()
+    if h == INVALID_HANDLE_VALUE {
+        let err = WinStorageIo.GetLastError()
+        keep_u8(find_data)
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES {
+            return .Ok(entries)
+        }
+        return .Err("FindFirstFileExW failed (win32 error ${err})")
+    }
+
+    while true {
+        let attr = rd32_le(find_data.view_of(), WIN32_FIND_DATAW_ATTR_OFF)
+        let name = utf16le_bytes_to_utf8(find_data.view_of(), WIN32_FIND_DATAW_NAME_OFF, WIN32_FIND_DATAW_NAME_MAX_WCHARS)
+        if name != "." && name != ".." && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0u32 {
+            let is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+            let entry_path = "${vault.root_dir}\\${name}"
+            entries.push(VaultNoteEntry {
+                name: name,
+                path: entry_path,
+                is_dir: is_dir,
+            })
+        }
+        if WinStorageIo.FindNextFileW(h, mut find_data.items.slice_mut(0u64, WIN32_FIND_DATAW_SIZE)) == 0i32 {
+            break
+        }
+    }
+
+    let _ = WinStorageIo.FindClose(h)
+    keep_u8(find_data)
+    .Ok(entries)
+}
+
+pub fn vault_rename_note(vault: VaultConfig, old_name: str, new_name: str) -> Result<str, str> needs { WinStorageIo } {
+    if !is_safe_note_name(old_name) {
+        return .Err("unsafe source note filename: ${old_name}")
+    }
+    if !is_safe_note_name(new_name) {
+        return .Err("unsafe destination note filename: ${new_name}")
+    }
+    if is_reparse_point_path(vault.root_dir) {
+        return .Err("vault root is a reparse point")
+    }
+    let old_path = "${vault.root_dir}\\${old_name}"
+    let new_path = "${vault.root_dir}\\${new_name}"
+    if is_reparse_point_path(old_path) {
+        return .Err("source note path is a reparse point")
+    }
+    if is_reparse_point_path(new_path) {
+        return .Err("destination note path is a reparse point")
+    }
+
+    let w_old = utf8_to_utf16_z(old_path)
+    let w_new = utf8_to_utf16_z(new_path)
+    let ok = WinStorageIo.MoveFileExW(w_old.view_of(), w_new.view_of(), MOVEFILE_WRITE_THROUGH) != 0i32
+    keep_u16(w_old)
+    keep_u16(w_new)
+    if !ok {
+        let err = WinStorageIo.GetLastError()
+        return .Err("vault_rename_note failed (win32 error ${err})")
+    }
+    .Ok(new_path)
+}
+
+pub fn vault_delete_note_to_recycle_bin(vault: VaultConfig, filename: str) -> Result<(), str> needs { WinStorageIo, VaultShellWin } {
+    if !is_safe_note_name(filename) {
+        return .Err("unsafe note filename: ${filename}")
+    }
+    if is_reparse_point_path(vault.root_dir) {
+        return .Err("vault root is a reparse point")
+    }
+    let full_path = "${vault.root_dir}\\${filename}"
+    if is_reparse_point_path(full_path) {
+        return .Err("target note path is a reparse point")
+    }
+
+    let w_from = utf8_to_utf16_z(full_path)
+    w_from.push(0u16)
+    let p_from = VaultShellWin.ptr_of_u16(w_from.view_of(), 0i32, 0u64)
+
+    let op = SHFILEOPSTRUCTW {
+        hwnd: 0u64,
+        wFunc: FO_DELETE,
+        pFrom: p_from,
+        pTo: 0u64,
+        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        fAnyOperationsAborted: 0i32,
+        hNameMappings: 0u64,
+        lpszProgressTitle: 0u64,
+    }
+    let rc = VaultShellWin.SHFileOperationW(mut op)
+    keep_u16(w_from)
+
+    if rc != 0i32 || op.fAnyOperationsAborted != 0i32 {
+        return .Err("SHFileOperationW recycle delete failed: ${rc}")
+    }
+    .Ok(())
+}

@@ -1,0 +1,98 @@
+namespace blood_win_storage
+
+priv fn hex_nibble_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn bytes_to_hex_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        out.push_byte(hex_nibble_lower((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble_lower(b & 0x0Fu8))
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "0000000000000000"
+    }
+}
+
+pub fn atomic_write_file(target_path: str, data: [u8]) -> Result<(), str> needs { WinStorageIo, WinBCrypt } {
+    let rand_bytes = match random_bytes(8u64) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let rand_hex = bytes_to_hex_lower(rand_bytes.view_of())
+    let temp_path = "${target_path}.tmp.${rand_hex}"
+
+    let h = open_write_create(temp_path)
+    if h == INVALID_HANDLE_VALUE {
+        return .Err("failed to create temp file: ${temp_path}")
+    }
+
+    if !write_all(h, data) {
+        close_file(h)
+        let _ = delete_file(temp_path)
+        return .Err("failed to write temp file: ${temp_path}")
+    }
+
+    if !flush_file(h) {
+        close_file(h)
+        let _ = delete_file(temp_path)
+        return .Err("failed to flush temp file: ${temp_path}")
+    }
+
+    close_file(h)
+
+    let wt = utf8_to_utf16_z(target_path)
+    let wr = utf8_to_utf16_z(temp_path)
+
+    let max_attempts: u32 = 8u32
+    let attempt: u32 = 0u32
+    let last_err: u32 = 0u32
+
+    while attempt < max_attempts {
+        let ok = if file_exists(target_path) {
+            WinStorageIo.ReplaceFileW(
+                wt.view_of(),
+                wr.view_of(),
+                0u64,
+                REPLACEFILE_WRITE_THROUGH,
+                0u64,
+                0u64
+            ) != 0i32
+        } else {
+            WinStorageIo.MoveFileExW(
+                wr.view_of(),
+                wt.view_of(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+            ) != 0i32
+        }
+
+        if ok {
+            keep_u16(wt)
+            keep_u16(wr)
+            return .Ok(())
+        }
+
+        last_err = WinStorageIo.GetLastError()
+        if last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED {
+            WinStorageIo.Sleep(15u32 * (attempt + 1u32))
+            attempt += 1u32
+        } else {
+            break
+        }
+    }
+
+    keep_u16(wt)
+    keep_u16(wr)
+    let _ = delete_file(temp_path)
+    .Err("atomic_write_file failed for ${target_path} (win32 error ${last_err})")
+}
+
+pub fn atomic_write_text(target_path: str, text: str) -> Result<(), str> needs { WinStorageIo, WinBCrypt } {
+    atomic_write_file(target_path, std.bytes.of_str(text))
+}

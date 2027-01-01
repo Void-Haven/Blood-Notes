@@ -1,0 +1,193 @@
+namespace blood_win_storage
+
+// Frame layout (little-endian):
+//   [magic: u32 = 0x4C415756 ("VWAL")]
+//   [seq:   u64]
+//   [len:   u32]
+//   [payload: len bytes]
+//   [crc32: u32]  (IEEE CRC32 over magic || seq || len || payload)
+pub const WAL_MAGIC: u32 = 0x4C415756u32
+pub const WAL_HEADER_BYTES: u64 = 16u64
+pub const WAL_TRAILER_BYTES: u64 = 4u64
+pub const WAL_FRAME_OVERHEAD: u64 = 20u64
+pub const MAX_WAL_FRAME_PAYLOAD: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct WalFrame {
+    pub seq: u64
+    pub payload: Vec<u8>
+}
+
+@derive(Copy)
+pub struct WalAppendResult {
+    pub seq: u64
+    pub bytes_written: u64
+    pub latency_us: u64
+}
+
+pub struct WalReplayResult {
+    pub frames: Vec<WalFrame>
+    pub valid_end_offset: u64
+    pub discarded_tail_bytes: u64
+    pub file_size: u64
+    pub had_torn_tail: bool
+}
+
+pub fn encode_wal_frame(seq: u64, payload: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(WAL_FRAME_OVERHEAD + payload.len())
+    body.push_u32_le(WAL_MAGIC)
+    body.push_u64_le(seq)
+    body.push_u32_le(payload.len().to_u32())
+    body.push_bytes(payload)
+    let crc = std.hash.crc32(body.view_of())
+    body.push_u32_le(crc)
+    body.into_vec()
+}
+
+pub fn open_wal_append(path: str) -> u64 needs { WinStorageIo } {
+    let h = open_rw_always(path)
+    if h == INVALID_HANDLE_VALUE {
+        return INVALID_HANDLE_VALUE
+    }
+    let _ = seek_end(h)
+    h
+}
+
+pub fn append_wal_frame_buffered(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo } {
+    let freq = qpc_freq()
+    let t0 = qpc_now()
+    let frame = encode_wal_frame(seq, payload)
+    let n = frame.len()
+    if !write_all(h, frame.view_of()) {
+        return .Err("WAL WriteFile failed for seq=${seq}")
+    }
+    let t1 = qpc_now()
+    .Ok(WalAppendResult {
+        seq: seq,
+        bytes_written: n,
+        latency_us: elapsed_us(t0, t1, freq),
+    })
+}
+
+pub fn wal_checkpoint_flush(h: u64) -> Result<(), str> needs { WinStorageIo } {
+    if !flush_file(h) {
+        return .Err("WAL FlushFileBuffers failed")
+    }
+    .Ok(())
+}
+
+pub fn append_wal_frame(h: u64, seq: u64, payload: [u8]) -> Result<WalAppendResult, str> needs { WinStorageIo } {
+    let freq = qpc_freq()
+    let t0 = qpc_now()
+    let frame = encode_wal_frame(seq, payload)
+    let n = frame.len()
+    if !write_all(h, frame.view_of()) {
+        return .Err("WAL WriteFile failed for seq=${seq}")
+    }
+    if !flush_file(h) {
+        return .Err("WAL FlushFileBuffers failed for seq=${seq}")
+    }
+    let t1 = qpc_now()
+    .Ok(WalAppendResult {
+        seq: seq,
+        bytes_written: n,
+        latency_us: elapsed_us(t0, t1, freq),
+    })
+}
+
+pub fn replay_wal_file(path: str) -> Result<WalReplayResult, str> needs { WinStorageIo } {
+    let h = open_read(path)
+    if h == INVALID_HANDLE_VALUE {
+        return .Err("failed opening WAL file for replay: ${path}")
+    }
+    let total = file_size(h)
+    let frames = Vec.new<WalFrame>()
+    let off: u64 = 0u64
+    let torn = false
+
+    let hdr = Vec.filled<u8>(WAL_HEADER_BYTES, 0u8)
+    let crc_buf = Vec.filled<u8>(WAL_TRAILER_BYTES, 0u8)
+
+    while off < total {
+        let rem = total - off
+        if rem < WAL_FRAME_OVERHEAD {
+            torn = true
+            break
+        }
+        if !seek_abs(h, off) {
+            close_file(h)
+            return .Err("WAL seek failed at offset ${off}")
+        }
+        if !read_exact(h, mut hdr, WAL_HEADER_BYTES) {
+            torn = true
+            break
+        }
+        let hv = hdr.view_of()
+        let magic = rd32_le(hv, 0u64)
+        if magic != WAL_MAGIC {
+            torn = true
+            break
+        }
+        let seq = rd64_le(hv, 4u64)
+        let plen = rd32_le(hv, 12u64).to_u64()
+        if plen > MAX_WAL_FRAME_PAYLOAD {
+            torn = true
+            break
+        }
+        let frame_total = WAL_HEADER_BYTES + plen + WAL_TRAILER_BYTES
+        if frame_total > rem {
+            torn = true
+            break
+        }
+
+        let payload = Vec.filled<u8>(plen, 0u8)
+        if plen > 0u64 && !read_exact(h, mut payload, plen) {
+            torn = true
+            break
+        }
+        if !read_exact(h, mut crc_buf, WAL_TRAILER_BYTES) {
+            torn = true
+            break
+        }
+
+        // Verify CRC32 over header || payload
+        let check = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES + plen)
+        check.push_bytes(hv)
+        check.push_bytes(payload.view_of())
+        let expected_crc = std.hash.crc32(check.view_of())
+        let actual_crc = rd32_le(crc_buf.view_of(), 0u64)
+        if actual_crc != expected_crc {
+            torn = true
+            break
+        }
+
+        frames.push(WalFrame { seq: seq, payload: payload })
+        off += frame_total
+    }
+
+    close_file(h)
+    .Ok(WalReplayResult {
+        frames: frames,
+        valid_end_offset: off,
+        discarded_tail_bytes: total - off,
+        file_size: total,
+        had_torn_tail: torn,
+    })
+}
+
+pub fn truncate_wal_file(path: str, new_len: u64) -> Result<(), str> needs { WinStorageIo } {
+    let h = open_rw_always(path)
+    if h == INVALID_HANDLE_VALUE {
+        return .Err("failed opening WAL for truncate")
+    }
+    if !seek_abs(h, new_len) {
+        close_file(h)
+        return .Err("seek failed for WAL truncate")
+    }
+    if WinStorageIo.SetEndOfFile(h) == 0i32 {
+        close_file(h)
+        return .Err("SetEndOfFile failed for WAL truncate")
+    }
+    let _ = flush_file(h)
+    close_file(h)
+    .Ok(())
+}
