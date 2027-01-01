@@ -1,0 +1,153 @@
+/// Kokoro v1.0 114-token IPA vocabulary table and phoneme-to-token conversion.
+///
+/// Extracted from `g2p.blood` inside the same `blood_win_onnx` namespace.
+namespace blood_win_onnx
+
+/// Maximum number of phoneme tokens (excluding leading/trailing pad `0` tokens).
+pub const MAX_PHONEME_LENGTH: u64 = 510u64
+
+// ---------------------------------------------------------------------------
+// 1. Kokoro v1.0 114-token IPA vocabulary mapping
+// ---------------------------------------------------------------------------
+
+/// Map a Unicode scalar value from Kokoro's 114-token IPA vocabulary to its
+/// integer token ID (`1..=177`), or `.None` if not in the vocabulary.
+pub fn phoneme_to_token_id(ch: u32) -> Option<i64> {
+    match ch {
+        0x003Bu32 => .Some(1i64),   // ';'
+        0x003Au32 => .Some(2i64),   // ':'
+        0x002Cu32 => .Some(3i64),   // ','
+        0x002Eu32 => .Some(4i64),   // '.'
+        0x0021u32 => .Some(5i64),   // '!'
+        0x003Fu32 => .Some(6i64),   // '?'
+        0x2014u32 => .Some(9i64),   // '—'
+        0x2026u32 => .Some(10i64),  // '…'
+        0x0022u32 => .Some(11i64),  // '"'
+        0x0028u32 => .Some(12i64),  // '('
+        0x0029u32 => .Some(13i64),  // ')'
+        0x201Cu32 => .Some(14i64),  // '“'
+        0x201Du32 => .Some(15i64),  // '”'
+        0x0020u32 => .Some(16i64),  // ' '
+        0x0303u32 => .Some(17i64),  // '̃'
+        0x02A3u32 => .Some(18i64),  // 'ʣ'
+        0x02A5u32 => .Some(19i64),  // 'ʥ'
+        0x02A6u32 => .Some(20i64),  // 'ʦ'
+        0x02A8u32 => .Some(21i64),  // 'ʨ'
+        0x1D5Du32 => .Some(22i64),  // 'ᵝ'
+        0xAB67u32 => .Some(23i64),  // 'ꭧ'
+        0x0041u32 => .Some(24i64),  // 'A'
+        0x0049u32 => .Some(25i64),  // 'I'
+        0x004Fu32 => .Some(31i64),  // 'O'
+        0x0051u32 => .Some(33i64),  // 'Q'
+        0x0053u32 => .Some(35i64),  // 'S'
+        0x0054u32 => .Some(36i64),  // 'T'
+        0x0057u32 => .Some(39i64),  // 'W'
+        0x0059u32 => .Some(41i64),  // 'Y'
+        0x1D4Au32 => .Some(42i64),  // 'ᵊ'
+        0x0061u32 => .Some(43i64),  // 'a'
+        0x0062u32 => .Some(44i64),  // 'b'
+        0x0063u32 => .Some(45i64),  // 'c'
+        0x0064u32 => .Some(46i64),  // 'd'
+        0x0065u32 => .Some(47i64),  // 'e'
+        0x0066u32 => .Some(48i64),  // 'f'
+        0x0068u32 => .Some(50i64),  // 'h'
+        0x0069u32 => .Some(51i64),  // 'i'
+        0x006Au32 => .Some(52i64),  // 'j'
+        0x006Bu32 => .Some(53i64),  // 'k'
+        0x006Cu32 => .Some(54i64),  // 'l'
+        0x006Du32 => .Some(55i64),  // 'm'
+        0x006Eu32 => .Some(56i64),  // 'n'
+        0x006Fu32 => .Some(57i64),  // 'o'
+        0x0070u32 => .Some(58i64),  // 'p'
+        0x0071u32 => .Some(59i64),  // 'q'
+        0x0072u32 => .Some(60i64),  // 'r'
+        0x0073u32 => .Some(61i64),  // 's'
+        0x0074u32 => .Some(62i64),  // 't'
+        0x0075u32 => .Some(63i64),  // 'u'
+        0x0076u32 => .Some(64i64),  // 'v'
+        0x0077u32 => .Some(65i64),  // 'w'
+        0x0078u32 => .Some(66i64),  // 'x'
+        0x0079u32 => .Some(67i64),  // 'y'
+        0x007Au32 => .Some(68i64),  // 'z'
+        0x0251u32 => .Some(69i64),  // 'ɑ'
+        0x0250u32 => .Some(70i64),  // 'ɐ'
+        0x0252u32 => .Some(71i64),  // 'ɒ'
+        0x00E6u32 => .Some(72i64),  // 'æ'
+        0x03B2u32 => .Some(75i64),  // 'β'
+        0x0254u32 => .Some(76i64),  // 'ɔ'
+        0x0255u32 => .Some(77i64),  // 'ɕ'
+        0x00E7u32 => .Some(78i64),  // 'ç'
+        0x0256u32 => .Some(80i64),  // 'ɖ'
+        0x00F0u32 => .Some(81i64),  // 'ð'
+        0x02A4u32 => .Some(82i64),  // 'ʤ'
+        0x0259u32 => .Some(83i64),  // 'ə'
+        0x025Au32 => .Some(85i64),  // 'ɚ'
+        0x025Bu32 => .Some(86i64),  // 'ɛ'
+        0x025Cu32 => .Some(87i64),  // 'ɜ'
+        0x025Fu32 => .Some(90i64),  // 'ɟ'
+        0x0261u32 => .Some(92i64),  // 'ɡ'
+        0x0265u32 => .Some(99i64),  // 'ɥ'
+        0x0268u32 => .Some(101i64), // 'ɨ'
+        0x026Au32 => .Some(102i64), // 'ɪ'
+        0x029Du32 => .Some(103i64), // 'ʝ'
+        0x026Fu32 => .Some(110i64), // 'ɯ'
+        0x0270u32 => .Some(111i64), // 'ɰ'
+        0x014Bu32 => .Some(112i64), // 'ŋ'
+        0x0273u32 => .Some(113i64), // 'ɳ'
+        0x0272u32 => .Some(114i64), // 'ɲ'
+        0x0274u32 => .Some(115i64), // 'ɴ'
+        0x00F8u32 => .Some(116i64), // 'ø'
+        0x0278u32 => .Some(118i64), // 'ɸ'
+        0x03B8u32 => .Some(119i64), // 'θ'
+        0x0153u32 => .Some(120i64), // 'œ'
+        0x0279u32 => .Some(123i64), // 'ɹ'
+        0x027Eu32 => .Some(125i64), // 'ɾ'
+        0x027Bu32 => .Some(126i64), // 'ɻ'
+        0x0281u32 => .Some(128i64), // 'ʁ'
+        0x027Du32 => .Some(129i64), // 'ɽ'
+        0x0282u32 => .Some(130i64), // 'ʂ'
+        0x0283u32 => .Some(131i64), // 'ʃ'
+        0x0288u32 => .Some(132i64), // 'ʈ'
+        0x02A7u32 => .Some(133i64), // 'ʧ'
+        0x028Au32 => .Some(135i64), // 'ʊ'
+        0x028Bu32 => .Some(136i64), // 'ʋ'
+        0x028Cu32 => .Some(138i64), // 'ʌ'
+        0x0263u32 => .Some(139i64), // 'ɣ'
+        0x0264u32 => .Some(140i64), // 'ɤ'
+        0x03C7u32 => .Some(142i64), // 'χ'
+        0x028Eu32 => .Some(143i64), // 'ʎ'
+        0x0292u32 => .Some(147i64), // 'ʒ'
+        0x0294u32 => .Some(148i64), // 'ʔ'
+        0x02C8u32 => .Some(156i64), // 'ˈ'
+        0x02CCu32 => .Some(157i64), // 'ˌ'
+        0x02D0u32 => .Some(158i64), // 'ː'
+        0x02B0u32 => .Some(162i64), // 'ʰ'
+        0x02B2u32 => .Some(164i64), // 'ʲ'
+        0x2193u32 => .Some(169i64), // '↓'
+        0x2192u32 => .Some(171i64), // '→'
+        0x2197u32 => .Some(172i64), // '↗'
+        0x2198u32 => .Some(173i64), // '↘'
+        0x1D7Bu32 => .Some(177i64), // 'ᵻ'
+        _ => .None,
+    }
+}
+
+/// Convert a Kokoro IPA string into padded Kokoro v1.0 token IDs:
+/// `[0, ...phoneme_ids..., 0]`, truncating phoneme tokens to at most
+/// `MAX_PHONEME_LENGTH` (510, total length <= 512).
+pub fn ipa_to_tokens(ipa: str) -> Vec<i64> {
+    let tokens = Vec.with_capacity<i64>(MAX_PHONEME_LENGTH + 2u64)
+    tokens.push(0i64)
+    let count: u64 = 0u64
+    for cp in ipa.chars() {
+        if count >= MAX_PHONEME_LENGTH {
+            break
+        }
+        if phoneme_to_token_id(cp) is .Some(id) {
+            tokens.push(id)
+            count += 1u64
+        }
+    }
+    tokens.push(0i64)
+    tokens
+}

@@ -1,0 +1,319 @@
+namespace blood_win_media
+
+// ============================================================================
+// Live Win64 Media Bridge — Background Desktop Screen Recorder (Pure Blood 0.0.26)
+//
+// Hazard Guards:
+//   - Single-.exe safe: @export + @c_symbol (LiveMediaThreadSym) + CFn.raw().
+//   - Guard #7593: All pointers/handles validated defensively; no trap signaling.
+//   - Zero busy-polling: WaitForSingleObject on stop event.
+// ============================================================================
+
+@repr(C) @derive(Copy)
+pub struct LiveScreenRecCtx {
+    pub stop_event: u64,
+    pub thread_handle: u64,
+    pub path_ptr: u64,
+    pub max_w: i32,
+    pub max_h: i32,
+    pub fps: u32,
+    pub out_w: i32,
+    pub out_h: i32,
+    pub out_frames: u64,
+    pub out_dur_ms: u64,
+    pub first_frame_ptr: u64,
+    pub first_frame_len: u64,
+    pub write_ok: i32,
+}
+
+fn bwm_screen_rec_thread_inner(param: u64) -> u32 needs { LiveMediaComVtbl, LiveMediaWinApi, PlayerComVtbl, PlayerWinApi, CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    if param == 0u64 {
+        return 1u32
+    }
+    let cp = std.ffi.MutPtr.from_raw<LiveScreenRecCtx>(param)
+    let ctx = cp.read_at(0u64)
+    if ctx.stop_event == 0u64 || ctx.path_ptr == 0u64 {
+        return 1u32
+    }
+
+    let scr_w = LiveMediaWinApi.get_system_metrics(LM_SM_CXSCREEN)
+    let scr_h = LiveMediaWinApi.get_system_metrics(LM_SM_CYSCREEN)
+    let tw = if ctx.max_w > 0i32 && ctx.max_w < scr_w { ctx.max_w } else { scr_w }
+    let th = if ctx.max_h > 0i32 && ctx.max_h < scr_h { ctx.max_h } else { scr_h }
+    tw = tw & 0x7FFFFFFEi32
+    th = th & 0x7FFFFFFEi32
+    if tw < 64i32 { tw = 64i32 }
+    if th < 64i32 { th = 64i32 }
+
+    let fps = if ctx.fps == 0u32 { 15u32 } else { ctx.fps }
+    let frame_ms: u32 = if fps >= 1000u32 { 1u32 } else { 1000u32 / fps }
+    let dur_100ns: i64 = (10000000u64 / fps.to_u64()).to_i64()
+
+    // Copy path from UTF-8 heap buffer? We store UTF-16 directly in path_ptr!
+    let hr_co = PlayerWinApi.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+    let co_ok = hr_co >= 0i32
+    let hr_mf = CaptureWinApi.mf_startup(MF_VERSION, MFSTARTUP_LITE)
+    if hr_mf < 0i32 {
+        if co_ok { PlayerWinApi.co_uninitialize() }
+        return 2u32
+    }
+
+    let sw: u64 = 0u64
+    let hr_sw = LiveMediaWinApi.mf_create_sink_writer_from_url(ctx.path_ptr, 0u64, 0u64, mut sw)
+    if hr_sw < 0i32 || sw == 0u64 {
+        let _ = CaptureWinApi.mf_shutdown()
+        if co_ok { PlayerWinApi.co_uninitialize() }
+        return 3u32
+    }
+
+    let w = live_mp4_writer_empty()
+    w.sink_writer = sw
+    w.width = tw.to_u32()
+    w.height = th.to_u32()
+    w.fps = fps
+    w.mf_started = true
+    w.co_inited = co_ok
+
+    // Configure H.264 output
+    let mt_out: u64 = 0u64
+    if CaptureWinApi.mf_create_media_type(mut mt_out) >= 0i32 && mt_out != 0u64 {
+        let fp_sg = cap_vtbl_slot(mt_out, VTBL_IMFATTRIBUTES_SET_GUID)
+        let fp_s32 = cap_vtbl_slot(mt_out, VTBL_IMFATTRIBUTES_SET_UINT32)
+        let fp_s64 = cap_vtbl_slot(mt_out, VTBL_IMFATTRIBUTES_SET_UINT64)
+        if fp_sg != 0u64 {
+            let _ = CaptureComVtbl.mf_attr_set_guid(fp_sg, mt_out, cap_mf_mt_major_type(), cap_mf_media_type_video())
+            let _ = CaptureComVtbl.mf_attr_set_guid(fp_sg, mt_out, cap_mf_mt_subtype(), cap_mf_video_format_h264())
+        }
+        if fp_s32 != 0u64 {
+            let _ = CaptureComVtbl.mf_attr_set_u32(fp_s32, mt_out, lm_mf_mt_avg_bitrate(), 3000000u32)
+            let _ = CaptureComVtbl.mf_attr_set_u32(fp_s32, mt_out, lm_mf_mt_interlace_mode(), 2u32)
+        }
+        if fp_s64 != 0u64 {
+            let _ = CaptureComVtbl.mf_attr_set_u64(fp_s64, mt_out, cap_mf_mt_frame_size(), lm_pack_u32_pair(w.width, w.height))
+            let _ = CaptureComVtbl.mf_attr_set_u64(fp_s64, mt_out, cap_mf_mt_frame_rate(), lm_pack_u32_pair(fps, 1u32))
+            let _ = CaptureComVtbl.mf_attr_set_u64(fp_s64, mt_out, lm_mf_mt_pixel_aspect_ratio(), lm_pack_u32_pair(1u32, 1u32))
+        }
+        let sidx: u32 = 0u32
+        let fp_add = cap_vtbl_slot(sw, LM_VTBL_SINKWRITER_ADD_STREAM)
+        let hr_add = if fp_add != 0u64 { LiveMediaComVtbl.sink_add_stream(fp_add, sw, mt_out, mut sidx) } else { -1i32 }
+        let _ = cap_com_release(mt_out)
+        if hr_add >= 0i32 {
+            w.stream_index = sidx
+            let mt_in: u64 = 0u64
+            if CaptureWinApi.mf_create_media_type(mut mt_in) >= 0i32 && mt_in != 0u64 {
+                let fp_sg2 = cap_vtbl_slot(mt_in, VTBL_IMFATTRIBUTES_SET_GUID)
+                let fp_s322 = cap_vtbl_slot(mt_in, VTBL_IMFATTRIBUTES_SET_UINT32)
+                let fp_s642 = cap_vtbl_slot(mt_in, VTBL_IMFATTRIBUTES_SET_UINT64)
+                if fp_sg2 != 0u64 {
+                    let _ = CaptureComVtbl.mf_attr_set_guid(fp_sg2, mt_in, cap_mf_mt_major_type(), cap_mf_media_type_video())
+                    let _ = CaptureComVtbl.mf_attr_set_guid(fp_sg2, mt_in, cap_mf_mt_subtype(), mf_video_format_rgb32())
+                }
+                if fp_s322 != 0u64 {
+                    let _ = CaptureComVtbl.mf_attr_set_u32(fp_s322, mt_in, lm_mf_mt_interlace_mode(), 2u32)
+                    let _ = CaptureComVtbl.mf_attr_set_u32(fp_s322, mt_in, lm_mf_mt_default_stride(), w.width * 4u32)
+                }
+                if fp_s642 != 0u64 {
+                    let _ = CaptureComVtbl.mf_attr_set_u64(fp_s642, mt_in, cap_mf_mt_frame_size(), lm_pack_u32_pair(w.width, w.height))
+                    let _ = CaptureComVtbl.mf_attr_set_u64(fp_s642, mt_in, cap_mf_mt_frame_rate(), lm_pack_u32_pair(fps, 1u32))
+                    let _ = CaptureComVtbl.mf_attr_set_u64(fp_s642, mt_in, lm_mf_mt_pixel_aspect_ratio(), lm_pack_u32_pair(1u32, 1u32))
+                }
+                let fp_sit = cap_vtbl_slot(sw, LM_VTBL_SINKWRITER_SET_INPUT_TYPE)
+                let hr_sit = if fp_sit != 0u64 { LiveMediaComVtbl.sink_set_input_type(fp_sit, sw, sidx, mt_in, 0u64) } else { -1i32 }
+                let _ = cap_com_release(mt_in)
+                if hr_sit >= 0i32 {
+                    let fp_bw = cap_vtbl_slot(sw, LM_VTBL_SINKWRITER_BEGIN_WRITING)
+                    if fp_bw != 0u64 && LiveMediaComVtbl.sink_begin_writing(fp_bw, sw) >= 0i32 {
+                        w.ok = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !w.ok {
+        let _ = live_mp4_writer_finalize(mut w)
+        return 4u32
+    }
+
+    let hdc_scr = LiveMediaWinApi.get_dc(0u64)
+    let hdc_mem = LiveMediaWinApi.create_compatible_dc(hdc_scr)
+    let bmi = LmBitmapInfo {
+        bmi_header: LmBitmapInfoHeader {
+            bi_size: 40u32,
+            bi_width: tw,
+            bi_height: -th, // top-down DIB
+            bi_planes: 1u16,
+            bi_bit_count: 32u16,
+            bi_compression: LM_BI_RGB,
+            bi_size_image: 0u32,
+            bi_x_pels_per_meter: 0i32,
+            bi_y_pels_per_meter: 0i32,
+            bi_clr_used: 0u32,
+            bi_clr_important: 0u32,
+        },
+        bmi_colors: 0u32,
+    }
+    let heap = CaptureWinApi.get_process_heap()
+    let bmi_ptr = if heap != 0u64 { CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 44u64) } else { 0u64 }
+    let dib_bits: u64 = 0u64
+    let hbmp: u64 = 0u64
+    let old_obj: u64 = 0u64
+    if bmi_ptr != 0u64 && hdc_mem != 0u64 {
+        std.ffi.MutPtr.from_raw<LmBitmapInfo>(bmi_ptr).write_at(0u64, bmi)
+        hbmp = LiveMediaWinApi.create_dib_section(hdc_mem, bmi_ptr, LM_DIB_RGB_COLORS, mut dib_bits, 0u64, 0u32)
+        if hbmp != 0u64 {
+            old_obj = LiveMediaWinApi.select_object(hdc_mem, hbmp)
+        }
+    }
+    let frame_bytes = w.width.to_u64() * w.height.to_u64() * 4u64
+    let t0 = lm_qpc_ms()
+    let frames: u64 = 0u64
+
+    if dib_bits != 0u64 && hbmp != 0u64 {
+        loop {
+            let _ = LiveMediaWinApi.bit_blt(hdc_mem, 0i32, 0i32, tw, th, hdc_scr, 0i32, 0i32, LM_SRCCOPY)
+            if frames == 0u64 && heap != 0u64 {
+                let first_buf = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, frame_bytes)
+                if first_buf != 0u64 {
+                    lm_copy_bytes(first_buf, dib_bits, frame_bytes)
+                    let c = cp.read_at(0u64)
+                    c.first_frame_ptr = first_buf
+                    c.first_frame_len = frame_bytes
+                    c.out_w = tw
+                    c.out_h = th
+                    cp.write_at(0u64, c)
+                }
+            }
+            let pts = (frames.to_i64()) * dur_100ns
+            if live_mp4_writer_write_bgra_ptr(mut w, dib_bits, frame_bytes, pts, dur_100ns) {
+                frames += 1u64
+            }
+            let wr = LiveMediaWinApi.wait_for_single_object(ctx.stop_event, frame_ms)
+            if wr == LM_WAIT_OBJECT_0 {
+                break
+            }
+        }
+    }
+
+    if old_obj != 0u64 && hdc_mem != 0u64 { let _ = LiveMediaWinApi.select_object(hdc_mem, old_obj) }
+    if hbmp != 0u64 { let _ = LiveMediaWinApi.delete_object(hbmp) }
+    if bmi_ptr != 0u64 { lm_free_heap(bmi_ptr) }
+    if hdc_mem != 0u64 { let _ = LiveMediaWinApi.delete_dc(hdc_mem) }
+    if hdc_scr != 0u64 { let _ = LiveMediaWinApi.release_dc(0u64, hdc_scr) }
+
+    let fin_ok = live_mp4_writer_finalize(mut w)
+    let elapsed = lm_qpc_ms() - t0
+    let c_end = cp.read_at(0u64)
+    c_end.out_w = tw
+    c_end.out_h = th
+    c_end.out_frames = frames
+    c_end.out_dur_ms = elapsed
+    c_end.write_ok = if fin_ok && frames > 0u64 { 1i32 } else { 0i32 }
+    cp.write_at(0u64, c_end)
+    0u32
+}
+
+@export("bwm_screen_rec_thread")
+pub fn bwm_screen_rec_thread(param: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { LiveMediaComVtbl, LiveMediaWinApi, PlayerComVtbl, PlayerWinApi, CaptureComVtbl, CaptureWinApi } {
+            bwm_screen_rec_thread_inner(param)
+        }
+    }
+}
+
+pub fn live_screen_rec_start(
+    path_utf8: str,
+    max_w: i32,
+    max_h: i32,
+    fps: u32
+) -> u64 needs { LiveMediaWinApi, LiveMediaThreadSym, CaptureWinApi, std.Unsafe } {
+    let heap = CaptureWinApi.get_process_heap()
+    if heap == 0u64 {
+        return 0u64
+    }
+    let path_w = lm_utf8_to_utf16_heap(path_utf8)
+    if path_w == 0u64 {
+        return 0u64
+    }
+    let ev = CaptureWinApi.create_event_w(0u64, 0i32, 0i32, 0u64)
+    if ev == 0u64 {
+        lm_free_heap(path_w)
+        return 0u64
+    }
+    let ptr = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 128u64)
+    if ptr == 0u64 {
+        let _ = CaptureWinApi.close_handle(ev)
+        lm_free_heap(path_w)
+        return 0u64
+    }
+    let ctx = LiveScreenRecCtx {
+        stop_event: ev,
+        thread_handle: 0u64,
+        path_ptr: path_w,
+        max_w: max_w,
+        max_h: max_h,
+        fps: fps,
+        out_w: 0i32,
+        out_h: 0i32,
+        out_frames: 0u64,
+        out_dur_ms: 0u64,
+        first_frame_ptr: 0u64,
+        first_frame_len: 0u64,
+        write_ok: 0i32,
+    }
+    let cp = std.ffi.MutPtr.from_raw<LiveScreenRecCtx>(ptr)
+    cp.write_at(0u64, ctx)
+
+    let tid: u32 = 0u32
+    let th = LiveMediaWinApi.create_thread(0u64, 0u64, LiveMediaThreadSym.screen_rec_thread_sym().raw(), ptr, 0u32, mut tid)
+    if th == 0u64 {
+        let _ = CaptureWinApi.close_handle(ev)
+        lm_free_heap(path_w)
+        lm_free_heap(ptr)
+        return 0u64
+    }
+    let c2 = cp.read_at(0u64)
+    c2.thread_handle = th
+    cp.write_at(0u64, c2)
+    ptr
+}
+
+pub fn live_screen_rec_stop(
+    ctx_ptr: u64,
+    mut out_thumb_bgra: Vec<u8>,
+    mut out_w: i32,
+    mut out_h: i32,
+    mut out_dur_ms: u64,
+    mut out_frames: u64
+) -> bool needs { LiveMediaWinApi, CaptureWinApi, std.Unsafe } {
+    if ctx_ptr == 0u64 {
+        return false
+    }
+    let cp = std.ffi.MutPtr.from_raw<LiveScreenRecCtx>(ctx_ptr)
+    let c = cp.read_at(0u64)
+    if c.stop_event != 0u64 {
+        let _ = LiveMediaWinApi.set_event(c.stop_event)
+    }
+    if c.thread_handle != 0u64 {
+        let _ = LiveMediaWinApi.wait_for_single_object(c.thread_handle, 10000u32)
+        let _ = CaptureWinApi.close_handle(c.thread_handle)
+    }
+    let c_done = cp.read_at(0u64)
+    out_w = c_done.out_w
+    out_h = c_done.out_h
+    out_dur_ms = c_done.out_dur_ms
+    out_frames = c_done.out_frames
+    if c_done.first_frame_ptr != 0u64 && c_done.first_frame_len > 0u64 {
+        let sp = std.ffi.Ptr.from_raw<u8>(c_done.first_frame_ptr)
+        out_thumb_bgra.clear()
+        for i in 0u64..c_done.first_frame_len {
+            out_thumb_bgra.push(sp.read_at(i))
+        }
+        lm_free_heap(c_done.first_frame_ptr)
+    }
+    if c_done.stop_event != 0u64 { let _ = CaptureWinApi.close_handle(c_done.stop_event) }
+    if c_done.path_ptr != 0u64 { lm_free_heap(c_done.path_ptr) }
+    lm_free_heap(ctx_ptr)
+    c_done.write_ok != 0i32
+}
