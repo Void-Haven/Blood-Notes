@@ -1,0 +1,324 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Rich World-Space Ink Palette Tests (#68 Wave A — Pure Blood 0.0.26)
+// ============================================================================
+
+priv fn ink_pal_test_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn ink_pal_test_approx(a: f64, b: f64, eps: f64) -> bool {
+    ink_pal_test_abs(a - b) <= eps
+}
+
+test "ink_palette_swatches_8_distinct_and_safe_clamp" {
+    let swatches = ink_palette_swatches()
+    assert(swatches.len() == 8u64)
+
+    // Verify exact 0x00BBGGRR values for all 8 swatches
+    assert(swatches[0u64].hex == "#22D3EE")
+    assert(swatches[0u64].colorref == 0x00EED322u32)
+    assert(swatches[1u64].hex == "#F5C542")
+    assert(swatches[1u64].colorref == 0x0042C5F5u32)
+    assert(swatches[2u64].hex == "#F23B4E")
+    assert(swatches[2u64].colorref == 0x004E3BF2u32)
+    assert(swatches[3u64].hex == "#10B981")
+    assert(swatches[3u64].colorref == 0x0081B910u32)
+    assert(swatches[4u64].hex == "#A855F7")
+    assert(swatches[4u64].colorref == 0x00F755A8u32)
+    assert(swatches[5u64].hex == "#F97316")
+    assert(swatches[5u64].colorref == 0x001673F9u32)
+    assert(swatches[6u64].hex == "#F8FAFC")
+    assert(swatches[6u64].colorref == 0x00FCFAF8u32)
+    assert(swatches[7u64].hex == "#111827")
+    assert(swatches[7u64].colorref == 0x00271811u32)
+
+    // All hex and colorref values are distinct, and highlighter differs from solid Charcoal
+    for i in 0u64..8u64 {
+        assert(swatches[i].index == i.to_u32())
+        assert(swatches[i].colorref != swatches[i].highlighter_colorref)
+        for j in (i + 1u64)..8u64 {
+            assert(swatches[i].hex != swatches[j].hex)
+            assert(swatches[i].colorref != swatches[j].colorref)
+            assert(swatches[i].highlighter_colorref != swatches[j].highlighter_colorref)
+        }
+    }
+
+    // Charcoal highlighter must be a soft muted tint, not solid dark charcoal
+    assert(swatches[7u64].highlighter_colorref != 0x00271811u32)
+
+    // Safe default to Cyan when out of range
+    let fallback = ink_swatch_by_index(99u32)
+    assert(fallback.index == 0u32)
+    assert(fallback.hex == "#22D3EE")
+    assert(fallback.colorref == 0x00EED322u32)
+}
+
+test "ink_brush_presets_and_highlighter_widening" {
+    assert(ink_brush_width_px(InkBrushPreset.Thin) == 2.0)
+    assert(ink_brush_width_px(InkBrushPreset.Medium) == 4.0)
+    assert(ink_brush_width_px(InkBrushPreset.Thick) == 8.0)
+    assert(ink_brush_width_px(InkBrushPreset.Marker) == 16.0)
+
+    let state = world_ink_state_new()
+    assert(state.active_color_index == 0u32)
+    assert(state.next_id == 1u64)
+
+    let pen_s = world_ink_begin_stroke(state, 10.0, 20.0)
+    assert(!pen_s.is_highlighter)
+    assert(pen_s.width_world == 4.0)
+    assert(pen_s.colorref == 0x00EED322u32)
+    assert(pen_s.points.len() == 1u64)
+
+    state.active_tool = InkToolKind.Highlighter
+    state.active_brush = InkBrushPreset.Thick
+    state.active_color_index = 1u32
+    let hi_s = world_ink_begin_stroke(state, 30.0, 40.0)
+    assert(hi_s.is_highlighter)
+    assert(hi_s.width_world == 20.0)
+    assert(hi_s.colorref == ink_swatch_by_index(1u32).highlighter_colorref)
+    assert(hi_s.colorref != ink_swatch_by_index(1u32).colorref)
+    assert(hi_s.points.len() == 1u64)
+}
+
+test "ink_pen_dedup_shapes_commit_and_degenerate_reject" {
+    let state = world_ink_state_new()
+    let undo = world_ink_undo_stack_new()
+
+    // Pen dedup: points closer than 1.0 world unit are skipped
+    let pen = world_ink_begin_stroke(state, 10.0, 10.0)
+    world_ink_extend_stroke(mut pen, 10.4, 10.3)
+    assert(pen.points.len() == 1u64)
+    world_ink_extend_stroke(mut pen, 15.0, 10.0)
+    assert(pen.points.len() == 2u64)
+    world_ink_extend_stroke(mut pen, 25.0, 20.0)
+    assert(pen.points.len() == 3u64)
+    assert(world_ink_commit_stroke(mut state, mut undo, pen))
+    assert(state.strokes.len() == 1u64)
+    assert(state.strokes[0u64].id == 1u64)
+    assert(state.next_id == 2u64)
+
+    // Degenerate zero/tiny shape (< 2.0) is rejected
+    state.active_tool = InkToolKind.Line
+    let tiny_line = world_ink_begin_stroke(state, 50.0, 50.0)
+    world_ink_extend_stroke(mut tiny_line, 51.0, 50.5)
+    assert(!world_ink_commit_stroke(mut state, mut undo, tiny_line))
+    assert(state.strokes.len() == 1u64)
+
+    // Eraser tool passed directly to commit is rejected
+    state.active_tool = InkToolKind.Eraser
+    let bogus_eraser = world_ink_begin_stroke(state, 0.0, 0.0)
+    assert(!world_ink_commit_stroke(mut state, mut undo, bogus_eraser))
+    assert(state.strokes.len() == 1u64)
+
+    // Valid Line, Arrow, Box, Circle all commit cleanly
+    state.active_tool = InkToolKind.Line
+    let line_s = world_ink_begin_stroke(state, 0.0, 100.0)
+    world_ink_extend_stroke(mut line_s, 100.0, 100.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, line_s))
+
+    state.active_tool = InkToolKind.Arrow
+    let arrow_s = world_ink_begin_stroke(state, 0.0, 150.0)
+    world_ink_extend_stroke(mut arrow_s, 100.0, 150.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, arrow_s))
+
+    state.active_tool = InkToolKind.Box
+    let box_s = world_ink_begin_stroke(state, 200.0, 200.0)
+    world_ink_extend_stroke(mut box_s, 300.0, 280.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, box_s))
+
+    state.active_tool = InkToolKind.Circle
+    let circ_s = world_ink_begin_stroke(state, 400.0, 200.0)
+    world_ink_extend_stroke(mut circ_s, 500.0, 300.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, circ_s))
+
+    assert(state.strokes.len() == 5u64)
+}
+
+test "ink_spatial_eraser_zoom_invariant_and_undo_clear" {
+    let state = world_ink_state_new()
+    let undo = world_ink_undo_stack_new()
+
+    // Pen stroke along y = 10
+    let pen = world_ink_begin_stroke(state, 0.0, 10.0)
+    world_ink_extend_stroke(mut pen, 50.0, 10.0)
+    world_ink_extend_stroke(mut pen, 100.0, 10.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, pen))
+
+    // Line along y = 60
+    state.active_tool = InkToolKind.Line
+    let line_s = world_ink_begin_stroke(state, 0.0, 60.0)
+    world_ink_extend_stroke(mut line_s, 100.0, 60.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, line_s))
+
+    // Arrow along y = 110
+    state.active_tool = InkToolKind.Arrow
+    let arrow_s = world_ink_begin_stroke(state, 0.0, 110.0)
+    world_ink_extend_stroke(mut arrow_s, 100.0, 110.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, arrow_s))
+
+    // Box perimeter [200..300] x [200..300]
+    state.active_tool = InkToolKind.Box
+    let box_s = world_ink_begin_stroke(state, 200.0, 200.0)
+    world_ink_extend_stroke(mut box_s, 300.0, 300.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, box_s))
+
+    // Circle perimeter center=(450, 250), r=50
+    state.active_tool = InkToolKind.Circle
+    let circ_s = world_ink_begin_stroke(state, 400.0, 200.0)
+    world_ink_extend_stroke(mut circ_s, 500.0, 300.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, circ_s))
+
+    assert(state.strokes.len() == 5u64)
+
+    // Miss inside center of Box and Circle with small zoomed-in radius (base 10px / zoom 2.0 = 5.0)
+    assert(world_ink_erase_at(mut state, mut undo, 250.0, 250.0, 5.0) == 0u64)
+    assert(world_ink_erase_at(mut state, mut undo, 450.0, 250.0, 5.0) == 0u64)
+    assert(state.strokes.len() == 5u64)
+
+    // Hit Box top edge
+    assert(world_ink_erase_at(mut state, mut undo, 250.0, 202.0, 5.0) == 1u64)
+    assert(state.strokes.len() == 4u64)
+
+    // Hit Circle right perimeter at zoomed-out radius (base 10px / zoom 0.5 = 20.0)
+    assert(world_ink_erase_at(mut state, mut undo, 512.0, 250.0, 20.0) == 1u64)
+    assert(state.strokes.len() == 3u64)
+
+    // Hit Pen, Line, Arrow individually without removing unrelated strokes
+    assert(world_ink_erase_at(mut state, mut undo, 40.0, 11.0, 5.0) == 1u64)
+    assert(state.strokes.len() == 2u64)
+    assert(world_ink_erase_at(mut state, mut undo, 60.0, 62.0, 5.0) == 1u64)
+    assert(state.strokes.len() == 1u64)
+    assert(world_ink_erase_at(mut state, mut undo, 80.0, 111.0, 5.0) == 1u64)
+    assert(state.strokes.len() == 0u64)
+
+    // Undo restores all 5 erased strokes in reverse order
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 1u64)
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 2u64)
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 3u64)
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 4u64)
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 5u64)
+
+    // Clear all is undoable
+    assert(world_ink_clear_all(mut state, mut undo) == 5u64)
+    assert(state.strokes.len() == 0u64)
+    assert(world_ink_clear_all(mut state, mut undo) == 0u64)
+    assert(world_ink_undo(mut state, mut undo))
+    assert(state.strokes.len() == 5u64)
+}
+
+test "ink_compute_arrow_head_horizontal_vertical_diagonal" {
+    // Horizontal right
+    let h = compute_arrow_head(0.0, 10.0, 100.0, 10.0, 20.0)
+    assert(ink_pal_test_approx(h.tip_x, 100.0, 0.001))
+    assert(ink_pal_test_approx(h.tip_y, 10.0, 0.001))
+    assert(ink_pal_test_approx(h.left_x, 80.0, 0.001))
+    assert(ink_pal_test_approx(h.right_x, 80.0, 0.001))
+    assert(ink_pal_test_approx(h.left_y, 20.0, 0.001))
+    assert(ink_pal_test_approx(h.right_y, 0.0, 0.001))
+
+    // Vertical down
+    let v = compute_arrow_head(50.0, 0.0, 50.0, 80.0, 16.0)
+    assert(ink_pal_test_approx(v.tip_x, 50.0, 0.001))
+    assert(ink_pal_test_approx(v.tip_y, 80.0, 0.001))
+    assert(ink_pal_test_approx(v.left_y, 64.0, 0.001))
+    assert(ink_pal_test_approx(v.right_y, 64.0, 0.001))
+    assert(ink_pal_test_approx(v.left_x, 42.0, 0.001))
+    assert(ink_pal_test_approx(v.right_x, 58.0, 0.001))
+
+    // Diagonal 3-4-5
+    let d = compute_arrow_head(0.0, 0.0, 30.0, 40.0, 10.0)
+    assert(ink_pal_test_approx(d.tip_x, 30.0, 0.001))
+    assert(ink_pal_test_approx(d.tip_y, 40.0, 0.001))
+    let lx = d.left_x - d.tip_x
+    let ly = d.left_y - d.tip_y
+    let rx = d.right_x - d.tip_x
+    let ry = d.right_y - d.tip_y
+    let l_len_sq = lx * lx + ly * ly
+    let r_len_sq = rx * rx + ry * ry
+    assert(ink_pal_test_approx(l_len_sq, r_len_sq, 0.001))
+    assert(ink_pal_test_approx(l_len_sq, 125.0, 0.01))
+}
+
+test "ink_sidecar_json_roundtrip" {
+    assert(INK_SIDECAR_ENTRY == "ink.json")
+
+    let state = world_ink_state_new()
+    let undo = world_ink_undo_stack_new()
+
+    state.active_color_index = 2u32
+    state.active_brush = InkBrushPreset.Marker
+    let pen = world_ink_begin_stroke(state, 12.5, 34.25)
+    world_ink_extend_stroke(mut pen, 45.75, 67.5)
+    assert(world_ink_commit_stroke(mut state, mut undo, pen))
+
+    state.active_tool = InkToolKind.Highlighter
+    state.active_color_index = 1u32
+    state.active_brush = InkBrushPreset.Thin
+    let hi = world_ink_begin_stroke(state, 5.0, 6.0)
+    world_ink_extend_stroke(mut hi, 55.0, 66.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, hi))
+
+    state.active_tool = InkToolKind.Line
+    state.active_color_index = 3u32
+    let ln = world_ink_begin_stroke(state, 1.0, 2.0)
+    world_ink_extend_stroke(mut ln, 30.0, 40.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, ln))
+
+    state.active_tool = InkToolKind.Arrow
+    state.active_color_index = 4u32
+    let ar = world_ink_begin_stroke(state, 10.0, 20.0)
+    world_ink_extend_stroke(mut ar, 80.0, 90.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, ar))
+
+    state.active_tool = InkToolKind.Box
+    state.active_color_index = 5u32
+    let bx = world_ink_begin_stroke(state, 100.0, 110.0)
+    world_ink_extend_stroke(mut bx, 200.0, 220.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, bx))
+
+    state.active_tool = InkToolKind.Circle
+    state.active_color_index = 7u32
+    let cr = world_ink_begin_stroke(state, 300.0, 310.0)
+    world_ink_extend_stroke(mut cr, 420.0, 430.0)
+    assert(world_ink_commit_stroke(mut state, mut undo, cr))
+
+    let encoded = encode_world_ink_json(state)
+    let decoded = match decode_world_ink_json(encoded) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert(false)
+            world_ink_state_new()
+        },
+    }
+
+    assert(decoded.next_id == 7u64)
+    assert(decoded.active_color_index == 7u32)
+    assert(decoded.strokes.len() == 6u64)
+    assert(decoded.strokes[0u64].tool == InkToolKind.Pen)
+    assert(decoded.strokes[0u64].color_hex == "#F23B4E")
+    assert(decoded.strokes[0u64].points.len() == 2u64)
+    assert(ink_pal_test_approx(decoded.strokes[0u64].points[0u64].x, 12.5, 0.001))
+    assert(ink_pal_test_approx(decoded.strokes[0u64].points[1u64].y, 67.5, 0.001))
+    assert(decoded.strokes[1u64].tool == InkToolKind.Highlighter)
+    assert(decoded.strokes[1u64].is_highlighter)
+    assert(ink_pal_test_approx(decoded.strokes[1u64].width_world, 5.0, 0.001))
+    assert(decoded.strokes[2u64].tool == InkToolKind.Line)
+    assert(decoded.strokes[3u64].tool == InkToolKind.Arrow)
+    assert(decoded.strokes[4u64].tool == InkToolKind.Box)
+    assert(decoded.strokes[5u64].tool == InkToolKind.Circle)
+    assert(decoded.strokes[5u64].colorref == 0x00271811u32)
+
+    // Invalid JSON returns Err cleanly
+    let bad = decode_world_ink_json("{not json")
+    match bad {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
