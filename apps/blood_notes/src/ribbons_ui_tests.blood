@@ -1,0 +1,175 @@
+namespace blood_notes
+
+priv fn rib_test_rects_overlap(a: ChromeRect, b: ChromeRect) -> bool {
+    let a_r = a.x + a.w
+    let a_b = a.y + a.h
+    let b_r = b.x + b.w
+    let b_b = b.y + b.h
+    a.x < b_r && a_r > b.x && a.y < b_b && a_b > b.y
+}
+
+priv fn rib_test_rect_inside(inner: ChromeRect, outer: ChromeRect) -> bool {
+    inner.w > 0i32
+        && inner.h > 0i32
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+test "toolbar_v2_decluttered_and_fits_960_and_1280" {
+    let widths: Vec<i32> = Vec.new<i32>()
+    widths.push(960i32)
+    widths.push(1280i32)
+
+    let wi: u64 = 0u64
+    while wi < widths.len() {
+        let bar = ChromeRect { x: 0i32, y: 36i32, w: widths[wi], h: 36i32 }
+        let btns = compute_toolbar_buttons_v2(bar, true, false, false, false)
+        assert(btns.len() == 13u64)
+
+        let has_settings = false
+        let has_view_mode = false
+        let has_organize = false
+
+        let i: u64 = 0u64
+        while i < btns.len() {
+            let b = btns[i]
+            assert(b.action_id != ACTION_TOGGLE_THEME)
+            assert(b.action_id != ACTION_TOGGLE_REPLAY)
+            assert(b.label != "Theme")
+            assert(rib_test_rect_inside(b.rect, bar))
+            if b.action_id == ACTION_TOGGLE_SETTINGS { has_settings = true }
+            if b.action_id == ACTION_TOGGLE_VIEW_MODE { has_view_mode = true }
+            if b.action_id == ACTION_AUTO_ORGANIZE { has_organize = true }
+
+            let j: u64 = i + 1u64
+            while j < btns.len() {
+                assert(!rib_test_rects_overlap(b.rect, btns[j].rect))
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        assert(has_settings)
+        assert(has_view_mode)
+        assert(has_organize)
+        assert(btns[12u64].action_id == ACTION_TOGGLE_SETTINGS)
+        assert(btns[12u64].label == "Settings")
+        assert(btns[8u64].label == "Canvas")
+        wi = wi + 1u64
+    }
+
+    let doc_bar = ChromeRect { x: 0i32, y: 36i32, w: 1280i32, h: 36i32 }
+    let doc_btns = compute_toolbar_buttons_v2(doc_bar, false, true, true, true)
+    assert(doc_btns[3u64].label == "Dictate ON")
+    assert(doc_btns[4u64].label == "REC")
+    assert(doc_btns[5u64].label == "Unmute")
+    assert(doc_btns[8u64].label == "Doc")
+}
+
+test "settings_popover_layout_and_hit_testing" {
+    let bar = ChromeRect { x: 0i32, y: 36i32, w: 1280i32, h: 36i32 }
+    let pop = compute_settings_popover(bar)
+    assert(pop.panel_rect.w == SETTINGS_POPOVER_W)
+    assert(pop.panel_rect.h == SETTINGS_POPOVER_H)
+    assert(pop.panel_rect.x >= 0i32)
+    assert(pop.panel_rect.x + pop.panel_rect.w <= bar.x + bar.w)
+    assert(pop.panel_rect.y >= bar.y + bar.h)
+
+    assert(hit_test_settings_popover(pop, pop.theme_row_rect.x + 10i32, pop.theme_row_rect.y + 10i32) == .ToggleTheme)
+    assert(hit_test_settings_popover(pop, pop.view_mode_row_rect.x + 10i32, pop.view_mode_row_rect.y + 10i32) == .ToggleViewMode)
+    assert(hit_test_settings_popover(pop, pop.replay_row_rect.x + 10i32, pop.replay_row_rect.y + 10i32) == .ToggleReplay)
+    assert(hit_test_settings_popover(pop, pop.voice_status_rect.x + 10i32, pop.voice_status_rect.y + 10i32) == .None)
+    assert(hit_test_settings_popover(pop, 4i32, 4i32) == .ClosePopover)
+}
+
+test "flowchart_ribbon_9_tools_non_overlapping_and_hit_test" {
+    let r = ChromeRect { x: 240i32, y: 72i32, w: 1034i32, h: CHROME_RIBBON_HEIGHT }
+    let btns = compute_flowchart_ribbon(r, "Spine")
+    assert(btns.len() == 9u64)
+
+    let i: u64 = 0u64
+    while i < btns.len() {
+        let b = btns[i]
+        assert(rib_test_rect_inside(b.rect, r))
+        let hit = hit_test_flowchart_ribbon(btns.view_of(), b.rect.x + b.rect.w / 2i32, b.rect.y + b.rect.h / 2i32)
+        assert(hit == .Some(b.tool))
+
+        let j: u64 = i + 1u64
+        while j < btns.len() {
+            assert(!rib_test_rects_overlap(b.rect, btns[j].rect))
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert(hit_test_flowchart_ribbon(btns.view_of(), 0i32, 0i32) == .None)
+}
+
+test "ink_ribbon_layout_non_overlapping_and_hit_test" {
+    let r = ChromeRect { x: 240i32, y: 72i32, w: 1034i32, h: CHROME_RIBBON_HEIGHT }
+    let layout = compute_ink_ribbon(r)
+    assert(layout.swatches.len() == 8u64)
+    assert(layout.sizes.len() == 4u64)
+    assert(layout.tools.len() == 7u64)
+
+    let all: Vec<ChromeRect> = Vec.new<ChromeRect>()
+    let si: u64 = 0u64
+    while si < layout.swatches.len() {
+        let sw = layout.swatches[si]
+        assert(rib_test_rect_inside(sw.rect, r))
+        let h = hit_test_ink_ribbon(layout, sw.rect.x + sw.rect.w / 2i32, sw.rect.y + sw.rect.h / 2i32)
+        assert(h == .ColorSwatch(sw.index))
+        all.push(sw.rect)
+        si = si + 1u64
+    }
+    let zi: u64 = 0u64
+    while zi < layout.sizes.len() {
+        let sb = layout.sizes[zi]
+        assert(rib_test_rect_inside(sb.rect, r))
+        let h = hit_test_ink_ribbon(layout, sb.rect.x + sb.rect.w / 2i32, sb.rect.y + sb.rect.h / 2i32)
+        assert(h == .BrushSize(sb.code))
+        all.push(sb.rect)
+        zi = zi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < layout.tools.len() {
+        let tb = layout.tools[ti]
+        assert(rib_test_rect_inside(tb.rect, r))
+        let h = hit_test_ink_ribbon(layout, tb.rect.x + tb.rect.w / 2i32, tb.rect.y + tb.rect.h / 2i32)
+        assert(h == .Tool(tb.code))
+        all.push(tb.rect)
+        ti = ti + 1u64
+    }
+    assert(rib_test_rect_inside(layout.undo_rect, r))
+    assert(hit_test_ink_ribbon(layout, layout.undo_rect.x + 4i32, layout.undo_rect.y + 4i32) == .Undo)
+    all.push(layout.undo_rect)
+
+    assert(rib_test_rect_inside(layout.clear_rect, r))
+    assert(hit_test_ink_ribbon(layout, layout.clear_rect.x + 4i32, layout.clear_rect.y + 4i32) == .ClearAll)
+    all.push(layout.clear_rect)
+
+    let i: u64 = 0u64
+    while i < all.len() {
+        let j: u64 = i + 1u64
+        while j < all.len() {
+            assert(!rib_test_rects_overlap(all[i], all[j]))
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert(hit_test_ink_ribbon(layout, 0i32, 0i32) == .None)
+}
+
+test "card_delete_and_resize_handles_corner_placement" {
+    let card = ChromeRect { x: 100i32, y: 80i32, w: 560i32, h: 315i32 }
+    let del = compute_card_delete_rect(card)
+    let rz = compute_card_resize_rect(card)
+
+    assert(rib_test_rect_inside(del, card))
+    assert(rib_test_rect_inside(rz, card))
+    assert(del.x + del.w == card.x + card.w)
+    assert(del.y == card.y)
+    assert(rz.x + rz.w == card.x + card.w)
+    assert(rz.y + rz.h == card.y + card.h)
+    assert(!rib_test_rects_overlap(del, rz))
+}

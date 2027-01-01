@@ -1,0 +1,994 @@
+namespace blood_notes
+
+// ---- Separate Win32 GDI32 Service for Ribbon/Ink Shapes (Zero @indirect Mixed) ----
+pub extern service BnRibbonGdi {
+    fn Ellipse(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 = "Ellipse";
+}
+
+// ---- Wave A Ribbons & Settings Action IDs ----
+pub const ACTION_TOGGLE_SETTINGS: u32  = 114u32
+pub const ACTION_TOGGLE_VIEW_MODE: u32 = 115u32
+pub const ACTION_AUTO_ORGANIZE: u32    = 116u32
+
+pub const CHROME_RIBBON_HEIGHT: i32    = 42i32
+pub const SETTINGS_POPOVER_W: i32      = 296i32
+pub const SETTINGS_POPOVER_H: i32      = 264i32
+
+// ---- Private Local GDI Helpers (Standalone, Zero Edits to gdi_render.blood) ----
+priv fn rib_point_in_rect(r: ChromeRect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+priv fn rib_fill_solid(hdc: u64, x: i32, y: i32, w: i32, h: i32, col: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(col)
+    if br != 0u64 {
+        let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+        let _ = BnGdiWin32.FillRect(hdc, rc, br)
+        let _ = BnGdiWin32.DeleteObject(br)
+    }
+}
+
+priv fn rib_frame_rect(hdc: u64, r: ChromeRect, thickness: i32, col: u32) needs { BnGdiWin32 } {
+    if r.w <= 0i32 || r.h <= 0i32 || thickness <= 0i32 {
+        return
+    }
+    let t = thickness
+    rib_fill_solid(hdc, r.x, r.y, r.w, t, col)
+    rib_fill_solid(hdc, r.x, r.y + r.h - t, r.w, t, col)
+    rib_fill_solid(hdc, r.x, r.y, t, r.h, col)
+    rib_fill_solid(hdc, r.x + r.w - t, r.y, t, r.h, col)
+}
+
+priv fn rib_fill_round_box(hdc: u64, x: i32, y: i32, w: i32, h: i32, radius: i32, fill_col: u32, border_col: u32, pen_w: i32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.RoundRect(hdc, x, y, x + w, y + h, radius, radius)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn rib_draw_line(hdc: u64, x1: i32, y1: i32, x2: i32, y2: i32, width: i32, col: u32) needs { BnGdiWin32 } {
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, width, col)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.MoveToEx(hdc, x1, y1, 0u64)
+    let _ = BnGdiWin32.LineTo(hdc, x2, y2)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn rib_draw_text(hdc: u64, font: u64, text: str, x: i32, y: i32, w: i32, h: i32, col: u32, fmt: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 || text == "" {
+        return
+    }
+    let old_font = if font != 0u64 { BnGdiWin32.SelectObject(hdc, font) } else { 0u64 }
+    let _ = BnGdiWin32.SetBkMode(hdc, BN_TRANSPARENT)
+    let _ = BnGdiWin32.SetTextColor(hdc, col)
+    let wtxt = blood_win_storage.utf8_to_utf16_z(text)
+    let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+    let _ = BnGdiWin32.DrawTextW(hdc, wtxt.view_of(), -1i32, mut rc, fmt | BN_DT_NOPREFIX)
+    blood_win_storage.keep_u16(wtxt)
+    if old_font != 0u64 {
+        let _ = BnGdiWin32.SelectObject(hdc, old_font)
+    }
+}
+
+priv fn rib_push_i32_le(mut buf: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    buf.push((u & 0xFFu32).to_u8())
+    buf.push(((u >> 8) & 0xFFu32).to_u8())
+    buf.push(((u >> 16) & 0xFFu32).to_u8())
+    buf.push(((u >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn rib_draw_polygon_diamond(hdc: u64, x: i32, y: i32, w: i32, h: i32, fill_col: u32, border_col: u32, pen_w: i32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let cx = x + w / 2i32
+    let cy = y + h / 2i32
+    let pts = Vec.with_capacity<u8>(32)
+    rib_push_i32_le(mut pts, cx);     rib_push_i32_le(mut pts, y)
+    rib_push_i32_le(mut pts, x + w);  rib_push_i32_le(mut pts, cy)
+    rib_push_i32_le(mut pts, cx);     rib_push_i32_le(mut pts, y + h)
+    rib_push_i32_le(mut pts, x);      rib_push_i32_le(mut pts, cy)
+
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.Polygon(hdc, pts.view_of(), 4i32)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+    blood_win_storage.keep_u8(pts)
+}
+
+priv fn rib_draw_filled_ellipse(hdc: u64, x: i32, y: i32, w: i32, h: i32, fill_col: u32, border_col: u32, pen_w: i32) needs { BnGdiWin32, BnRibbonGdi } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnRibbonGdi.Ellipse(hdc, x, y, x + w, y + h)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn rib_draw_hollow_ellipse(hdc: u64, x: i32, y: i32, w: i32, h: i32, border_col: u32, pen_w: i32) needs { BnGdiWin32, BnRibbonGdi } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let hollow = BnGdiWin32.GetStockObject(BN_HOLLOW_BRUSH)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, hollow)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnRibbonGdi.Ellipse(hdc, x, y, x + w, y + h)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn rib_draw_arrowhead_filled(hdc: u64, x0: i32, y0: i32, x1: i32, y1: i32, head_len: f64, head_w: f64, col: u32) needs { BnGdiWin32 } {
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    let dist = (dx * dx + dy * dy).sqrt()
+    if dist < 1.0 {
+        return
+    }
+    let ux = dx / dist
+    let uy = dy / dist
+    let px = -uy
+    let py = ux
+
+    let bx = x1.to_f64() - ux * head_len
+    let by = y1.to_f64() - uy * head_len
+    let lx = (bx + px * head_w).to_i32()
+    let ly = (by + py * head_w).to_i32()
+    let rx = (bx - px * head_w).to_i32()
+    let ry = (by - py * head_w).to_i32()
+
+    let pts = Vec.with_capacity<u8>(24)
+    rib_push_i32_le(mut pts, x1); rib_push_i32_le(mut pts, y1)
+    rib_push_i32_le(mut pts, lx); rib_push_i32_le(mut pts, ly)
+    rib_push_i32_le(mut pts, rx); rib_push_i32_le(mut pts, ry)
+
+    let br = BnGdiWin32.CreateSolidBrush(col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, 1i32, col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.Polygon(hdc, pts.view_of(), 3i32)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+    blood_win_storage.keep_u8(pts)
+}
+
+// ---- 1. Decluttered Top Toolbar v2 (#69) ----
+// Exact 13 buttons; NO Theme button and NO Replay ON/OFF clutter in top bar.
+pub fn compute_toolbar_buttons_v2(
+    toolbar: ChromeRect,
+    is_canvas_mode: bool,
+    recording_active: bool,
+    dictation_active: bool,
+    mic_muted: bool,
+) -> Vec<ToolbarButton> {
+    let buttons: Vec<ToolbarButton> = Vec.new<ToolbarButton>()
+    let count = 13i32
+    let pad_x = if toolbar.w < 1024i32 { 4i32 } else { 6i32 }
+    let gap = if toolbar.w < 1024i32 { 3i32 } else { 4i32 }
+    let btn_h = if toolbar.h > 8i32 { toolbar.h - 8i32 } else { toolbar.h }
+    let btn_y = toolbar.y + (toolbar.h - btn_h) / 2i32
+    let avail_w = toolbar.w - pad_x * 2i32 - gap * (count - 1i32)
+    let base_w = if avail_w > count { avail_w / count } else { 1i32 }
+    let rem = if avail_w > count { avail_w - base_w * count } else { 0i32 }
+
+    let dictate_label = if dictation_active { "Dictate ON" } else { "Dictate" }
+    let record_label = if recording_active { "REC" } else { "Record" }
+    let mic_label = if mic_muted { "Unmute" } else { "Mic Mute" }
+    let view_label = if is_canvas_mode { "Canvas" } else { "Doc" }
+
+    let ids: Vec<u32> = Vec.new<u32>()
+    ids.push(ACTION_SCREENSHOT)
+    ids.push(ACTION_TRANSLATE_REGION)
+    ids.push(ACTION_CLIP_REPLAY)
+    ids.push(ACTION_TOGGLE_DICTATION)
+    ids.push(ACTION_TOGGLE_RECORDING)
+    ids.push(ACTION_MIC_KILL_SWITCH)
+    ids.push(ACTION_INSERT_FLOWCHART)
+    ids.push(ACTION_TOGGLE_INK)
+    ids.push(ACTION_TOGGLE_VIEW_MODE)
+    ids.push(ACTION_AUTO_ORGANIZE)
+    ids.push(ACTION_EXPORT_MD)
+    ids.push(ACTION_STOP_READING)
+    ids.push(ACTION_TOGGLE_SETTINGS)
+
+    let labels: Vec<str> = Vec.new<str>()
+    labels.push("Screenshot")
+    labels.push("Translate")
+    labels.push("Clip")
+    labels.push(dictate_label)
+    labels.push(record_label)
+    labels.push(mic_label)
+    labels.push("Flowchart")
+    labels.push("Ink")
+    labels.push(view_label)
+    labels.push("Organize")
+    labels.push("Export .md")
+    labels.push("Stop TTS")
+    labels.push("Settings")
+
+    let x = toolbar.x + pad_x
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let extra = if i.to_i32() < rem { 1i32 } else { 0i32 }
+        let w = base_w + extra
+        buttons.push(ToolbarButton {
+            action_id: ids[i],
+            label: labels[i].clone(),
+            rect: ChromeRect { x: x, y: btn_y, w: w, h: btn_h },
+        })
+        x = x + w + gap
+        i = i + 1u64
+    }
+    buttons
+}
+
+// ---- 2. Floating Anchored Settings Popover (#69) ----
+@derive(Copy, Eq)
+pub enum SettingsHitAction {
+    None,
+    ToggleTheme,
+    ToggleViewMode,
+    ToggleReplay,
+    ClosePopover,
+}
+
+pub struct SettingsPopoverLayout {
+    pub panel_rect: ChromeRect,
+    pub theme_row_rect: ChromeRect,
+    pub view_mode_row_rect: ChromeRect,
+    pub replay_row_rect: ChromeRect,
+    pub voice_status_rect: ChromeRect,
+    pub onnx_status_rect: ChromeRect,
+}
+
+pub fn compute_settings_popover(toolbar: ChromeRect) -> SettingsPopoverLayout {
+    let pw = if toolbar.w < SETTINGS_POPOVER_W + 16i32 && toolbar.w > 120i32 {
+        toolbar.w - 16i32
+    } else {
+        SETTINGS_POPOVER_W
+    }
+    let ph = SETTINGS_POPOVER_H
+    let right_edge = toolbar.x + toolbar.w - 8i32
+    let raw_x = right_edge - pw
+    let px = if raw_x < toolbar.x + 4i32 { toolbar.x + 4i32 } else { raw_x }
+    let py = toolbar.y + toolbar.h + 4i32
+
+    let row_x = px + 14i32
+    let row_w = pw - 28i32
+    let row_h = 34i32
+
+    SettingsPopoverLayout {
+        panel_rect: ChromeRect { x: px, y: py, w: pw, h: ph },
+        theme_row_rect: ChromeRect { x: row_x, y: py + 42i32, w: row_w, h: row_h },
+        view_mode_row_rect: ChromeRect { x: row_x, y: py + 84i32, w: row_w, h: row_h },
+        replay_row_rect: ChromeRect { x: row_x, y: py + 126i32, w: row_w, h: row_h },
+        voice_status_rect: ChromeRect { x: row_x, y: py + 178i32, w: row_w, h: 28i32 },
+        onnx_status_rect: ChromeRect { x: row_x, y: py + 214i32, w: row_w, h: 28i32 },
+    }
+}
+
+pub fn hit_test_settings_popover(layout: SettingsPopoverLayout, x: i32, y: i32) -> SettingsHitAction {
+    if !rib_point_in_rect(layout.panel_rect, x, y) {
+        return .ClosePopover
+    }
+    if rib_point_in_rect(layout.theme_row_rect, x, y) {
+        return .ToggleTheme
+    }
+    if rib_point_in_rect(layout.view_mode_row_rect, x, y) {
+        return .ToggleViewMode
+    }
+    if rib_point_in_rect(layout.replay_row_rect, x, y) {
+        return .ToggleReplay
+    }
+    .None
+}
+
+priv fn draw_settings_toggle_row(
+    hdc: u64,
+    cache: GdiRenderCache,
+    colors: ChromeColors,
+    row: ChromeRect,
+    label: str,
+    pill_text: str,
+    is_on: bool,
+    is_dark: bool,
+) needs { BnGdiWin32 } {
+    rib_fill_round_box(hdc, row.x, row.y, row.w, row.h, 6i32, colors.card_bg, colors.border, 1i32)
+    rib_draw_text(hdc, cache.font_ui, label, row.x + 10i32, row.y, row.w - 94i32, row.h, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    let pill_w = 72i32
+    let pill_h = 22i32
+    let pill_x = row.x + row.w - pill_w - 8i32
+    let pill_y = row.y + (row.h - pill_h) / 2i32
+    let pill_bg = if is_on { colors.accent } else { colors.bg }
+    let pill_border = if is_on { colors.accent } else { colors.border }
+    let pill_fg = if is_on {
+        if is_dark { 0x00140E0Au32 } else { 0x00FFFFFFu32 }
+    } else {
+        colors.muted
+    }
+    rib_fill_round_box(hdc, pill_x, pill_y, pill_w, pill_h, 11i32, pill_bg, pill_border, 1i32)
+    rib_draw_text(hdc, cache.font_small, pill_text, pill_x, pill_y, pill_w, pill_h, pill_fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+}
+
+pub fn draw_settings_popover(
+    hdc: u64,
+    cache: GdiRenderCache,
+    colors: ChromeColors,
+    layout: SettingsPopoverLayout,
+    is_dark: bool,
+    is_canvas_mode: bool,
+    replay_armed: bool,
+    sapi_status: str,
+    onnx_status: str,
+) needs { BnGdiWin32 } {
+    let p = layout.panel_rect
+    // Soft shadow offset
+    rib_fill_round_box(hdc, p.x + 3i32, p.y + 4i32, p.w, p.h, 10i32, 0x000A0A0Au32, 0x000A0A0Au32, 1i32)
+    // Main panel body + crisp border
+    rib_fill_round_box(hdc, p.x, p.y, p.w, p.h, 10i32, colors.find_bar_bg, colors.border, 1i32)
+    // Title header
+    rib_draw_text(hdc, cache.font_bold, "Settings", p.x + 14i32, p.y + 10i32, p.w - 28i32, 24i32, colors.text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    rib_draw_line(hdc, p.x + 12i32, p.y + 35i32, p.x + p.w - 12i32, p.y + 35i32, 1i32, colors.border)
+
+    let theme_pill = if is_dark { "Night" } else { "Day" }
+    let view_pill = if is_canvas_mode { "Canvas" } else { "Doc" }
+    let replay_pill = if replay_armed { "ON" } else { "OFF" }
+
+    draw_settings_toggle_row(hdc, cache, colors, layout.theme_row_rect, "Night / Day Theme", theme_pill, is_dark, is_dark)
+    draw_settings_toggle_row(hdc, cache, colors, layout.view_mode_row_rect, "View Mode", view_pill, is_canvas_mode, is_dark)
+    draw_settings_toggle_row(hdc, cache, colors, layout.replay_row_rect, "Replay Buffer", replay_pill, replay_armed, is_dark)
+
+    // Divider above status readouts
+    rib_draw_line(hdc, p.x + 12i32, p.y + 169i32, p.x + p.w - 12i32, p.y + 169i32, 1i32, colors.border)
+
+    let vs = layout.voice_status_rect
+    rib_fill_round_box(hdc, vs.x, vs.y, vs.w, vs.h, 5i32, colors.bg, colors.border, 1i32)
+    rib_draw_text(hdc, cache.font_small, "SAPI5: ${sapi_status}", vs.x + 8i32, vs.y, vs.w - 16i32, vs.h, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+
+    let os = layout.onnx_status_rect
+    rib_fill_round_box(hdc, os.x, os.y, os.w, os.h, 5i32, colors.bg, colors.border, 1i32)
+    rib_draw_text(hdc, cache.font_small, "ONNX: ${onnx_status}", os.x + 8i32, os.y, os.w - 16i32, os.h, colors.muted, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+}
+
+// ---- 3. Microsoft Word-Style Flowchart Shape & Connector Ribbon (#67) ----
+@derive(Copy, Eq)
+pub enum FlowRibbonTool {
+    Select,
+    StartPill,
+    StepBox,
+    DecisionDiamond,
+    ServiceBox,
+    EndPill,
+    ConnectorArrow,
+    CycleLayout,
+    DeleteSelected,
+}
+
+pub struct FlowRibbonButton {
+    pub tool: FlowRibbonTool,
+    pub label: str,
+    pub rect: ChromeRect,
+}
+
+pub fn compute_flowchart_ribbon(ribbon_rect: ChromeRect, layout_label: str) -> Vec<FlowRibbonButton> {
+    let buttons: Vec<FlowRibbonButton> = Vec.new<FlowRibbonButton>()
+    let count = 9i32
+    let pad_x = 6i32
+    let gap = 4i32
+    let btn_h = if ribbon_rect.h > 10i32 { ribbon_rect.h - 10i32 } else { ribbon_rect.h }
+    let btn_y = ribbon_rect.y + (ribbon_rect.h - btn_h) / 2i32
+    let avail_w = ribbon_rect.w - pad_x * 2i32 - gap * (count - 1i32)
+    let base_w = if avail_w > count { avail_w / count } else { 1i32 }
+    let rem = if avail_w > count { avail_w - base_w * count } else { 0i32 }
+
+    let layout_text = "Layout: ${layout_label}"
+
+    let tools: Vec<FlowRibbonTool> = Vec.new<FlowRibbonTool>()
+    tools.push(.Select)
+    tools.push(.StartPill)
+    tools.push(.StepBox)
+    tools.push(.DecisionDiamond)
+    tools.push(.ServiceBox)
+    tools.push(.EndPill)
+    tools.push(.ConnectorArrow)
+    tools.push(.CycleLayout)
+    tools.push(.DeleteSelected)
+
+    let labels: Vec<str> = Vec.new<str>()
+    labels.push("Select")
+    labels.push("Start")
+    labels.push("Step")
+    labels.push("Decision")
+    labels.push("Service")
+    labels.push("End")
+    labels.push("Arrow ->")
+    labels.push(layout_text)
+    labels.push("Delete")
+
+    let x = ribbon_rect.x + pad_x
+    let i: u64 = 0u64
+    while i < tools.len() {
+        let extra = if i.to_i32() < rem { 1i32 } else { 0i32 }
+        let w = base_w + extra
+        buttons.push(FlowRibbonButton {
+            tool: tools[i],
+            label: labels[i].clone(),
+            rect: ChromeRect { x: x, y: btn_y, w: w, h: btn_h },
+        })
+        x = x + w + gap
+        i = i + 1u64
+    }
+    buttons
+}
+
+pub fn hit_test_flowchart_ribbon(buttons: [FlowRibbonButton], x: i32, y: i32) -> Option<FlowRibbonTool> {
+    let i: u64 = 0u64
+    while i < buttons.len() {
+        if rib_point_in_rect(buttons[i].rect, x, y) {
+            return .Some(buttons[i].tool)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn draw_flow_ribbon_icon(hdc: u64, tool: FlowRibbonTool, ix: i32, iy: i32, iw: i32, ih: i32, fg: u32, colors: ChromeColors) needs { BnGdiWin32 } {
+    match tool {
+        .Select => {
+            rib_draw_line(hdc, ix + 3i32, iy + 2i32, ix + 3i32, iy + ih - 2i32, 2i32, fg)
+            rib_draw_line(hdc, ix + 3i32, iy + 2i32, ix + iw - 3i32, iy + ih / 2i32, 2i32, fg)
+            rib_draw_line(hdc, ix + 3i32, iy + ih - 4i32, ix + iw - 3i32, iy + ih / 2i32, 1i32, fg)
+        }
+        .StartPill => {
+            rib_fill_round_box(hdc, ix, iy + 2i32, iw, ih - 4i32, ih - 4i32, colors.bg, colors.stripe_ok, 2i32)
+        }
+        .StepBox => {
+            rib_fill_round_box(hdc, ix, iy + 2i32, iw, ih - 4i32, 4i32, colors.bg, colors.stripe_info, 2i32)
+        }
+        .DecisionDiamond => {
+            rib_draw_polygon_diamond(hdc, ix, iy + 1i32, iw, ih - 2i32, colors.bg, colors.stripe_warn, 2i32)
+        }
+        .ServiceBox => {
+            rib_fill_round_box(hdc, ix, iy + 2i32, iw, ih - 4i32, 2i32, colors.bg, colors.accent, 1i32)
+            rib_draw_line(hdc, ix + 4i32, iy + 2i32, ix + 4i32, iy + ih - 2i32, 1i32, colors.accent)
+            rib_draw_line(hdc, ix + iw - 4i32, iy + 2i32, ix + iw - 4i32, iy + ih - 2i32, 1i32, colors.accent)
+        }
+        .EndPill => {
+            rib_fill_round_box(hdc, ix, iy + 2i32, iw, ih - 4i32, ih - 4i32, colors.bg, colors.stripe_err, 2i32)
+        }
+        .ConnectorArrow => {
+            let cy = iy + ih / 2i32
+            rib_draw_line(hdc, ix, cy, ix + iw - 2i32, cy, 2i32, fg)
+            rib_draw_arrowhead_filled(hdc, ix, cy, ix + iw, cy, 5.0, 3.5, fg)
+        }
+        .CycleLayout => {
+            rib_fill_solid(hdc, ix, iy + 2i32, 6i32, 5i32, fg)
+            rib_fill_solid(hdc, ix + 8i32, iy + 2i32, 6i32, 5i32, fg)
+            rib_fill_solid(hdc, ix, iy + 9i32, 14i32, 4i32, fg)
+        }
+        .DeleteSelected => {
+            rib_draw_line(hdc, ix + 2i32, iy + 3i32, ix + iw - 2i32, iy + ih - 3i32, 2i32, fg)
+            rib_draw_line(hdc, ix + iw - 2i32, iy + 3i32, ix + 2i32, iy + ih - 3i32, 2i32, fg)
+        }
+    }
+}
+
+pub fn draw_flowchart_ribbon(
+    hdc: u64,
+    cache: GdiRenderCache,
+    colors: ChromeColors,
+    ribbon_rect: ChromeRect,
+    buttons: [FlowRibbonButton],
+    active_tool: FlowRibbonTool,
+    has_selection: bool,
+) needs { BnGdiWin32 } {
+    rib_fill_solid(hdc, ribbon_rect.x, ribbon_rect.y, ribbon_rect.w, ribbon_rect.h, colors.find_bar_bg)
+    rib_draw_line(hdc, ribbon_rect.x, ribbon_rect.y + ribbon_rect.h - 1i32, ribbon_rect.x + ribbon_rect.w, ribbon_rect.y + ribbon_rect.h - 1i32, 1i32, colors.border)
+
+    let i: u64 = 0u64
+    while i < buttons.len() {
+        let btn = buttons[i]
+        let is_active = btn.tool == active_tool
+        let is_delete = btn.tool == .DeleteSelected
+        let bg = if is_delete && has_selection {
+            colors.stripe_err
+        } else if is_active {
+            colors.accent
+        } else {
+            colors.card_bg
+        }
+        let border = if is_delete && has_selection {
+            colors.stripe_err
+        } else if is_active {
+            colors.accent
+        } else {
+            colors.border
+        }
+        let fg = if (is_delete && has_selection) || is_active {
+            0x00FFFFFFu32
+        } else if is_delete {
+            colors.stripe_err
+        } else {
+            colors.card_text
+        }
+        rib_fill_round_box(hdc, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, 6i32, bg, border, 1i32)
+        if btn.rect.w >= 54i32 {
+            let iy = btn.rect.y + (btn.rect.h - 14i32) / 2i32
+            draw_flow_ribbon_icon(hdc, btn.tool, btn.rect.x + 6i32, iy, 16i32, 14i32, fg, colors)
+            rib_draw_text(hdc, cache.font_small, btn.label, btn.rect.x + 25i32, btn.rect.y, btn.rect.w - 29i32, btn.rect.h, fg, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        } else {
+            rib_draw_text(hdc, cache.font_small, btn.label, btn.rect.x + 2i32, btn.rect.y, btn.rect.w - 4i32, btn.rect.h, fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        }
+        i = i + 1u64
+    }
+}
+
+// ---- 4. Rich Ink Ribbon (#68) ----
+@derive(Copy, Eq)
+pub enum InkRibbonHit {
+    None,
+    ColorSwatch(u32),
+    BrushSize(u32),
+    Tool(u32),
+    Undo,
+    ClearAll,
+}
+
+pub struct InkRibbonSwatchRect {
+    pub index: u32,
+    pub colorref: u32,
+    pub rect: ChromeRect,
+}
+
+pub struct InkRibbonBtnRect {
+    pub code: u32,
+    pub label: str,
+    pub rect: ChromeRect,
+}
+
+pub struct InkRibbonLayout {
+    pub ribbon_rect: ChromeRect,
+    pub swatches: Vec<InkRibbonSwatchRect>,
+    pub sizes: Vec<InkRibbonBtnRect>,
+    pub tools: Vec<InkRibbonBtnRect>,
+    pub undo_rect: ChromeRect,
+    pub clear_rect: ChromeRect,
+}
+
+// 8 Win32 COLORREF (0x00BBGGRR) swatches matching the spec.
+priv fn ink_swatch_colorref(idx: u32) -> u32 {
+    if idx == 0u32 { return 0x00EED322u32 } // Cyan     #22D3EE
+    if idx == 1u32 { return 0x0042C5F5u32 } // Yellow   #F5C542
+    if idx == 2u32 { return 0x004E3BF2u32 } // Red      #F23B4E
+    if idx == 3u32 { return 0x0081B910u32 } // Green    #10B981
+    if idx == 4u32 { return 0x00F755A8u32 } // Purple   #A855F7
+    if idx == 5u32 { return 0x001673F9u32 } // Orange   #F97316
+    if idx == 6u32 { return 0x00FCFAF8u32 } // Cream    #F8FAFC
+    0x00271811u32                            // Charcoal #111827
+}
+
+pub fn compute_ink_ribbon(ribbon_rect: ChromeRect) -> InkRibbonLayout {
+    let swatches: Vec<InkRibbonSwatchRect> = Vec.new<InkRibbonSwatchRect>()
+    let sizes: Vec<InkRibbonBtnRect> = Vec.new<InkRibbonBtnRect>()
+    let tools: Vec<InkRibbonBtnRect> = Vec.new<InkRibbonBtnRect>()
+
+    let compact = ribbon_rect.w < 1024i32
+    let x = ribbon_rect.x + 6i32
+    let gap = if compact { 3i32 } else { 4i32 }
+    let btn_h = if ribbon_rect.h > 10i32 { ribbon_rect.h - 10i32 } else { ribbon_rect.h }
+    let btn_y = ribbon_rect.y + (ribbon_rect.h - btn_h) / 2i32
+
+    // 8 color swatches
+    let sw_sz = if compact { 20i32 } else { 24i32 }
+    let sw_y = ribbon_rect.y + (ribbon_rect.h - sw_sz) / 2i32
+    let si: u32 = 0u32
+    while si < 8u32 {
+        swatches.push(InkRibbonSwatchRect {
+            index: si,
+            colorref: ink_swatch_colorref(si),
+            rect: ChromeRect { x: x, y: sw_y, w: sw_sz, h: sw_sz },
+        })
+        x = x + sw_sz + gap
+        si = si + 1u32
+    }
+    x = x + 6i32
+
+    // 4 brush sizes (0=2px, 1=4px, 2=8px, 3=16px)
+    let sz_labels: Vec<str> = Vec.new<str>()
+    sz_labels.push("2px")
+    sz_labels.push("4px")
+    sz_labels.push("8px")
+    sz_labels.push("16px")
+    let sz_w = if compact { 36i32 } else { 42i32 }
+    let zi: u64 = 0u64
+    while zi < sz_labels.len() {
+        sizes.push(InkRibbonBtnRect {
+            code: zi.to_u32(),
+            label: sz_labels[zi].clone(),
+            rect: ChromeRect { x: x, y: btn_y, w: sz_w, h: btn_h },
+        })
+        x = x + sz_w + gap
+        zi = zi + 1u64
+    }
+    x = x + 6i32
+
+    // 7 tools (0=Pen, 1=Hi, 2=Line, 3=Arrow, 4=Box, 5=Circle, 6=Eraser)
+    let tool_labels: Vec<str> = Vec.new<str>()
+    tool_labels.push("Pen")
+    tool_labels.push("Hi")
+    tool_labels.push("Line")
+    tool_labels.push("Arrow")
+    tool_labels.push("Box")
+    tool_labels.push("Circle")
+    tool_labels.push("Eraser")
+
+    let act_w = if compact { 46i32 } else { 54i32 }
+    let reserve_right = act_w * 2i32 + gap * 2i32 + 8i32
+    let tools_avail = (ribbon_rect.x + ribbon_rect.w - reserve_right) - x
+    let tool_count = 7i32
+    let raw_tw = if tools_avail > tool_count * 28i32 { (tools_avail - gap * (tool_count - 1i32)) / tool_count } else { 28i32 }
+    let tw = if raw_tw > 62i32 { 62i32 } else { raw_tw }
+
+    let ti: u64 = 0u64
+    while ti < tool_labels.len() {
+        tools.push(InkRibbonBtnRect {
+            code: ti.to_u32(),
+            label: tool_labels[ti].clone(),
+            rect: ChromeRect { x: x, y: btn_y, w: tw, h: btn_h },
+        })
+        x = x + tw + gap
+        ti = ti + 1u64
+    }
+
+    let clear_x = ribbon_rect.x + ribbon_rect.w - 6i32 - act_w
+    let undo_x = clear_x - gap - act_w
+    let undo_rect = ChromeRect { x: undo_x, y: btn_y, w: act_w, h: btn_h }
+    let clear_rect = ChromeRect { x: clear_x, y: btn_y, w: act_w, h: btn_h }
+
+    InkRibbonLayout {
+        ribbon_rect: ribbon_rect,
+        swatches: swatches,
+        sizes: sizes,
+        tools: tools,
+        undo_rect: undo_rect,
+        clear_rect: clear_rect,
+    }
+}
+
+pub fn hit_test_ink_ribbon(layout: InkRibbonLayout, x: i32, y: i32) -> InkRibbonHit {
+    let i: u64 = 0u64
+    while i < layout.swatches.len() {
+        if rib_point_in_rect(layout.swatches[i].rect, x, y) {
+            return .ColorSwatch(layout.swatches[i].index)
+        }
+        i = i + 1u64
+    }
+    let zi: u64 = 0u64
+    while zi < layout.sizes.len() {
+        if rib_point_in_rect(layout.sizes[zi].rect, x, y) {
+            return .BrushSize(layout.sizes[zi].code)
+        }
+        zi = zi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < layout.tools.len() {
+        if rib_point_in_rect(layout.tools[ti].rect, x, y) {
+            return .Tool(layout.tools[ti].code)
+        }
+        ti = ti + 1u64
+    }
+    if rib_point_in_rect(layout.undo_rect, x, y) {
+        return .Undo
+    }
+    if rib_point_in_rect(layout.clear_rect, x, y) {
+        return .ClearAll
+    }
+    .None
+}
+
+pub fn draw_ink_ribbon(
+    hdc: u64,
+    cache: GdiRenderCache,
+    colors: ChromeColors,
+    layout: InkRibbonLayout,
+    active_color_idx: u32,
+    active_size_idx: u32,
+    active_tool_code: u32,
+) needs { BnGdiWin32, BnRibbonGdi } {
+    let rr = layout.ribbon_rect
+    rib_fill_solid(hdc, rr.x, rr.y, rr.w, rr.h, colors.find_bar_bg)
+    rib_draw_line(hdc, rr.x, rr.y + rr.h - 1i32, rr.x + rr.w, rr.y + rr.h - 1i32, 1i32, colors.border)
+
+    // 1. Color swatch circles
+    let i: u64 = 0u64
+    while i < layout.swatches.len() {
+        let sw = layout.swatches[i]
+        let is_active = sw.index == active_color_idx
+        if is_active {
+            rib_draw_filled_ellipse(hdc, sw.rect.x, sw.rect.y, sw.rect.w, sw.rect.h, colors.bg, colors.accent, 2i32)
+            rib_draw_filled_ellipse(hdc, sw.rect.x + 3i32, sw.rect.y + 3i32, sw.rect.w - 6i32, sw.rect.h - 6i32, sw.colorref, sw.colorref, 1i32)
+        } else {
+            rib_draw_filled_ellipse(hdc, sw.rect.x + 1i32, sw.rect.y + 1i32, sw.rect.w - 2i32, sw.rect.h - 2i32, sw.colorref, colors.border, 1i32)
+        }
+        i = i + 1u64
+    }
+
+    // 2. Brush size buttons with dot preview
+    let zi: u64 = 0u64
+    while zi < layout.sizes.len() {
+        let sb = layout.sizes[zi]
+        let is_active = sb.code == active_size_idx
+        let bg = if is_active { colors.accent } else { colors.card_bg }
+        let border = if is_active { colors.accent } else { colors.border }
+        let fg = if is_active { 0x00FFFFFFu32 } else { colors.card_text }
+        rib_fill_round_box(hdc, sb.rect.x, sb.rect.y, sb.rect.w, sb.rect.h, 5i32, bg, border, 1i32)
+        let dot_d = if sb.code == 0u32 { 4i32 } else if sb.code == 1u32 { 6i32 } else if sb.code == 2u32 { 9i32 } else { 12i32 }
+        let dx = sb.rect.x + (sb.rect.w - dot_d) / 2i32
+        let dy = sb.rect.y + 4i32
+        if sb.rect.h >= 28i32 {
+            rib_draw_filled_ellipse(hdc, dx, dy, dot_d, dot_d, fg, fg, 1i32)
+            rib_draw_text(hdc, cache.font_small, sb.label, sb.rect.x + 2i32, sb.rect.y + sb.rect.h - 15i32, sb.rect.w - 4i32, 14i32, fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+        } else {
+            rib_draw_text(hdc, cache.font_small, sb.label, sb.rect.x + 2i32, sb.rect.y, sb.rect.w - 4i32, sb.rect.h, fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+        }
+        zi = zi + 1u64
+    }
+
+    // 3. Tool buttons
+    let ti: u64 = 0u64
+    while ti < layout.tools.len() {
+        let tb = layout.tools[ti]
+        let is_active = tb.code == active_tool_code
+        let bg = if is_active { colors.accent } else { colors.card_bg }
+        let border = if is_active { colors.accent } else { colors.border }
+        let fg = if is_active { 0x00FFFFFFu32 } else { colors.card_text }
+        rib_fill_round_box(hdc, tb.rect.x, tb.rect.y, tb.rect.w, tb.rect.h, 5i32, bg, border, 1i32)
+        rib_draw_text(hdc, cache.font_small, tb.label, tb.rect.x + 2i32, tb.rect.y, tb.rect.w - 4i32, tb.rect.h, fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+        ti = ti + 1u64
+    }
+
+    // 4. Undo & Clear buttons
+    let ur = layout.undo_rect
+    rib_fill_round_box(hdc, ur.x, ur.y, ur.w, ur.h, 5i32, colors.card_bg, colors.border, 1i32)
+    rib_draw_text(hdc, cache.font_small, "Undo", ur.x + 2i32, ur.y, ur.w - 4i32, ur.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    let cr = layout.clear_rect
+    rib_fill_round_box(hdc, cr.x, cr.y, cr.w, cr.h, 5i32, colors.card_bg, colors.stripe_err, 1i32)
+    rib_draw_text(hdc, cache.font_small, "Clear", cr.x + 2i32, cr.y, cr.w - 4i32, cr.h, colors.stripe_err, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+}
+
+// ---- 5. Infinite Canvas GDI Rendering Primitives (#66, #67, #68, #72) ----
+pub fn draw_infinite_dot_grid(
+    hdc: u64,
+    area: ChromeRect,
+    cam_x: f64,
+    cam_y: f64,
+    zoom: f64,
+    dot_color: u32,
+) needs { BnGdiWin32 } {
+    if area.w <= 0i32 || area.h <= 0i32 {
+        return
+    }
+    let safe_zoom = if zoom < 0.25 { 0.25 } else if zoom > 4.0 { 4.0 } else { zoom }
+    let raw_step = 28.0 * safe_zoom
+    let step = if raw_step < 14.0 { 14.0 } else { raw_step }
+
+    let off_x = (cam_x * safe_zoom) % step
+    let off_y = (cam_y * safe_zoom) % step
+    let start_x = area.x.to_f64() - off_x
+    let start_y = area.y.to_f64() - off_y
+    if start_x < area.x.to_f64() { start_x = start_x + step }
+    if start_y < area.y.to_f64() { start_y = start_y + step }
+
+    let br = BnGdiWin32.CreateSolidBrush(dot_color)
+    if br == 0u64 {
+        return
+    }
+    let dot_sz = if safe_zoom >= 1.5 { 3i32 } else { 2i32 }
+    let max_x = (area.x + area.w).to_f64()
+    let max_y = (area.y + area.h).to_f64()
+
+    let gy = start_y
+    while gy < max_y {
+        let iy = gy.to_i32()
+        let gx = start_x
+        while gx < max_x {
+            let ix = gx.to_i32()
+            let rc = BnRect { left: ix, top: iy, right: ix + dot_sz, bottom: iy + dot_sz }
+            let _ = BnGdiWin32.FillRect(hdc, rc, br)
+            gx = gx + step
+        }
+        gy = gy + step
+    }
+    let _ = BnGdiWin32.DeleteObject(br)
+}
+
+pub fn compute_card_delete_rect(card_rect: ChromeRect) -> ChromeRect {
+    ChromeRect {
+        x: card_rect.x + card_rect.w - 22i32,
+        y: card_rect.y,
+        w: 22i32,
+        h: 22i32,
+    }
+}
+
+pub fn compute_card_resize_rect(card_rect: ChromeRect) -> ChromeRect {
+    ChromeRect {
+        x: card_rect.x + card_rect.w - 18i32,
+        y: card_rect.y + card_rect.h - 18i32,
+        w: 18i32,
+        h: 18i32,
+    }
+}
+
+pub fn draw_selection_chrome(
+    hdc: u64,
+    cache: GdiRenderCache,
+    card_rect: ChromeRect,
+    accent_color: u32,
+    err_color: u32,
+) needs { BnGdiWin32 } {
+    if card_rect.w <= 0i32 || card_rect.h <= 0i32 {
+        return
+    }
+    rib_frame_rect(hdc, card_rect, 2i32, accent_color)
+
+    // Top-right red 'x' delete badge
+    let del = compute_card_delete_rect(card_rect)
+    rib_fill_round_box(hdc, del.x, del.y, del.w, del.h, 4i32, err_color, err_color, 1i32)
+    rib_draw_text(hdc, cache.font_bold, "x", del.x, del.y - 1i32, del.w, del.h, 0x00FFFFFFu32, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    // Bottom-right diagonal resize grip
+    let rz = compute_card_resize_rect(card_rect)
+    rib_fill_solid(hdc, rz.x, rz.y, rz.w, rz.h, accent_color)
+    rib_draw_line(hdc, rz.x + 5i32, rz.y + rz.h - 3i32, rz.x + rz.w - 3i32, rz.y + 5i32, 1i32, 0x00FFFFFFu32)
+    rib_draw_line(hdc, rz.x + 9i32, rz.y + rz.h - 3i32, rz.x + rz.w - 3i32, rz.y + 9i32, 1i32, 0x00FFFFFFu32)
+    rib_draw_line(hdc, rz.x + 13i32, rz.y + rz.h - 3i32, rz.x + rz.w - 3i32, rz.y + 13i32, 1i32, 0x00FFFFFFu32)
+}
+
+// shape_kind: 0=StartPill, 1=StepBox, 2=DecisionDiamond, 3=ServiceBox, 4=EndPill
+pub fn draw_flow_shape_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    shape_kind: u32,
+    rect: ChromeRect,
+    title: str,
+    colors: ChromeColors,
+    is_selected: bool,
+) needs { BnGdiWin32 } {
+    if rect.w <= 0i32 || rect.h <= 0i32 {
+        return
+    }
+    let pen_w = if is_selected { 3i32 } else { 2i32 }
+    if shape_kind == 0u32 {
+        // StartPill (green-accent rounded pill)
+        let border = if is_selected { colors.accent } else { colors.stripe_ok }
+        rib_fill_round_box(hdc, rect.x, rect.y, rect.w, rect.h, rect.h, colors.card_bg, border, pen_w)
+        rib_draw_text(hdc, cache.font_bold, title, rect.x + 12i32, rect.y, rect.w - 24i32, rect.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    } else if shape_kind == 1u32 {
+        // StepBox (blue-accent rounded box)
+        let border = if is_selected { colors.accent } else { colors.stripe_info }
+        rib_fill_round_box(hdc, rect.x, rect.y, rect.w, rect.h, 8i32, colors.card_bg, border, pen_w)
+        rib_draw_text(hdc, cache.font_bold, title, rect.x + 10i32, rect.y, rect.w - 20i32, rect.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    } else if shape_kind == 2u32 {
+        // DecisionDiamond (4-point Polygon with amber border)
+        let border = if is_selected { colors.accent } else { colors.stripe_warn }
+        rib_draw_polygon_diamond(hdc, rect.x, rect.y, rect.w, rect.h, colors.card_bg, border, pen_w)
+        rib_draw_text(hdc, cache.font_small, title, rect.x + 16i32, rect.y + 8i32, rect.w - 32i32, rect.h - 16i32, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    } else if shape_kind == 3u32 {
+        // ServiceBox (box with inner vertical side bars)
+        let border = colors.accent
+        rib_fill_round_box(hdc, rect.x, rect.y, rect.w, rect.h, 4i32, colors.card_bg, border, pen_w)
+        rib_draw_line(hdc, rect.x + 10i32, rect.y + 2i32, rect.x + 10i32, rect.y + rect.h - 2i32, 2i32, border)
+        rib_draw_line(hdc, rect.x + rect.w - 10i32, rect.y + 2i32, rect.x + rect.w - 10i32, rect.y + rect.h - 2i32, 2i32, border)
+        rib_draw_text(hdc, cache.font_bold, title, rect.x + 16i32, rect.y, rect.w - 32i32, rect.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    } else {
+        // EndPill (rose/err-accent rounded pill)
+        let border = if is_selected { colors.accent } else { colors.stripe_err }
+        rib_fill_round_box(hdc, rect.x, rect.y, rect.w, rect.h, rect.h, colors.card_bg, border, pen_w)
+        rib_draw_text(hdc, cache.font_bold, title, rect.x + 12i32, rect.y, rect.w - 24i32, rect.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    }
+}
+
+pub fn draw_connector_arrow_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    label: str,
+    arrow_color: u32,
+    bg_color: u32,
+    text_color: u32,
+    is_selected: bool,
+) needs { BnGdiWin32 } {
+    let w = if is_selected { 3i32 } else { 2i32 }
+    rib_draw_line(hdc, x0, y0, x1, y1, w, arrow_color)
+    rib_draw_arrowhead_filled(hdc, x0, y0, x1, y1, 10.0, 5.5, arrow_color)
+
+    if label != "" {
+        let mx = (x0 + x1) / 2i32
+        let my = (y0 + y1) / 2i32
+        let bw = if label.len() > 3u64 { 48i32 } else { 36i32 }
+        let bh = 18i32
+        rib_fill_round_box(hdc, mx - bw / 2i32, my - bh / 2i32, bw, bh, 8i32, bg_color, arrow_color, 1i32)
+        rib_draw_text(hdc, cache.font_small, label, mx - bw / 2i32, my - bh / 2i32, bw, bh, text_color, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+}
+
+// tool_code: 0=Pen, 1=Highlighter, 2=Line, 3=Arrow, 4=Box, 5=Circle, 6=Eraser
+pub fn draw_world_ink_primitive_gdi(
+    hdc: u64,
+    tool_code: u32,
+    colorref: u32,
+    width_px: i32,
+    screen_pts_x: [i32],
+    screen_pts_y: [i32],
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+) needs { BnGdiWin32, BnRibbonGdi } {
+    let w = if width_px < 1i32 { 1i32 } else { width_px }
+    if tool_code == 0u32 || tool_code == 1u32 {
+        let stroke_w = if tool_code == 1u32 { w * 2i32 } else { w }
+        let n = if screen_pts_x.len() < screen_pts_y.len() { screen_pts_x.len() } else { screen_pts_y.len() }
+        if n >= 2u64 {
+            let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, stroke_w, colorref)
+            let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+            let _ = BnGdiWin32.MoveToEx(hdc, screen_pts_x[0u64], screen_pts_y[0u64], 0u64)
+            let i: u64 = 1u64
+            while i < n {
+                let _ = BnGdiWin32.LineTo(hdc, screen_pts_x[i], screen_pts_y[i])
+                i = i + 1u64
+            }
+            let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+            if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+        }
+    } else if tool_code == 2u32 {
+        rib_draw_line(hdc, sx0, sy0, sx1, sy1, w, colorref)
+    } else if tool_code == 3u32 {
+        rib_draw_line(hdc, sx0, sy0, sx1, sy1, w, colorref)
+        rib_draw_arrowhead_filled(hdc, sx0, sy0, sx1, sy1, 10.0, 5.5, colorref)
+    } else if tool_code == 4u32 {
+        let lx = if sx0 < sx1 { sx0 } else { sx1 }
+        let ty = if sy0 < sy1 { sy0 } else { sy1 }
+        let rx = if sx0 < sx1 { sx1 } else { sx0 }
+        let by = if sy0 < sy1 { sy1 } else { sy0 }
+        rib_frame_rect(hdc, ChromeRect { x: lx, y: ty, w: rx - lx, h: by - ty }, w, colorref)
+    } else if tool_code == 5u32 {
+        let lx = if sx0 < sx1 { sx0 } else { sx1 }
+        let ty = if sy0 < sy1 { sy0 } else { sy1 }
+        let rx = if sx0 < sx1 { sx1 } else { sx0 }
+        let by = if sy0 < sy1 { sy1 } else { sy0 }
+        rib_draw_hollow_ellipse(hdc, lx, ty, rx - lx, by - ty, colorref, w)
+    }
+}
