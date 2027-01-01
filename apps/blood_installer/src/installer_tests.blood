@@ -65,10 +65,10 @@ test "uninstall entry formatting" {
     )
     assert(entry.key_name == "BloodNotes")
     assert(entry.display_name == "Blood Notes")
-    assert(entry.display_version == "26.00.2")
+    assert(entry.display_version == "26.00.3")
     assert(entry.publisher == "Void-Haven")
     assert(entry.install_location == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes")
-    assert(entry.display_icon == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes.exe")
+    assert(entry.display_icon == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes.ico")
     assert(entry.uninstall_string == "\"C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes-setup.exe\" --uninstall")
     assert(entry.no_modify)
     assert(entry.no_repair)
@@ -105,8 +105,52 @@ test "dry run plan and usage" {
     let usage = format_usage()
     assert(usage.contains("--source-dir"))
     assert(usage.contains("--install-dir"))
+    assert(usage.contains("--pack-from-dir"))
+    assert(usage.contains("--out"))
     assert(usage.contains("--silent"))
     assert(usage.contains("--uninstall"))
     assert(usage.contains("--dry-run"))
     assert(usage.contains("--help"))
+}
+
+test "parse args pack-from-dir and out" {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("--pack-from-dir")
+    args.push("D:\\release")
+    args.push("--out")
+    args.push("D:\\release\\blood-notes-setup.exe")
+
+    let opts = parse_args(args.view_of())
+    assert(opts.pack_from_dir == "D:\\release")
+    assert(opts.out_path == "D:\\release\\blood-notes-setup.exe")
+    assert(opts.invalid_arg.is_empty())
+    assert(APP_VERSION == "26.00.3")
+    assert(EMBEDDED_PAYLOAD_RES_ID == 101u32)
+}
+
+test "zip payload encode decode round-trip" {
+    let raw = std.bytes.of_str("blood-notes-payload-roundtrip-check")
+    let entries: Vec<vitae_doc.ZipEntryInput> = Vec.new<vitae_doc.ZipEntryInput>()
+    entries.push(vitae_doc.ZipEntryInput {
+        name: MAIN_EXE,
+        data: raw.clone(),
+        compress: true,
+    })
+    let encoded = match vitae_doc.encode_vitae_archive(entries.view_of()) {
+        .Ok(z) => z,
+        .Err(e) => {
+            assert(false)
+            Vec.new<u8>()
+        },
+    }
+    assert(encoded.len() > 0u64)
+    let decoded = match vitae_doc.decode_vitae_archive(encoded.view_of(), vitae_doc.default_zip_limits()) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let got = try { decoded.entries.get(MAIN_EXE)? } catch { std.NotFound { .. } => { assert(false); Vec.new<u8>() } }
+    assert(std.bytes.eq(got.view_of(), raw.view_of()))
 }

@@ -4,6 +4,8 @@ Package {
     entry: "blood_installer.main",
     deps: [
         Dep { name: "blood_win_installer_kit", allow_ffi: true },
+        Dep { name: "blood_win_pe_builder", allow_ffi: true },
+        Dep { name: "vitae_doc" },
     ],
     ffi: Ffi {
         symbols: [
@@ -18,6 +20,7 @@ Package {
                 "advapi32",
                 "ole32",
                 "uuid",
+                "imagehlp",
             ],
         },
     },
