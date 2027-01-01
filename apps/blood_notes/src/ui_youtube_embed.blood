@@ -129,6 +129,7 @@ pub fn ui_embed_youtube_url(hwnd: u64, mut ui: RuntimeUiState, raw_url: str) -> 
 pub fn ui_poll_youtube_fetches(mut ui: RuntimeUiState) -> bool needs {
     blood_win_webview.YtWinHttp,
     blood_win_text.WicExifWinApi, blood_win_text.WicExifComVtbl,
+    blood_win_text.GfxWinApi, blood_win_text.GfxComVtbl,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     std.Unsafe
 } {
@@ -163,8 +164,8 @@ pub fn ui_poll_youtube_fetches(mut ui: RuntimeUiState) -> bool needs {
                     )
                     if meta.thumb_path != "" {
                         let dec = blood_win_text.wic_decode_file_bgra(meta.thumb_path.clone())
-                        if dec.ok && dec.width > 0i32 && dec.height > 0i32 && dec.bgra.len() > 0u64 {
-                            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, meta.thumb_path, dec.width, dec.height, dec.bgra)
+                        if dec.ok && dec.width > 0u32 && dec.height > 0u32 && dec.bgra.len() > 0u64 {
+                            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, meta.thumb_path, dec.width.to_i32(), dec.height.to_i32(), dec.bgra)
                         }
                     }
                     changed = true
@@ -195,6 +196,8 @@ pub fn ui_stop_youtube_player(mut ui: RuntimeUiState) needs {
 pub fn ui_play_youtube_card(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) needs {
     blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
     blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_com.CallbackApi,
     BnActionWin32, std.Unsafe
 } {
     if card_idx >= ui.canvas_board.cards.len() {
@@ -214,7 +217,7 @@ pub fn ui_play_youtube_card(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) ne
     ui_stop_youtube_player(mut ui)
 
     if hwnd == 0u64 || vid == "" {
-        action_open_external_uri(url)
+        action_open_external_uri(hwnd, url)
         ui_show_toast(mut ui, "Opened in Browser", title)
         return
     }
@@ -239,7 +242,7 @@ pub fn ui_play_youtube_card(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) ne
             ui_show_toast(mut ui, "Playing YouTube", title)
         }
         .Err(msg) => {
-            action_open_external_uri(url)
+            action_open_external_uri(hwnd, url)
             ui_show_toast(mut ui, "Opened in Browser", msg)
         }
     }
@@ -281,6 +284,8 @@ pub fn ui_sync_youtube_webview_bounds(mut ui: RuntimeUiState) needs {
 pub fn ui_handle_youtube_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, my: i32) -> bool needs {
     blood_win_webview.Wv2WinApi, blood_win_webview.Wv2ComVtbl, blood_win_webview.Wv2Sym,
     blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_com.CallbackApi,
     BnActionWin32, std.Unsafe
 } {
     let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
@@ -323,7 +328,7 @@ pub fn ui_handle_youtube_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, 
                     }
                     .OpenBrowser => {
                         ui.selected_card_id = cid
-                        action_open_external_uri(ui.canvas_board.cards[ci].youtube_url.clone())
+                        action_open_external_uri(hwnd, ui.canvas_board.cards[ci].youtube_url.clone())
                         return true
                     }
                     .VideoArea => {

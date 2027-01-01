@@ -165,6 +165,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             blood_win_webview.Wv2Sym,
             blood_win_webview.YtWinHttp,
             blood_win_webview.YtSym,
+            blood_win_com.CallbackApi,
         } {
             // Zero-console GUI launch: detach console when not running CLI flags.
             let _ = BnWin32Ui.FreeConsole()
