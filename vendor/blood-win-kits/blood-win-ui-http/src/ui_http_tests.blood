@@ -273,27 +273,24 @@ test "https_request returns None for injected method host path or headers" {
 
 test "tls awslc live provider links and initializes cleanly on windows x64" {
     provide { tls.awslc.Sys, tls.awslc.Live } {
-        let ok = try {
-            let sname = tls.ServerName.parse("example.com")?
-            let now = std.time.parse_rfc3339("2027-01-01T00:00:00Z")?
-            let roots = std.sync.Shared.new(tls.TrustStore.from_pem("")?)
-            let alpn: [str] = []
-            let sigs: [tls.SigScheme] = []
-            let groups: [tls.Group] = []
-            let conn_opt = try {
-                Option.Some(tls.Tls.open_client(sname, roots, alpn, sigs, groups, [0u8; 32], now)?)
-            } catch { _ => Option<tls.Conn>.None }
+        let sname = tls.ServerName.parse("example.com")?
+        let now = std.time.parse_rfc3339("2027-01-01T00:00:00Z")?
+        let roots = std.sync.Shared.new(tls.TrustStore.from_pem("")?)
+        defer {
             std.sync.Shared.release(move roots)
-            match conn_opt {
-                .Some(conn) => {
-                    let alive = tls.Tls.is_alive(conn)
-                    tls.Tls.close(move conn)
-                    !alive
-                }
-                .None => true
-            }
-        } catch { _ => true }
-        assert ok
+        }
+        let alpn: [str] = []
+        let sigs: [tls.SigScheme] = []
+        let groups: [tls.Group] = []
+        let conn = tls.Tls.open_client(sname, roots, alpn, sigs, groups, [0u8; 32], now)?
+        defer {
+            tls.Tls.close(move conn)
+        }
+        let rx = Vec.new<u8>()
+        let tx = Vec.new<u8>()
+        let _step = tls.Tls.step(conn, mut rx, mut tx)?
+        assert tx.len() > 0u64 && tx[0] == 0x16u8
+        assert !tls.Tls.is_alive(conn)
     }
 }
 

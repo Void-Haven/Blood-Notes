@@ -181,9 +181,7 @@ test "crypto awslc live provider hmac_sha256 executes cleanly on windows x64" {
     provide { crypto.awslc.Sys, crypto.awslc.Live } {
         let key = std.bytes.of_str("key")
         let msg = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
-        let tag_opt = try {
-            Option.Some(crypto.Crypto.hmac_sha256(key, msg)?)
-        } catch { _ => Option<[u8; 32]>.None }
-        assert tag_opt is .Some(tag) && tag[0] == 0xF7u8 && tag[1] == 0xBCu8 && tag[31] == 0xD8u8
+        let tag = crypto.Crypto.hmac_sha256(key, msg)?
+        assert tag[0] == 0xF7u8 && tag[1] == 0xBCu8 && tag[31] == 0xD8u8
     }
 }
