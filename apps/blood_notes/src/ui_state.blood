@@ -145,6 +145,9 @@ pub struct RuntimeUiState {
     pub armed_click_active: bool
     pub armed_world_x: f64
     pub armed_world_y: f64
+    pub panning_image_card_id: str
+    pub image_pan_last_x: i32
+    pub image_pan_last_y: i32
     pub last_edit_kind: u32
 }
 
@@ -251,7 +254,293 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         armed_click_active: false,
         armed_world_x: 0.0,
         armed_world_y: 0.0,
+        panning_image_card_id: "",
+        image_pan_last_x: 0i32,
+        image_pan_last_y: 0i32,
         last_edit_kind: LAST_EDIT_TEXT,
+    }
+}
+
+pub fn ui_canvas_vp_dims(ui: RuntimeUiState) -> (f64, f64) {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    let vw = if vp.w > 0i32 { vp.w.to_f64() } else { 800.0 }
+    let vh = if vp.h > 0i32 { vp.h.to_f64() } else { 600.0 }
+    (vw, vh)
+}
+
+pub fn ui_pause_active_video(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx != 0u64 {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+    }
+    ui.active_video_playing = false
+}
+
+pub fn ui_close_active_video(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi, std.Unsafe } {
+    if ui.active_video_ctx != 0u64 {
+        blood_win_media.live_video_close(ui.active_video_ctx)
+        ui.active_video_ctx = 0u64
+    }
+    ui.active_video_card_id = ""
+    ui.active_video_playing = false
+    ui.active_video_frame_seq = 0u64
+}
+
+pub fn ui_auto_pause_if_video_offscreen(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx == 0u64 || !ui.active_video_playing || ui.active_video_card_id == "" {
+        return
+    }
+    let (vw, vh) = ui_canvas_vp_dims(ui)
+    if !vitae_doc.canvas_is_card_visible(ui.canvas_board, ui.active_video_card_id, vw, vh) {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        ui.active_video_playing = false
+        ui.app.status_message = "Video paused (off-screen)"
+    }
+}
+
+pub fn ui_poll_active_video_frame(mut ui: RuntimeUiState) -> bool needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx == 0u64 || ui.active_video_card_id == "" {
+        return false
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let fw: i32 = 0i32
+    let fh: i32 = 0i32
+    let pos_ms: u64 = 0u64
+    let dur_ms: u64 = 0u64
+    let fseq: u64 = 0u64
+    let is_playing = false
+    let got = blood_win_media.live_video_poll_state(
+        ui.active_video_ctx,
+        mut buf,
+        mut fw,
+        mut fh,
+        mut pos_ms,
+        mut dur_ms,
+        mut fseq,
+        mut is_playing,
+    )
+    ui.active_video_playing = is_playing
+    ui.active_video_frame_seq = fseq
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.active_video_card_id) {
+        .Some(ci) => {
+            ui.canvas_board.cards[ci].video_pos_ms = pos_ms
+            if dur_ms > 0u64 {
+                ui.canvas_board.cards[ci].duration_ms = dur_ms
+            }
+            if got && fw > 0i32 && fh > 0i32 && buf.len() > 0u64 {
+                let key = ui.canvas_board.cards[ci].asset_sha256.clone()
+                let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, key, fw, fh, buf)
+            }
+            return true
+        }
+        .None => return false
+    }
+}
+
+pub fn ui_active_video_toggle_play(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) needs {
+    blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym, blood_win_media.CaptureWinApi, std.Unsafe
+} {
+    if card_idx >= ui.canvas_board.cards.len() {
+        return
+    }
+    let card_id = ui.canvas_board.cards[card_idx].id.clone()
+    let media_path = ui.canvas_board.cards[card_idx].asset_sha256.clone()
+    if media_path == "" {
+        ui_show_toast(mut ui, "Video Missing", "No MP4 file attached to this card")
+        return
+    }
+    // Strictly 1 active video plays at a time
+    if ui.active_video_ctx != 0u64 && ui.active_video_card_id != card_id {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        blood_win_media.live_video_close(ui.active_video_ctx)
+        ui.active_video_ctx = 0u64
+        ui.active_video_card_id = ""
+        ui.active_video_playing = false
+    }
+    if ui.active_video_ctx == 0u64 {
+        let ctx = blood_win_media.live_video_open(media_path, hwnd, BN_WM_APP_VIDEO_FRAME)
+        if ctx == 0u64 {
+            ui_show_toast(mut ui, "Video Open Failed", media_path)
+            return
+        }
+        ui.active_video_ctx = ctx
+        ui.active_video_card_id = card_id
+        blood_win_media.live_video_set_volume(ctx, ui.canvas_board.cards[card_idx].video_volume)
+        blood_win_media.live_video_set_muted(ctx, ui.canvas_board.cards[card_idx].video_muted)
+        blood_win_media.live_video_set_loop(ctx, ui.canvas_board.cards[card_idx].video_loop)
+        blood_win_media.live_video_play(ctx)
+        ui.active_video_playing = true
+        ui.app.status_message = "Playing video"
+    } else if ui.active_video_playing {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        ui.active_video_playing = false
+        ui.app.status_message = "Video paused"
+    } else {
+        blood_win_media.live_video_play(ui.active_video_ctx)
+        ui.active_video_playing = true
+        ui.app.status_message = "Playing video"
+    }
+}
+
+pub fn ui_handle_video_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, my: i32) -> bool needs {
+    blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym, blood_win_media.CaptureWinApi, std.Unsafe
+} {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if !rect_hit(vp, mx, my) || ui.ink_ribbon_open || ui.active_flow_tool != FlowRibbonTool.Select {
+        return false
+    }
+    // Check topmost video card under pointer
+    let n = ui.canvas_board.cards.len()
+    let k: u64 = 0u64
+    while k < n {
+        let ci = n - 1u64 - k
+        let card_id = ui.canvas_board.cards[ci].id.clone()
+        let cx = ui.canvas_board.cards[ci].x
+        let cy = ui.canvas_board.cards[ci].y
+        let cw = ui.canvas_board.cards[ci].w
+        let ch = ui.canvas_board.cards[ci].h
+        let is_video = match ui.canvas_board.cards[ci].kind {
+            .VideoClipCard => true
+            _ => false
+        }
+        if is_video {
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, cx, cy, vp.x.to_f64(), vp.y.to_f64())
+            let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, cx + cw, cy + ch, vp.x.to_f64(), vp.y.to_f64())
+            let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+            if rect_hit(cr, mx, my) {
+                let vc = compute_video_card_controls(cr)
+                let vhit = hit_test_video_card_controls(vc, mx, my)
+                match vhit {
+                    .PlayPause => {
+                        ui.selected_card_id = card_id
+                        ui_active_video_toggle_play(hwnd, mut ui, ci)
+                        return true
+                    }
+                    .VideoArea => {
+                        ui.selected_card_id = card_id
+                        ui_active_video_toggle_play(hwnd, mut ui, ci)
+                        return true
+                    }
+                    .SeekRatio(ratio) => {
+                        ui.selected_card_id = card_id.clone()
+                        let dur = ui.canvas_board.cards[ci].duration_ms
+                        let target_ms = (dur.to_f64() * ratio).to_u64()
+                        ui.canvas_board.cards[ci].video_pos_ms = target_ms
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_seek_ms(ui.active_video_ctx, target_ms)
+                        }
+                        return true
+                    }
+                    .VolumeRatio(ratio) => {
+                        ui.selected_card_id = card_id.clone()
+                        ui.canvas_board.cards[ci].video_volume = ratio
+                        ui.canvas_board.cards[ci].video_muted = false
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_volume(ui.active_video_ctx, ratio)
+                            blood_win_media.live_video_set_muted(ui.active_video_ctx, false)
+                        }
+                        return true
+                    }
+                    .MuteToggle => {
+                        ui.selected_card_id = card_id.clone()
+                        let next_m = !ui.canvas_board.cards[ci].video_muted
+                        ui.canvas_board.cards[ci].video_muted = next_m
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_muted(ui.active_video_ctx, next_m)
+                        }
+                        return true
+                    }
+                    .LoopToggle => {
+                        ui.selected_card_id = card_id.clone()
+                        let next_l = !ui.canvas_board.cards[ci].video_loop
+                        ui.canvas_board.cards[ci].video_loop = next_l
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_loop(ui.active_video_ctx, next_l)
+                        }
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+pub fn ui_canvas_lbuttondblclk(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if !rect_hit(vp, x, y) {
+        return false
+    }
+    let n = ui.canvas_board.cards.len()
+    let k: u64 = 0u64
+    while k < n {
+        let ci = n - 1u64 - k
+        let card = ui.canvas_board.cards[ci]
+        let is_media = match card.kind {
+            .ImageCard => true
+            .VideoClipCard => true
+            _ => false
+        }
+        if is_media {
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
+            let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x + card.w, card.y + card.h, vp.x.to_f64(), vp.y.to_f64())
+            let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+            if rect_hit(cr, x, y) {
+                ui.fullscreen_card_id = card.id.clone()
+                ui.selected_card_id = card.id.clone()
+                ui.app.status_message = "Fullscreen view (Esc to return)"
+                return true
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+pub fn ui_active_text_card_caret_screen(ui: RuntimeUiState) -> (i32, i32, bool) {
+    if ui.editing_card_id == "" {
+        return (0i32, 0i32, false)
+    }
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+        .Some(ci) => {
+            let card = ui.canvas_board.cards[ci]
+            let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+            let vp = ui_canvas_viewport_rect(layout, ui)
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
+            let c_pos = ui.editing_caret_byte.to_i32()
+            let cx = x0.to_i32() + 12i32 + (c_pos % 28i32) * 7i32
+            let cy = y0.to_i32() + 10i32 + (c_pos / 28i32) * 18i32
+            (cx, cy, true)
+        }
+        .None => (0i32, 0i32, false)
+    }
+}
+
+pub fn ui_select_all(mut ui: RuntimeUiState) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let text = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                ui.editing_sel_anchor = 0u64
+                ui.editing_caret_byte = std.bytes.of_str(text).len()
+            }
+            .None => {}
+        }
+        return
+    }
+    if ui_has_active_tab(ui) {
+        let len = vitae_doc.pt_byte_len(ui.app.tabs[ui.app.active_tab].doc.active_text)
+        ui.sel_anchor_byte = 0u64
+        ui.caret_byte = len
+        ui_sync_caret(mut ui)
     }
 }
 
@@ -472,19 +761,49 @@ priv fn ui_card_is_text_body(kind: vitae_doc.CanvasCardKind) -> bool {
     }
 }
 
+priv fn ui_splice_utf8(s: str, start_b: u64, end_b: u64, insert: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let lo = if start_b > n { n } else { start_b }
+    let hi = if end_b > n { n } else { end_b }
+    let a = if lo <= hi { lo } else { hi }
+    let z = if lo <= hi { hi } else { lo }
+    let out = std.bytes.Bytes.new()
+    if a > 0u64 { out.push_bytes(b[0u64..a]) }
+    let ins_b = std.bytes.of_str(insert)
+    if ins_b.len() > 0u64 { out.push_bytes(ins_b.view_of()) }
+    if z < n { out.push_bytes(b[z..n]) }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
 priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> bool {
-    if ui.selected_card_id == "" {
+    let target = if ui.editing_card_id != "" { ui.editing_card_id.clone() } else { ui.selected_card_id.clone() }
+    if target == "" {
         return false
     }
-    match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
+    match ui_canvas_find_card_idx(ui.canvas_board, target) {
         .Some(ci) => {
-            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
-                let prev = ui.canvas_board.cards[ci].body.clone()
-                ui.canvas_board.cards[ci].body = "${prev}${text}"
+            let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui.canvas_board.cards[ci].body.clone()
             } else {
-                let prev = ui.canvas_board.cards[ci].title.clone()
-                ui.canvas_board.cards[ci].title = "${prev}${text}"
+                ui.canvas_board.cards[ci].title.clone()
             }
+            let cur_len = std.bytes.of_str(cur).len()
+            let sel_a = if ui.editing_sel_anchor > cur_len { cur_len } else { ui.editing_sel_anchor }
+            let sel_b = if ui.editing_caret_byte > cur_len { cur_len } else { ui.editing_caret_byte }
+            let lo = if sel_a <= sel_b { sel_a } else { sel_b }
+            let hi = if sel_a <= sel_b { sel_b } else { sel_a }
+            let updated = ui_splice_utf8(cur, lo, hi, text)
+            let new_caret = lo + std.bytes.of_str(text).len()
+            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui.canvas_board.cards[ci].body = updated
+            } else {
+                ui.canvas_board.cards[ci].title = updated
+            }
+            ui.editing_card_id = target
+            ui.editing_caret_byte = new_caret
+            ui.editing_sel_anchor = new_caret
             ui.last_edit_kind = LAST_EDIT_CANVAS
             if ui_has_active_tab(ui) {
                 ui.app.tabs[ui.app.active_tab].dirty = true
@@ -496,15 +815,46 @@ priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> 
 }
 
 priv fn ui_canvas_backspace_selected_card(mut ui: RuntimeUiState) -> bool {
-    if ui.selected_card_id == "" {
+    let target = if ui.editing_card_id != "" { ui.editing_card_id.clone() } else { ui.selected_card_id.clone() }
+    if target == "" {
         return false
     }
-    match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
+    match ui_canvas_find_card_idx(ui.canvas_board, target) {
         .Some(ci) => {
-            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
-                ui.canvas_board.cards[ci].body = pop_last_utf8_char(ui.canvas_board.cards[ci].body)
+            let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui.canvas_board.cards[ci].body.clone()
             } else {
-                ui.canvas_board.cards[ci].title = pop_last_utf8_char(ui.canvas_board.cards[ci].title)
+                ui.canvas_board.cards[ci].title.clone()
+            }
+            let raw = std.bytes.of_str(cur)
+            let b = raw.view_of()
+            let cur_len = b.len()
+            let sel_a = if ui.editing_sel_anchor > cur_len { cur_len } else { ui.editing_sel_anchor }
+            let sel_b = if ui.editing_caret_byte > cur_len { cur_len } else { ui.editing_caret_byte }
+            if sel_a != sel_b {
+                let lo = if sel_a <= sel_b { sel_a } else { sel_b }
+                let hi = if sel_a <= sel_b { sel_b } else { sel_a }
+                let updated = ui_splice_utf8(cur, lo, hi, "")
+                if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body = updated
+                } else {
+                    ui.canvas_board.cards[ci].title = updated
+                }
+                ui.editing_caret_byte = lo
+                ui.editing_sel_anchor = lo
+            } else if sel_b > 0u64 {
+                let prev = sel_b - 1u64
+                while prev > 0u64 && (b[prev] & 0xC0u8) == 0x80u8 {
+                    prev = prev - 1u64
+                }
+                let updated = ui_splice_utf8(cur, prev, sel_b, "")
+                if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body = updated
+                } else {
+                    ui.canvas_board.cards[ci].title = updated
+                }
+                ui.editing_caret_byte = prev
+                ui.editing_sel_anchor = prev
             }
             ui.last_edit_kind = LAST_EDIT_CANVAS
             if ui_has_active_tab(ui) {
@@ -523,6 +873,20 @@ pub fn ui_canvas_pan_begin(mut ui: RuntimeUiState, x: i32, y: i32) {
 }
 
 pub fn ui_canvas_pointer_move(mut ui: RuntimeUiState, x: i32, y: i32, shift_held: bool) -> bool {
+    if ui.panning_image_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.panning_image_card_id) {
+            .Some(ci) => {
+                let dx = (x - ui.image_pan_last_x).to_f64()
+                let dy = (y - ui.image_pan_last_y).to_f64()
+                ui.canvas_board.cards[ci].img_pan_x = ui.canvas_board.cards[ci].img_pan_x + dx
+                ui.canvas_board.cards[ci].img_pan_y = ui.canvas_board.cards[ci].img_pan_y + dy
+                ui.image_pan_last_x = x
+                ui.image_pan_last_y = y
+            }
+            .None => {}
+        }
+        return true
+    }
     if ui.panning_canvas {
         let dx = (x - ui.pan_last_x).to_f64()
         let dy = (y - ui.pan_last_y).to_f64()
@@ -586,6 +950,7 @@ pub fn ui_canvas_pointer_move(mut ui: RuntimeUiState, x: i32, y: i32, shift_held
 
 pub fn ui_canvas_pointer_up(mut ui: RuntimeUiState) {
     ui.panning_canvas = false
+    ui.panning_image_card_id = ""
     ui.dragging_card_id = ""
     ui.resizing_card_id = ""
     if ui.world_ink_dragging {
@@ -665,9 +1030,9 @@ pub fn ui_canvas_rbuttondown(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
 }
 
 pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_held: bool) {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
     if ctrl_held {
-        let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
-        let vp = ui_canvas_viewport_rect(layout, ui)
         let factor = if delta > 0i32 { 1.12 } else { 0.8928571428571429 }
         ui.canvas_board.camera = vitae_doc.camera_zoom_at_cursor(
             ui.canvas_board.camera,
@@ -681,12 +1046,40 @@ pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_
         ui.app.status_message = "Zoom ${pct}%"
         return
     }
-    {
-        let step_y = (delta / 120i32).to_f64() * 48.0
-        ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
-        return
+    // Zoom inside ImageCard when scrolling over an image card without Ctrl
+    if rect_hit(vp, x, y) {
+        let n = ui.canvas_board.cards.len()
+        let k: u64 = 0u64
+        while k < n {
+            let ci = n - 1u64 - k
+            let card = ui.canvas_board.cards[ci]
+            let is_img = match card.kind {
+                .ImageCard => true
+                _ => false
+            }
+            if is_img {
+                let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
+                let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x + card.w, card.y + card.h, vp.x.to_f64(), vp.y.to_f64())
+                let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+                if rect_hit(cr, x, y) {
+                    let factor = if delta > 0i32 { 1.15 } else { 0.8695652173913043 }
+                    let nz = card.img_zoom * factor
+                    let clamped = if nz < 1.0 { 1.0 } else if nz > 8.0 { 8.0 } else { nz }
+                    ui.canvas_board.cards[ci].img_zoom = clamped
+                    if clamped <= 1.01 {
+                        ui.canvas_board.cards[ci].img_pan_x = 0.0
+                        ui.canvas_board.cards[ci].img_pan_y = 0.0
+                    }
+                    let ipct = (clamped * 100.0 + 0.5).to_i32()
+                    ui.app.status_message = "Image zoom ${ipct}%"
+                    return
+                }
+            }
+            k += 1u64
+        }
     }
-    ui_scroll_wheel(mut ui, delta)
+    let step_y = (delta / 120i32).to_f64() * 48.0
+    ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
 }
 
 pub fn ui_is_dark(ui: RuntimeUiState) -> bool {
@@ -802,7 +1195,22 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
         ui.app.find.replacement = "${ui.app.find.replacement}${text}"
         return
     }
-    if ui.selected_card_id != "" {
+    if ui.editing_card_id == "" && ui.armed_click_active {
+        vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+        let new_id = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, ui.armed_world_x, ui.armed_world_y, text)
+        let blen = std.bytes.of_str(text).len()
+        ui.selected_card_id = new_id.clone()
+        ui.editing_card_id = new_id
+        ui.editing_caret_byte = blen
+        ui.editing_sel_anchor = blen
+        ui.armed_click_active = false
+        ui.last_edit_kind = LAST_EDIT_CANVAS
+        if ui_has_active_tab(ui) {
+            ui.app.tabs[ui.app.active_tab].dirty = true
+        }
+        return
+    }
+    if ui.editing_card_id != "" || ui.selected_card_id != "" {
         if ui_canvas_append_to_selected_card(mut ui, text) {
             return
         }
@@ -916,6 +1324,51 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
 }
 
 pub fn ui_handle_delete(mut ui: RuntimeUiState) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                let raw = std.bytes.of_str(cur)
+                let b = raw.view_of()
+                let n = b.len()
+                let sa = if ui.editing_sel_anchor > n { n } else { ui.editing_sel_anchor }
+                let sb = if ui.editing_caret_byte > n { n } else { ui.editing_caret_byte }
+                if sa != sb {
+                    let lo = if sa <= sb { sa } else { sb }
+                    let hi = if sa <= sb { sb } else { sa }
+                    let updated = ui_splice_utf8(cur, lo, hi, "")
+                    if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                        ui.canvas_board.cards[ci].body = updated
+                    } else {
+                        ui.canvas_board.cards[ci].title = updated
+                    }
+                    ui.editing_caret_byte = lo
+                    ui.editing_sel_anchor = lo
+                    ui.last_edit_kind = LAST_EDIT_CANVAS
+                    return
+                } else if sb < n {
+                    let next = sb + 1u64
+                    while next < n && (b[next] & 0xC0u8) == 0x80u8 {
+                        next += 1u64
+                    }
+                    let updated = ui_splice_utf8(cur, sb, next, "")
+                    if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                        ui.canvas_board.cards[ci].body = updated
+                    } else {
+                        ui.canvas_board.cards[ci].title = updated
+                    }
+                    ui.editing_sel_anchor = sb
+                    ui.last_edit_kind = LAST_EDIT_CANVAS
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
     if (ui.selected_card_id != "" || ui.selected_conn_id != "") {
         let _ = ui_canvas_delete_selected(mut ui)
         return
@@ -946,6 +1399,50 @@ pub fn ui_handle_delete(mut ui: RuntimeUiState) {
 }
 
 pub fn ui_move_caret(mut ui: RuntimeUiState, vk: u64) {
+    ui_move_caret_ex(mut ui, vk, false)
+}
+
+pub fn ui_move_caret_ex(mut ui: RuntimeUiState, vk: u64, shift_held: bool) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                let raw = std.bytes.of_str(cur)
+                let b = raw.view_of()
+                let n = b.len()
+                let p = if ui.editing_caret_byte > n { n } else { ui.editing_caret_byte }
+                if vk == BN_VK_LEFT {
+                    if p > 0u64 {
+                        p = p - 1u64
+                        while p > 0u64 && (b[p] & 0xC0u8) == 0x80u8 { p = p - 1u64 }
+                    }
+                } else if vk == BN_VK_RIGHT {
+                    if p < n {
+                        p = p + 1u64
+                        while p < n && (b[p] & 0xC0u8) == 0x80u8 { p = p + 1u64 }
+                    }
+                } else if vk == BN_VK_HOME {
+                    p = 0u64
+                } else if vk == BN_VK_END {
+                    p = n
+                } else if vk == BN_VK_UP {
+                    p = if p > 28u64 { p - 28u64 } else { 0u64 }
+                } else if vk == BN_VK_DOWN {
+                    p = if p + 28u64 < n { p + 28u64 } else { n }
+                }
+                ui.editing_caret_byte = p
+                if !shift_held {
+                    ui.editing_sel_anchor = p
+                }
+                return
+            }
+            .None => {}
+        }
+    }
     if !ui_has_active_tab(ui) {
         return
     }
@@ -1045,6 +1542,11 @@ pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
 }
 
 pub fn ui_handle_escape(mut ui: RuntimeUiState) {
+    if ui.fullscreen_card_id != "" {
+        ui.fullscreen_card_id = ""
+        ui.app.status_message = "Returned to canvas"
+        return
+    }
     if ui.settings_open {
         ui.settings_open = false
         return
@@ -1518,12 +2020,38 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                     ui.selected_card_id = id.clone()
                     ui.selected_conn_id = ""
                     ui.editing_card_id = id.clone()
+                    ui.armed_click_active = false
                     match ui_canvas_find_card_idx(ui.canvas_board, id) {
                         .Some(ci) => {
+                            let c = ui.canvas_board.cards[ci]
+                            let (sx0, sy0) = vitae_doc.world_to_screen(ui.canvas_board.camera, c.x, c.y, vp.x.to_f64(), vp.y.to_f64())
+                            let (sx1, sy1) = vitae_doc.world_to_screen(ui.canvas_board.camera, c.x + c.w, c.y + c.h, vp.x.to_f64(), vp.y.to_f64())
+                            let cr = ChromeRect { x: sx0.to_i32(), y: sy0.to_i32(), w: (sx1 - sx0).to_i32(), h: (sy1 - sy0).to_i32() }
+                            let is_img = match c.kind { .ImageCard => true, _ => false }
+                            let is_txt = ui_card_is_text_body(c.kind)
+                            if is_img && c.img_zoom > 1.01 && y >= cr.y + IMAGE_CARD_HEADER_H {
+                                ui.panning_image_card_id = id.clone()
+                                ui.image_pan_last_x = x
+                                ui.image_pan_last_y = y
+                                return .Handled
+                            }
+                            if is_txt {
+                                let rel_x = if x > cr.x + 12i32 { x - (cr.x + 12i32) } else { 0i32 }
+                                let rel_y = if y > cr.y + 10i32 { y - (cr.y + 10i32) } else { 0i32 }
+                                let approx = ((rel_y / 18i32) * 28i32 + (rel_x / 7i32)).to_u64()
+                                let body_len = std.bytes.of_str(c.body).len()
+                                let clamped = if approx > body_len { body_len } else { approx }
+                                ui.editing_caret_byte = clamped
+                                ui.editing_sel_anchor = clamped
+                            } else {
+                                let tlen = std.bytes.of_str(c.title).len()
+                                ui.editing_caret_byte = tlen
+                                ui.editing_sel_anchor = tlen
+                            }
                             vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
                             ui.dragging_card_id = id
-                            ui.drag_offset_wx = wx - ui.canvas_board.cards[ci].x
-                            ui.drag_offset_wy = wy - ui.canvas_board.cards[ci].y
+                            ui.drag_offset_wx = wx - c.x
+                            ui.drag_offset_wy = wy - c.y
                         }
                         .None => {}
                     }
@@ -1567,16 +2095,15 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                             return .Handled
                         }
                         .None => {
-                            // Click-anywhere new text card!
-                            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
-                            let new_id = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, wx, wy, "")
-                            ui.selected_card_id = new_id.clone()
-                            ui.editing_card_id = new_id
-                            ui.last_edit_kind = LAST_EDIT_CANVAS
-                            if ui_has_active_tab(ui) {
-                                ui.app.tabs[ui.app.active_tab].dirty = true
-                            }
-                            ui.app.status_message = "New card — type or dictate anywhere"
+                            // Arm click-empty-canvas spot; TextCard is created on first WM_CHAR or dictation!
+                            ui.selected_card_id = ""
+                            ui.editing_card_id = ""
+                            ui.editing_caret_byte = 0u64
+                            ui.editing_sel_anchor = 0u64
+                            ui.armed_click_active = true
+                            ui.armed_world_x = wx
+                            ui.armed_world_y = wy
+                            ui.app.status_message = "Click armed — start typing or dictating"
                             return .Handled
                         }
                     }

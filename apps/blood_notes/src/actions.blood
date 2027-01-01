@@ -655,22 +655,25 @@ pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, 
     let qpc = blood_win_storage.qpc_now()
     let out_path = "${base_dir}\\cap_${qpc}.png"
 
-    // Optimistic preview insert (< 25ms UI thread block!)
+    // Optimistic preview insert (< 25ms UI thread block!) + per-card LRU cache
     ui.cached_thumb_path = out_path.clone()
     ui.cached_thumb_w = cap_w
     ui.cached_thumb_h = cap_h
-    ui.cached_thumb_bgra = bgra
+    ui.cached_thumb_bgra = bgra.clone()
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), cap_w, cap_h, bgra)
     let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${cap_w}x${cap_h})")
-    let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
+    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
     let card_id = vitae_doc.canvas_add_image_card(
         mut ui.canvas_board,
-        60.0,
+        cx,
         cy,
         cap_w.to_u32(),
         cap_h.to_u32(),
         out_path.clone(),
         "Screenshot (${cap_w}x${cap_h})",
     )
+    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, card_id, vp_w, vp_h)
     ui.selected_card_id = card_id
     ui.last_edit_kind = LAST_EDIT_CANVAS
     ui_show_toast(mut ui, "Screenshot Captured", out_path.clone())
@@ -815,14 +818,28 @@ pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, Bn
             ui.cached_thumb_path = cap_path.clone()
             ui.cached_thumb_w = cap_w
             ui.cached_thumb_h = cap_h
-            ui.cached_thumb_bgra = bgra
+            ui.cached_thumb_bgra = bgra.clone()
+            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, cap_path.clone(), cap_w, cap_h, bgra)
             let _ = spawn_bg_png_save(ui.cached_thumb_bgra.view_of(), cap_w, cap_h, cap_path.clone(), 0u64)
         }
         .None => {}
     }
 
     if !blood_win_storage.file_exists(worker_path) {
-        ui_show_toast(mut ui, "ONNX Worker Missing", "Expected sibling worker at ${worker_path}")
+        let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+        let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+        let tr_id = vitae_doc.canvas_add_translation_card(
+            mut ui.canvas_board,
+            cx,
+            cy,
+            "Captured region (${cap_w}x${cap_h})",
+            "Expected sibling worker at ${worker_path}",
+            cap_path.clone(),
+        )
+        vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
+        ui.selected_card_id = tr_id
+        ui.last_edit_kind = LAST_EDIT_CANVAS
+        ui_show_toast(mut ui, "ONNX Worker Missing", cap_path)
         return
     }
     let dll_opt = resolve_onnx_dll_auto(app_dir)
@@ -840,28 +857,107 @@ pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, Bn
                 "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
                 "Translate pipeline ready (${tts_tag}) | ${dll_path}",
             )
-            let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
+            let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+            let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
             let tr_id = vitae_doc.canvas_add_translation_card(
                 mut ui.canvas_board,
-                80.0,
+                cx,
                 cy,
                 "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
                 "Translate pipeline ready (${tts_tag}) | ${dll_path}",
-                cap_path,
+                cap_path.clone(),
             )
+            vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
             ui.selected_card_id = tr_id
             ui.last_edit_kind = LAST_EDIT_CANVAS
-            ui_show_toast(mut ui, "Translate Ready", "${ocr_tag} | ${tts_tag}")
+            ui_show_toast(mut ui, "Translate Ready", cap_path)
         }
         .None => {
-            ui_show_toast(mut ui, "ONNX DLL >= 1.18 Needed", "System32 v1.10 rejected; stage onnxruntime.dll >= 1.18 in %LOCALAPPDATA%\\BloodNotes\\bin\\")
+            let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+            let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+            let tr_id = vitae_doc.canvas_add_translation_card(
+                mut ui.canvas_board,
+                cx,
+                cy,
+                "Captured region (${cap_w}x${cap_h})",
+                "System32 v1.10 rejected; stage onnxruntime.dll >= 1.18 in %LOCALAPPDATA%\\BloodNotes\\bin\\",
+                cap_path.clone(),
+            )
+            vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
+            ui.selected_card_id = tr_id
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            ui_show_toast(mut ui, "ONNX DLL >= 1.18 Needed", cap_path)
         }
     }
 }
 
+// ---- Shared helper: insert finalized MP4 recording as live VideoClipCard ----
+
+pub fn action_finish_recording_into_card(
+    mut ui: RuntimeUiState,
+    mp4_path: str,
+    thumb_bgra: Vec<u8>,
+    cap_w: i32,
+    cap_h: i32,
+    dur_ms: u64,
+) needs {
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe,
+} {
+    let eff_w = if cap_w > 0i32 { cap_w } else { 560i32 }
+    let eff_h = if cap_h > 0i32 { cap_h } else { 315i32 }
+    let eff_dur = if dur_ms > 0u64 { dur_ms } else { 1000u64 }
+    let key_bgra = thumb_bgra.clone()
+    if key_bgra.len() == 0u64 {
+        let first = blood_win_media.live_video_extract_first_frame(mp4_path)
+        if first.ok && first.width > 0i32 && first.height > 0i32 && first.bgra.len() > 0u64 {
+            eff_w = first.width
+            eff_h = first.height
+            if first.duration_ms > 0u64 { eff_dur = first.duration_ms }
+            key_bgra = first.bgra
+        }
+    }
+    if key_bgra.len() > 0u64 {
+        let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, mp4_path.clone(), eff_w, eff_h, key_bgra)
+    }
+    let _ = app_insert_video_clip_block(mut ui.app, mp4_path.clone(), "", eff_dur)
+    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+    let vid_id = vitae_doc.canvas_add_video_card(
+        mut ui.canvas_board,
+        cx,
+        cy,
+        eff_w.to_u32(),
+        eff_h.to_u32(),
+        eff_dur,
+        "",
+        mp4_path.clone(),
+        "Recording (${eff_w}x${eff_h})",
+    )
+    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, vid_id, vp_w, vp_h)
+    ui.selected_card_id = vid_id
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    ui.rec_output_path = ""
+    ui.rec_thumb_path = ""
+    ui.rec_start_tick_ms = 0u64
+    ui.app.capture_status = "Capture: Ready"
+    ui_show_toast(mut ui, "Video Clip Saved", mp4_path)
+}
+
 // ---- Drag-and-Drop (WM_DROPFILES) ----
 
-pub fn action_handle_dropfiles(mut ui: RuntimeUiState, h_drop: u64) needs { BnActionWin32, blood_win_storage.WinStorageIo } {
+pub fn action_handle_dropfiles(mut ui: RuntimeUiState, h_drop: u64) needs {
+    BnActionWin32,
+    blood_win_storage.WinStorageIo,
+    blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
+    blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe,
+} {
     if h_drop == 0u64 {
         return
     }
@@ -874,11 +970,36 @@ pub fn action_handle_dropfiles(mut ui: RuntimeUiState, h_drop: u64) needs { BnAc
         if n > 0u32 {
             let path = utf16_slice_to_utf8_act(buf.view_of())
             if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
-                let _ = app_insert_image_block(mut ui.app, path, basename_of_path(path))
-                ui_show_toast(mut ui, "Image Inserted", basename_of_path(path))
+                let dec = blood_win_text.wic_decode_file_bgra(path)
+                let iw = if dec.ok && dec.width > 0u32 { dec.width } else { 560u32 }
+                let ih = if dec.ok && dec.height > 0u32 { dec.height } else { 315u32 }
+                if dec.ok && dec.bgra.len() > 0u64 {
+                    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, path.clone(), iw.to_i32(), ih.to_i32(), dec.bgra)
+                }
+                let _ = app_insert_image_block(mut ui.app, path.clone(), basename_of_path(path))
+                let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+                let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+                let cid = vitae_doc.canvas_add_image_card(mut ui.canvas_board, cx, cy, iw, ih, path.clone(), basename_of_path(path))
+                vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, cid, vp_w, vp_h)
+                ui.selected_card_id = cid
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                ui_show_toast(mut ui, "Image Inserted", path)
             } else if path.ends_with(".mp4") {
-                let _ = app_insert_video_clip_block(mut ui.app, path, "", 15000u64)
-                ui_show_toast(mut ui, "Video Clip Inserted", basename_of_path(path))
+                let first = blood_win_media.live_video_extract_first_frame(path)
+                let vw = if first.ok && first.width > 0i32 { first.width } else { 560i32 }
+                let vh = if first.ok && first.height > 0i32 { first.height } else { 315i32 }
+                let dur = if first.ok && first.duration_ms > 0u64 { first.duration_ms } else { 15000u64 }
+                if first.ok && first.bgra.len() > 0u64 {
+                    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, path.clone(), vw, vh, first.bgra)
+                }
+                let _ = app_insert_video_clip_block(mut ui.app, path.clone(), "", dur)
+                let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+                let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+                let vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, cx, cy, vw.to_u32(), vh.to_u32(), dur, "", path.clone(), basename_of_path(path))
+                vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, vid, vp_w, vp_h)
+                ui.selected_card_id = vid
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                ui_show_toast(mut ui, "Video Clip Inserted", path)
             } else {
                 action_open_path_in_tab(mut ui, path)
             }
@@ -899,7 +1020,13 @@ pub fn action_open_external_uri(hwnd: u64, uri: str) needs { BnActionWin32 } {
 // ---- Unified Action Dispatcher (Toolbar Buttons + Hotkeys + Shortcuts) ----
 
 pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs {
-    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_text.GfxWinApi, std.Unsafe
+    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_text.GfxWinApi,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe,
 } {
     ui.app.shell.last_action_id = action_id
 
@@ -989,8 +1116,8 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
         let qpc = blood_win_storage.qpc_now()
         let clip_path = "${base_dir}\\clip_${qpc}.mp4"
         ui.app.media.clips_inserted = ui.app.media.clips_inserted + 1u64
-        let _ = app_insert_video_clip_block(mut ui.app, clip_path, "", 15000u64)
-        ui_show_toast(mut ui, "Clip Inserted", clip_path)
+        let empty_bgra: Vec<u8> = Vec.new<u8>()
+        action_finish_recording_into_card(mut ui, clip_path, empty_bgra, 560i32, 315i32, 15000u64)
         return
     }
     if action_id == ACTION_TOGGLE_RECORDING {
@@ -1003,64 +1130,39 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
             }
             let _ = blood_win_storage.ensure_dir_all(base_dir)
             let qpc = blood_win_storage.qpc_now().to_u64()
-            ui.rec_output_path = build_recorded_mp4_path(local_app, qpc)
-            ui.rec_thumb_path = "${base_dir}\\rec_${qpc}.png"
+            let out_path = build_recorded_mp4_path(local_app, qpc)
+            ui.rec_output_path = out_path.clone()
+            ui.rec_thumb_path = ""
             ui.rec_start_tick_ms = BnSapiWinApi.GetTickCount64()
-            ui.app.capture_status = "REC — Recording MP4"
-            ui_show_toast(mut ui, "REC Started", ui.rec_output_path.clone())
-        } else {
-            let now_ms = BnSapiWinApi.GetTickCount64()
-            let dur_ms = if now_ms > ui.rec_start_tick_ms && ui.rec_start_tick_ms > 0u64 { now_ms - ui.rec_start_tick_ms } else { 1000u64 }
-            let mp4_path = if ui.rec_output_path != "" { ui.rec_output_path.clone() } else { build_recorded_mp4_path(blood_win_storage.get_env_var("LOCALAPPDATA"), blood_win_storage.qpc_now().to_u64()) }
-            let thumb_path = if ui.rec_thumb_path != "" { ui.rec_thumb_path.clone() } else { "${mp4_path}.png" }
-
             let sw = BnActionWin32.GetSystemMetrics(BN_SM_CXSCREEN)
             let sh = BnActionWin32.GetSystemMetrics(BN_SM_CYSCREEN)
             let cap_w = if sw > 0i32 && sw < 960i32 { sw } else { 960i32 }
             let cap_h = if sh > 0i32 && sh < 540i32 { sh } else { 540i32 }
-            let fmp4 = build_minimal_valid_fmp4(cap_w.to_u32(), cap_h.to_u32(), 30u32, dur_ms)
-            let _ = blood_win_storage.atomic_write_file(mp4_path.clone(), fmp4.view_of())
-
-            match capture_desktop_bgra_fast(cap_w, cap_h) {
-                .Some(bgra) => {
-                    let png = build_clip_thumbnail_png(bgra.view_of(), cap_w, cap_h, fmp4.view_of())
-                    if png.len() > 0u64 {
-                        let _ = blood_win_storage.atomic_write_file(thumb_path.clone(), png.view_of())
-                    }
-                    ui.cached_thumb_path = thumb_path.clone()
-                    ui.cached_thumb_w = cap_w
-                    ui.cached_thumb_h = cap_h
-                    ui.cached_thumb_bgra = bgra
-                }
-                .None => {
-                    let empty_bgra = Vec.new<u8>()
-                    let png = build_clip_thumbnail_png(empty_bgra.view_of(), 0i32, 0i32, fmp4.view_of())
-                    if png.len() > 0u64 {
-                        let _ = blood_win_storage.atomic_write_file(thumb_path.clone(), png.view_of())
-                    }
-                }
+            ui.rec_ctx = blood_win_media.live_screen_rec_start(out_path.clone(), cap_w, cap_h, 15u32)
+            ui.app.capture_status = "REC — Recording MP4"
+            ui_show_toast(mut ui, "REC Started", out_path)
+        } else {
+            let now_ms = BnSapiWinApi.GetTickCount64()
+            let dur_ms = if now_ms > ui.rec_start_tick_ms && ui.rec_start_tick_ms > 0u64 { now_ms - ui.rec_start_tick_ms } else { 1000u64 }
+            let mp4_path = if ui.rec_output_path != "" { ui.rec_output_path.clone() } else { build_recorded_mp4_path(blood_win_storage.get_env_var("LOCALAPPDATA"), blood_win_storage.qpc_now().to_u64()) }
+            let thumb_bgra: Vec<u8> = Vec.new<u8>()
+            let out_w: i32 = 0i32
+            let out_h: i32 = 0i32
+            let out_dur: u64 = 0u64
+            let out_frames: u64 = 0u64
+            if ui.rec_ctx != 0u64 {
+                let _ = blood_win_media.live_screen_rec_stop(
+                    ui.rec_ctx,
+                    mut thumb_bgra,
+                    mut out_w,
+                    mut out_h,
+                    mut out_dur,
+                    mut out_frames,
+                )
+                ui.rec_ctx = 0u64
             }
-
-            let _ = app_insert_video_clip_block(mut ui.app, mp4_path.clone(), thumb_path.clone(), dur_ms)
-            let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
-            let vid_id = vitae_doc.canvas_add_video_card(
-                mut ui.canvas_board,
-                60.0,
-                cy,
-                cap_w.to_u32(),
-                cap_h.to_u32(),
-                dur_ms,
-                thumb_path,
-                mp4_path.clone(),
-                "Recording (${cap_w}x${cap_h})",
-            )
-            ui.selected_card_id = vid_id
-            ui.last_edit_kind = LAST_EDIT_CANVAS
-            ui.rec_output_path = ""
-            ui.rec_thumb_path = ""
-            ui.rec_start_tick_ms = 0u64
-            ui.app.capture_status = "Capture: Ready"
-            ui_show_toast(mut ui, "Video Clip Saved", mp4_path)
+            let final_dur = if out_dur > 0u64 { out_dur } else { dur_ms }
+            action_finish_recording_into_card(mut ui, mp4_path, thumb_bgra, out_w, out_h, final_dur)
         }
         return
     }

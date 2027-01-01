@@ -360,17 +360,20 @@ test "wave_b_canvas_click_anywhere_type_delete_and_undo" {
     let ui = runtime_ui_state_new()
     ui.canvas_board = vitae_doc.canvas_board_new()
 
-    // Click empty spot on canvas -> creates TextCard and selects it
+    // Click empty spot on canvas -> arms click; first WM_CHAR creates TextCard and selects it
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
     let vp = ui_canvas_viewport_rect(layout, ui)
     let out = ui_hit_test_and_click(mut ui, vp.x + 120i32, vp.y + 90i32)
     let handled = match out { .Handled => true, _ => false }
     assert(handled)
+    assert(ui.armed_click_active)
+    assert(ui.canvas_board.cards.len() == 0u64)
+
+    // Type straight into the armed spot -> spawns TextCard
+    ui_insert_text(mut ui, "Hello Canvas")
+    assert(!ui.armed_click_active)
     assert(ui.canvas_board.cards.len() == 1u64)
     assert(ui.selected_card_id != "")
-
-    // Type straight into the selected card
-    ui_insert_text(mut ui, "Hello Canvas")
     assert(ui.canvas_board.cards[0u64].body == "Hello Canvas")
     ui_handle_backspace(mut ui)
     assert(ui.canvas_board.cards[0u64].body == "Hello Canva")

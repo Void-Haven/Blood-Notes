@@ -33,10 +33,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc.to_u8()
     }
-    // CLI fast-path: run all 9 live acceptance flows + micro-timing receipts.
+    // CLI fast-path: run all 13 live acceptance flows + micro-timing receipts.
     if cli_has_e2e_full(args.view_of()) {
-        let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
-            run_e2e_full()
+        let rc = provide { std.Unsafe } {
+            provide {
+                BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+                blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+                blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+                blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+                blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+            } {
+                run_e2e_full()
+            }
         }
         return rc.to_u8()
     }
@@ -84,6 +92,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     blood_win_media.LiveMediaComVtbl,
                     blood_win_media.LiveMediaWinApi,
                     blood_win_media.LiveMediaThreadSym,
+                    blood_win_media.PlayerComVtbl,
+                    blood_win_media.PlayerWinApi,
+                    blood_win_media.CaptureComVtbl,
+                    blood_win_media.CaptureWinApi,
                 } {
                     run_render_dogfood_proof(out_dir)
                 }

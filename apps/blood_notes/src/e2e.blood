@@ -257,7 +257,14 @@ priv fn e2e_println(msg: str) needs { std.sys.Stdio } {
 /// Runs all 9 live E2E acceptance flows in an isolated temporary vault directory,
 /// prints per-flow PASS/FAIL lines and micro-timing receipts to stdout, and
 /// returns `0` ONLY if 100% of flows and latency budgets pass.
-pub fn run_e2e_full() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.sys.Stdio } {
+pub fn run_e2e_full() -> i32 needs {
+    BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe, std.sys.Stdio,
+} {
     let temp_base = match blood_win_storage.get_env_var("TEMP") {
         .Some(t) => t
         .None => match blood_win_storage.get_env_var("LOCALAPPDATA") {
@@ -452,6 +459,128 @@ pub fn run_e2e_full() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_s
     if f9_ok { passed_count += 1u64 } else { failed_count += 1u64 }
     e2e_println(e2e_flow_result_line(9u64, "wal_crash_recovery", f9_ok, "torn tail discarded, 2 committed frames intact"))
 
+    // Flow 10: screenshot_to_canvas_card (real action_capture_screenshot -> ImageCard visible + cached + toast path)
+    let ui_ss = runtime_ui_state_new()
+    action_capture_screenshot(mut ui_ss)
+    let ss_card_id = ui_ss.selected_card_id.clone()
+    let (ss_vp_w, ss_vp_h) = ui_canvas_vp_dims(ui_ss)
+    let ss_has_img_card = false
+    let ss_key = ""
+    for ci in 0u64..ui_ss.canvas_board.cards.len() {
+        let c = ui_ss.canvas_board.cards[ci]
+        if c.id == ss_card_id {
+            ss_has_img_card = match c.kind { .ImageCard => true, _ => false }
+            ss_key = c.asset_sha256.clone()
+        }
+    }
+    let ss_visible = ss_has_img_card && vitae_doc.canvas_is_card_visible(ui_ss.canvas_board, ss_card_id, ss_vp_w, ss_vp_h)
+    let ss_cached = match blood_win_text.per_card_bgra_find_index(mut ui_ss.image_cache, ss_key) {
+        .Some(_) => true
+        .None => false
+    }
+    let ss_toast_has_path = ss_key != "" && ui_ss.toast_body.ends_with(".png") && ui_ss.toast_body == ss_key
+    let f10_ok = ss_has_img_card && ss_visible && ss_cached && ss_toast_has_path
+    if f10_ok { passed_count += 1u64 } else { failed_count += 1u64 }
+    e2e_println("[E2E 10/13] ${if f10_ok { "PASS" } else { "FAIL" }} screenshot_to_canvas_card: visible=${ss_visible} cached=${ss_cached} toast=${ss_toast_has_path}")
+
+    // Flow 11: record_to_video_card (real multi-frame H.264 MP4 -> action_finish_recording_into_card)
+    let e2e_mp4 = "${vault_dir}\\e2e_live_clip.mp4"
+    let e2e_w = 160i32
+    let e2e_h = 120i32
+    let e2e_fps = 15u32
+    let e2e_dur_100ns: i64 = (10000000u64 / e2e_fps.to_u64()).to_i64()
+    let mw = blood_win_media.live_mp4_writer_open(e2e_mp4.clone(), e2e_w.to_u32(), e2e_h.to_u32(), e2e_fps, 800000u32)
+    let e2e_frames = 0u64
+    if mw.ok {
+        let fi: i32 = 0i32
+        while fi < 12i32 {
+            let total = e2e_w.to_u64() * e2e_h.to_u64() * 4u64
+            let fpx = Vec.with_capacity<u8>(total)
+            let p: u64 = 0u64
+            let b_val = (30i32 + fi * 14i32).to_u8()
+            let r_val = (200i32 - fi * 10i32).to_u8()
+            while p < (e2e_w * e2e_h).to_u64() {
+                fpx.push(b_val); fpx.push(96u8); fpx.push(r_val); fpx.push(255u8)
+                p += 1u64
+            }
+            if blood_win_media.live_mp4_writer_write_bgra(mut mw, fpx.view_of(), fi.to_i64() * e2e_dur_100ns, e2e_dur_100ns) {
+                e2e_frames += 1u64
+            }
+            fi += 1i32
+        }
+        let _ = blood_win_media.live_mp4_writer_finalize(mut mw)
+    }
+    let ui_vid = runtime_ui_state_new()
+    let empty_tb: Vec<u8> = Vec.new<u8>()
+    action_finish_recording_into_card(mut ui_vid, e2e_mp4.clone(), empty_tb, e2e_w, e2e_h, 800u64)
+    let vid_card_id = ui_vid.selected_card_id.clone()
+    let vid_has_card = false
+    for ci in 0u64..ui_vid.canvas_board.cards.len() {
+        let c = ui_vid.canvas_board.cards[ci]
+        if c.id == vid_card_id {
+            vid_has_card = match c.kind { .VideoClipCard => true, _ => false }
+        }
+    }
+    let vid_cached = match blood_win_text.per_card_bgra_find_index(mut ui_vid.image_cache, e2e_mp4.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+    let vid_toast_ok = ui_vid.toast_body == e2e_mp4
+    let f11_ok = e2e_frames >= 10u64 && vid_has_card && vid_cached && vid_toast_ok
+    if f11_ok { passed_count += 1u64 } else { failed_count += 1u64 }
+    e2e_println("[E2E 11/13] ${if f11_ok { "PASS" } else { "FAIL" }} record_to_video_card: frames=${e2e_frames} card=${vid_has_card} cached=${vid_cached} toast=${vid_toast_ok}")
+
+    // Flow 12: live_video_play_advances_frames (real live_video_open/play + poll frame_seq >= 2 & pos_ms > 0)
+    let pctx = blood_win_media.live_video_open(e2e_mp4.clone(), 0u64, 0u32)
+    let adv_seq: u64 = 0u64
+    let adv_pos: u64 = 0u64
+    let adv_got = false
+    if pctx != 0u64 {
+        blood_win_media.live_video_play(pctx)
+        blood_win_media.LiveMediaWinApi.sleep_ms(350u32)
+        let pbuf: Vec<u8> = Vec.new<u8>()
+        let pw: i32 = 0i32
+        let ph: i32 = 0i32
+        let pdur: u64 = 0u64
+        let pplaying = false
+        adv_got = blood_win_media.live_video_poll_state(pctx, mut pbuf, mut pw, mut ph, mut adv_pos, mut pdur, mut adv_seq, mut pplaying)
+        blood_win_media.live_video_close(pctx)
+    }
+    let f12_ok = pctx != 0u64 && adv_got && adv_seq >= 2u64 && adv_pos > 0u64
+    if f12_ok { passed_count += 1u64 } else { failed_count += 1u64 }
+    e2e_println("[E2E 12/13] ${if f12_ok { "PASS" } else { "FAIL" }} live_video_play_advances_frames: got=${adv_got} frame_seq=${adv_seq} pos_ms=${adv_pos}")
+
+    // Flow 13: schema_v1_to_v2_vertical_stack (x == 0.0, 24.0px vertical spacing)
+    let v1_blocks = Vec.new<vitae_doc.Block>()
+    v1_blocks.push(vitae_doc.Block.Text(vitae_doc.TextBlockData { id: "t1", text: "Title" }))
+    v1_blocks.push(vitae_doc.Block.Text(vitae_doc.TextBlockData { id: "t2", text: "Body line" }))
+    let v1_note = vitae_doc.NoteJson {
+        schema_version: 1u32,
+        title: "Legacy V1 Note",
+        theme: "night",
+        blocks: v1_blocks,
+    }
+    let v1_json = vitae_doc.encode_note_json(v1_note)
+    let f13_ok = match vitae_doc.migrate_note_json(v1_json) {
+        .Ok(mn) => {
+            let board = vitae_doc.canvas_from_note_json(mn)
+            let ok_ver = mn.schema_version == 2u32
+            let ok_cnt = board.cards.len() >= 2u64
+            let ok_stack = if ok_cnt {
+                let c0 = board.cards[0u64]
+                let c1 = board.cards[1u64]
+                let gap = c1.y - (c0.y + c0.h)
+                c0.x == 0.0 && c1.x == 0.0 && gap >= 23.9 && gap <= 24.1
+            } else {
+                false
+            }
+            ok_ver && ok_cnt && ok_stack
+        }
+        .Err(_) => false
+    }
+    if f13_ok { passed_count += 1u64 } else { failed_count += 1u64 }
+    e2e_println("[E2E 13/13] ${if f13_ok { "PASS" } else { "FAIL" }} schema_v1_to_v2_vertical_stack: v1->v2 x=0 gap=24px")
+
     // Micro-timing receipt: 10k-line edit + scroll keystroke_to_paint p95 (< 16 ms).
     let bench_state = app_state_new()
     let bench_ok = e2e_run_10k_line_bench(mut bench_state)
@@ -463,16 +592,17 @@ pub fn run_e2e_full() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_s
     let perf_ok = bench_ok && ktp_p95_us < 16000u64 && ss_p95_us < 500000u64
     e2e_println("[BENCH] 10k-line edit+scroll keystroke_to_paint p95=${ktp_p95_us}us (<16000us) ok=${bench_ok}")
     e2e_println("[BENCH] screenshot_to_insert p95=${ss_p95_us}us (<500000us)")
-    e2e_println("[E2E SUMMARY] passed=${passed_count}/9 failed=${failed_count}/9 perf_ok=${perf_ok}")
+    e2e_println("[E2E SUMMARY] passed=${passed_count}/13 failed=${failed_count}/13 perf_ok=${perf_ok}")
 
     // Best-effort temp cleanup.
     let _ = blood_win_storage.delete_file(note_path)
     let _ = blood_win_storage.delete_file(wal_path)
     let _ = blood_win_storage.delete_file(md_path)
     let _ = blood_win_storage.delete_file(asset_full)
+    let _ = blood_win_storage.delete_file(e2e_mp4)
     let _ = blood_win_storage.WinStorageIo.RemoveDirectoryW(blood_win_storage.utf8_to_utf16_z(vault_dir).view_of())
 
-    if failed_count == 0u64 && passed_count == 9u64 && perf_ok {
+    if failed_count == 0u64 && passed_count == 13u64 && perf_ok {
         0i32
     } else {
         10i32

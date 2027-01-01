@@ -1237,7 +1237,7 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
     render_status_bar(hdc, cache, ui, layout.status_bar, colors)
     // 9. Live Edge Pill & Corner Toast
     render_edge_pill_and_toast(hdc, cache, ui, layout, colors)
-    // 10. Floating Settings Popover (highest z-order)
+    // 10. Floating Settings Popover (highest z-order before fullscreen)
     if ui.settings_open {
         let pop = compute_settings_popover(layout.toolbar)
         let sapi_lbl = if ui.app.shell.mic_kill_switch_active {
@@ -1248,6 +1248,55 @@ pub fn gdi_render_frame_to_dc(hdc: u64, w: i32, h: i32, mut cache: GdiRenderCach
             "Ready (inproc)"
         }
         draw_settings_popover(hdc, cache, colors, pop, is_dark, ui.app.media.replay_armed, sapi_lbl, ui.onnx_status_label)
+    }
+    // 11. Fullscreen Lightbox Overlay (double-clicked ImageCard / VideoClipCard)
+    if ui.fullscreen_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.fullscreen_card_id) {
+            .Some(ci) => {
+                let fc = ui.canvas_board.cards[ci]
+                let empty_px: Vec<u8> = Vec.new<u8>()
+                let is_video = match fc.kind { .VideoClipCard => true, _ => false }
+                let cap = if fc.title != "" { fc.title.clone() } else if is_video { "Video Clip" } else { "Image" }
+                match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, fc.asset_sha256) {
+                    .Some(idx) => {
+                        let ent = ui.image_cache.entries[idx]
+                        if is_video {
+                            let playing = ui.active_video_card_id == fc.id && ui.active_video_playing
+                            draw_fullscreen_video_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                ent.bgra.view_of(), ent.width, ent.height,
+                                playing, fc.video_pos_ms, fc.duration_ms,
+                                fc.video_volume, fc.video_muted, fc.video_loop, colors,
+                            )
+                        } else {
+                            draw_fullscreen_image_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                ent.bgra.view_of(), ent.width, ent.height,
+                                fc.img_zoom, fc.img_pan_x, fc.img_pan_y, colors,
+                            )
+                        }
+                    }
+                    .None => {
+                        if is_video {
+                            let playing = ui.active_video_card_id == fc.id && ui.active_video_playing
+                            draw_fullscreen_video_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                empty_px.view_of(), 0i32, 0i32,
+                                playing, fc.video_pos_ms, fc.duration_ms,
+                                fc.video_volume, fc.video_muted, fc.video_loop, colors,
+                            )
+                        } else {
+                            draw_fullscreen_image_overlay_gdi(
+                                hdc, cache, w, h, cap,
+                                empty_px.view_of(), 0i32, 0i32,
+                                fc.img_zoom, fc.img_pan_x, fc.img_pan_y, colors,
+                            )
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
     }
 }
 
@@ -1368,7 +1417,50 @@ priv fn make_sample_screenshot_bgra(w: i32, h: i32) -> Vec<u8> {
     out
 }
 
-pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbonGdi, BnActionWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe, std.sys.Stdio } {
+priv fn make_proof_video_frame_bgra(w: i32, h: i32, frame_idx: i32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    let badge_x = 40i32 + (frame_idx * 28i32) % (w - 140i32)
+    let y: i32 = 0i32
+    while y < h {
+        let x: i32 = 0i32
+        while x < w {
+            let in_bar = y < 38i32
+            let in_badge = x >= badge_x && x <= badge_x + 110i32 && y >= 110i32 && y <= 178i32
+            let in_wave = (y >= 220i32 && y <= 246i32) && (((x + frame_idx * 16i32) / 28i32) % 2i32 == 0i32)
+            if in_bar {
+                // Deep teal top header bar (distinct from warm sunset body)
+                out.push(110u8); out.push(92u8); out.push(28u8); out.push(255u8)
+            } else if in_badge {
+                // Bright amber/gold moving badge
+                out.push(48u8); out.push(190u8); out.push(245u8); out.push(255u8)
+            } else if in_wave {
+                // Vibrant coral-orange animated bars
+                out.push(64u8); out.push(108u8); out.push(232u8); out.push(255u8)
+            } else {
+                // Warm sunset gradient (distinct from ImageCard cool slate-cyan blueprint)
+                let b = (42i32 + (x * 48i32) / w).to_u8()
+                let g = (38i32 + (y * 84i32) / h).to_u8()
+                let r = (120i32 + (y * 100i32) / h).to_u8()
+                out.push(b); out.push(g); out.push(r); out.push(255u8)
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    out
+}
+
+pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
+    BnGdiWin32, BnRibbonGdi, BnActionWin32,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
+    blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe, std.sys.Stdio,
+} {
     let _ = blood_win_storage.ensure_dir_all(out_dir)
 
     // Probe live ONNX DLL status for Settings popover
@@ -1389,9 +1481,6 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbon
     ui.active_flow_tool = FlowRibbonTool.Select
     ui.canvas_board = vitae_doc.canvas_board_new()
     ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
-    ui.cached_thumb_w = 560i32
-    ui.cached_thumb_h = 315i32
-    ui.cached_thumb_bgra = make_sample_screenshot_bgra(560i32, 315i32)
 
     // 1. Flowchart shapes & connector arrow
     let id_start = vitae_doc.canvas_add_flow_node_at(mut ui.canvas_board, vitae_doc.CanvasCardKind.FlowStart, 36.0, 32.0, "Start")
@@ -1408,20 +1497,81 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbon
     ui.editing_caret_byte = 19u64
     ui.editing_sel_anchor = 19u64
 
-    // 3. Live Image Card (560x315 default, placed cleanly to the right with zero overlap)
-    let sample_px = make_sample_screenshot_bgra(560i32, 315i32)
-    blood_win_text.per_card_bgra_put(mut ui.image_cache, "sha256:dogfood_preview", 560i32, 315i32, sample_px.clone())
-    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 620.0, 148.0, 1920u32, 1080u32, "sha256:dogfood_preview", "Screenshot (WIC live)")
+    // 3. REAL Image Card: write colorful PNG to temp file and decode via WIC!
+    let tmp_png = "${out_dir}\\_proof_img_src.png"
+    let raw_img = make_sample_screenshot_bgra(560i32, 315i32)
+    let wic_ok = false
+    match blood_win_wgc.encode_fast_png_bgra(raw_img.view_of(), 560i32, 315i32, 560i32 * 4i32) {
+        .Ok(png_bytes) => {
+            match blood_win_storage.atomic_write_file(tmp_png.clone(), png_bytes.view_of()) {
+                .Ok(_) => {
+                    let dec = blood_win_text.wic_decode_file_bgra(tmp_png.clone())
+                    if dec.ok && dec.width > 0u32 && dec.height > 0u32 && dec.bgra.len() > 0u64 {
+                        let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, tmp_png.clone(), dec.width.to_i32(), dec.height.to_i32(), dec.bgra)
+                        wic_ok = true
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    let id_img = vitae_doc.canvas_add_image_card(mut ui.canvas_board, 620.0, 148.0, 560u32, 315u32, tmp_png.clone(), "Screenshot (WIC decoded)")
     ui.selected_card_id = id_img
 
-    // 4. Actively Playing Video Card via draw_video_card_live_gdi (Pause, Seek, Time, Volume, Mute, Loop)
-    blood_win_text.per_card_bgra_put(mut ui.image_cache, "clip_demo.mp4", 560i32, 315i32, sample_px)
-    let id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 36.0, 300.0, 16u32, 9u32, 4200u64, "", "clip_demo.mp4", "Live Video Clip (Playing)")
+    // 4. REAL Playing Video Card: encode multi-frame H.264 MP4 -> play via live_video_open/play -> poll live decoded frame!
+    let tmp_mp4 = "${out_dir}\\_proof_clip_live.mp4"
+    let vid_w = 560i32
+    let vid_h = 314i32
+    let fps = 15u32
+    let dur_100ns: i64 = (10000000u64 / fps.to_u64()).to_i64()
+    let writer = blood_win_media.live_mp4_writer_open(tmp_mp4.clone(), vid_w.to_u32(), vid_h.to_u32(), fps, 1500000u32)
+    let encoded_frames = 0u64
+    if writer.ok {
+        let fi: i32 = 0i32
+        while fi < 15i32 {
+            let fpx = make_proof_video_frame_bgra(vid_w, vid_h, fi)
+            if blood_win_media.live_mp4_writer_write_bgra(mut writer, fpx.view_of(), fi.to_i64() * dur_100ns, dur_100ns) {
+                encoded_frames += 1u64
+            }
+            fi += 1i32
+        }
+        let _ = blood_win_media.live_mp4_writer_finalize(mut writer)
+    }
+
+    let live_fseq: u64 = 0u64
+    let live_pos_ms: u64 = 0u64
+    let live_dur_ms: u64 = 1000u64
+    let vid_decoded = false
+    if encoded_frames > 0u64 {
+        let pctx = blood_win_media.live_video_open(tmp_mp4.clone(), 0u64, 0u32)
+        if pctx != 0u64 {
+            blood_win_media.live_video_play(pctx)
+            blood_win_media.LiveMediaWinApi.sleep_ms(300u32)
+            let pbuf: Vec<u8> = Vec.new<u8>()
+            let pw: i32 = 0i32
+            let ph: i32 = 0i32
+            let ppos: u64 = 0u64
+            let pdur: u64 = 0u64
+            let pfseq: u64 = 0u64
+            let pplaying = false
+            let got = blood_win_media.live_video_poll_state(pctx, mut pbuf, mut pw, mut ph, mut ppos, mut pdur, mut pfseq, mut pplaying)
+            if got && pw > 0i32 && ph > 0i32 && pbuf.len() > 0u64 {
+                let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, tmp_mp4.clone(), pw, ph, pbuf)
+                live_fseq = pfseq
+                live_pos_ms = ppos
+                if pdur > 0u64 { live_dur_ms = pdur }
+                vid_decoded = true
+            }
+            blood_win_media.live_video_close(pctx)
+        }
+    }
+    let id_vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, 36.0, 300.0, vid_w.to_u32(), vid_h.to_u32(), live_dur_ms, "", tmp_mp4.clone(), "Live Video (H.264 f#${live_fseq})")
     ui.active_video_card_id = id_vid.clone()
     ui.active_video_playing = true
     for vi in 0u64..ui.canvas_board.cards.len() {
         if ui.canvas_board.cards[vi].id == id_vid {
-            ui.canvas_board.cards[vi].video_pos_ms = 1850u64
+            ui.canvas_board.cards[vi].video_pos_ms = if live_pos_ms > 0u64 { live_pos_ms } else { 200u64 }
             ui.canvas_board.cards[vi].video_volume = 0.8
             ui.canvas_board.cards[vi].video_muted = false
             ui.canvas_board.cards[vi].video_loop = true
@@ -1459,11 +1609,13 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs { BnGdiWin32, BnRibbon
     blood_win_canvas.world_ink_extend_stroke(mut scir, 1080.0, 590.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, scir)
 
-    ui.app.status_message = "One Canvas | Zoom 85%"
+    ui.app.status_message = "One Canvas | WIC=${wic_ok} | VideoFrame=${live_fseq} pos=${live_pos_ms}ms"
 
     let path_main = "${out_dir}\\live_one_canvas_media.png"
     let ok = render_ui_to_png_file(mut ui, 1280i32, 800i32, path_main.clone())
-    proof_writeln("${if ok { "PASS" } else { "FAIL" }} live_one_canvas_media: ${path_main}")
+    let _ = blood_win_storage.delete_file(tmp_png)
+    let _ = blood_win_storage.delete_file(tmp_mp4)
+    proof_writeln("${if ok && wic_ok && vid_decoded { "PASS" } else { "FAIL" }} live_one_canvas_media: wic_ok=${wic_ok} vid_decoded=${vid_decoded} frame_seq=${live_fseq} pos_ms=${live_pos_ms} path=${path_main}")
 
-    if ok { 0u8 } else { 1u8 }
+    if ok && wic_ok && vid_decoded { 0u8 } else { 1u8 }
 }
