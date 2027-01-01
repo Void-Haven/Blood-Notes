@@ -386,7 +386,7 @@ test "translate_sha256_hex nist vectors and cache key" {
 // ============================================================================
 
 test "translate_cache hit miss lru eviction disabled and translate_with_cache" {
-    provide { TranslateBCrypt, crypto.awslc.Sys, crypto.awslc.Live, std.sys.SystemRandom } {
+    provide { TranslateBCrypt, crypto.awslc.Sys, crypto.awslc.Live, std.sys.Random.Live } {
         // Hit / miss tracking
         let cache = match translate_cache_new(4u64) {
             Result.Ok(c) => c,

@@ -1,6 +1,6 @@
 namespace blood_notes
 
-pub const APP_VERSION: str = "27.01.0"
+pub const APP_VERSION: str = "27.01.1"
 
 pub struct TabEntry {
     pub id: u64

@@ -170,7 +170,7 @@ pub fn rect_hit(r: ChromeRect, x: i32, y: i32) -> bool {
 }
 
 pub fn default_welcome_text() -> str {
-    "Welcome to Blood Notes (100% Pure Blood 0.0.26)\n\nStart typing anywhere in this note, or use the toolbar and shortcuts:\n  - Ctrl+N: New Note   |   Ctrl+O: Open File   |   Ctrl+S: Save Note\n  - Ctrl+F / Ctrl+H: Find & Replace   |   Ctrl+B: Toggle Sidebar\n  - Ctrl+Shift+T: Night / Day Theme   |   Ctrl+Shift+I: Freehand Ink\n  - Ctrl+Shift+S: Screenshot          |   Ctrl+Shift+E: Export Markdown\n  - Toolbar [Flowchart]: Insert an interactive horizontal flowchart\n\nVoice commands (always live by default): screenshot, screen shot, take a screenshot, clip that, translate this, new note, stop reading.\n"
+    "Welcome to Blood Notes (100% Pure Blood 0.0.30)\n\nStart typing anywhere in this note, or use the toolbar and shortcuts:\n  - Ctrl+N: New Note   |   Ctrl+O: Open File   |   Ctrl+S: Save Note\n  - Ctrl+F / Ctrl+H: Find & Replace   |   Ctrl+B: Toggle Sidebar\n  - Ctrl+Shift+T: Night / Day Theme   |   Ctrl+Shift+I: Freehand Ink\n  - Ctrl+Shift+S: Screenshot          |   Ctrl+Shift+E: Export Markdown\n  - Toolbar [Flowchart]: Insert an interactive horizontal flowchart\n\nVoice commands (always live by default): screenshot, screen shot, take a screenshot, clip that, translate this, new note, stop reading.\n"
 }
 
 pub fn runtime_ui_state_new() -> RuntimeUiState {

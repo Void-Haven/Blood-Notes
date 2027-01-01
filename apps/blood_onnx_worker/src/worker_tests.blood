@@ -33,7 +33,7 @@ test "bnox header rejects malformed" {
 }
 
 test "parse tts request json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Live } {
     let valid = std.bytes.of_str("{\"text\":\"Hello world\",\"voice\":\"af_heart\",\"speed\":1.25,\"lang\":\"en\",\"play_waveout\":true}")
     let req = match parse_tts_request_json(valid.view_of()) {
         Result.Ok(r) => r,

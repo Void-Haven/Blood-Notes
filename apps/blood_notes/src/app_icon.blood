@@ -1,4 +1,4 @@
-/// 100% Pure Blood 0.0.26 procedural "Bloody Drippy Notepad" application icon generator,
+/// 100% Pure Blood 0.0.30 procedural "Bloody Drippy Notepad" application icon generator,
 /// multi-resolution RGBA PNG `.ico` encoder, live Win32 `HICON` builder,
 /// PE executable resource stamper (`RT_ICON` + `RT_GROUP_ICON`), and preview sheet renderer.
 namespace blood_notes

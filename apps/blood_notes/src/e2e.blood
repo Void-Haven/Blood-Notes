@@ -1,6 +1,6 @@
 namespace blood_notes
 
-pub fn run_e2e_self_test() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+pub fn run_e2e_self_test() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, crypto.Crypto } {
     let temp_base = match blood_win_storage.get_env_var("TEMP") {
         .Some(t) => t
         .None => match blood_win_storage.get_env_var("LOCALAPPDATA") {
@@ -260,7 +260,7 @@ priv fn e2e_println(msg: str) needs { std.sys.Stdio } {
 pub fn run_e2e_full() -> i32 needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
-    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, crypto.Crypto,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,

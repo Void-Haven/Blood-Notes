@@ -28,7 +28,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     // CLI fast-path: run deterministic E2E self-test without opening a GUI window.
     let args = std.os.args()
     if cli_has_e2e_self_test(args.view_of()) {
-        let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+        let rc = provide { std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
             run_e2e_self_test()
         }
         return rc.to_u8()
@@ -40,6 +40,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
                 blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
                 blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+                std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live,
                 blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
                 blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
                 blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -124,6 +125,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     blood_win_webview.Wv2Sym,
                     blood_win_webview.YtWinHttp,
                     blood_win_webview.YtSym,
+                    std.sys.SystemFs,
+                    std.sys.Random.Live,
+                    crypto.awslc.Sys,
+                    crypto.awslc.Live,
+                    tls.awslc.Sys,
+                    tls.awslc.Live,
                 } {
                     run_render_dogfood_proof(out_dir)
                 }
@@ -166,6 +173,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             blood_win_webview.YtWinHttp,
             blood_win_webview.YtSym,
             blood_win_com.CallbackApi,
+            std.sys.SystemFs,
+            std.sys.Random.Live,
+            crypto.awslc.Sys,
+            crypto.awslc.Live,
+            tls.awslc.Sys,
+            tls.awslc.Live,
         } {
             // Zero-console GUI launch: detach console when not running CLI flags.
             let _ = BnWin32Ui.FreeConsole()

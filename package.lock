@@ -18,7 +18,6 @@ Lock {
       hash: "blake3:d978a4e376afeb410f274b9e17646cd0b848e42c57bcfe93d8fffa1bf521e2c4"
       path: "pkg/crypto/awslc"
       deps: ["crypto"]
-      test_only: true
       caps: [.Random]
       allow_ffi: true
     }
@@ -41,7 +40,6 @@ Lock {
       hash: "blake3:70f6932549cb9aac752579cc8c17755558d76675528038942efd020097e15c0a"
       path: "pkg/tls/awslc"
       deps: ["tls"]
-      test_only: true
       caps: [.Fs, .Random]
       allow_ffi: true
     }

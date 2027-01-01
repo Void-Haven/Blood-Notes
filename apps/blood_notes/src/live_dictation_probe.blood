@@ -2,7 +2,7 @@ namespace blood_notes
 
 // ============================================================================
 // Live Windows SAPI5 Dictation — CLI Self-Probe (--probe-sapi-live)
-// (Pure Blood 0.0.26 — Single-EXE Safe)
+// (Pure Blood 0.0.30 — Single-EXE Safe)
 // ============================================================================
 
 pub fn cli_has_probe_sapi_live(args: [str]) -> bool {

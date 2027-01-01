@@ -34,7 +34,7 @@ pub fn install_desktop_shortcut() -> i32 needs { blood_win_storage.WinStorageIo,
         .None => target_exe.clone()
     }
     let desktop_lnk = "${user_profile}\\Desktop\\Blood Notes.lnk"
-    let desc = "Blood Notes - Pure Blood 0.0.26 Multimodal Notes"
+    let desc = "Blood Notes - Pure Blood 0.0.30 Multimodal Notes"
 
     let res = blood_win_installer_kit.create_shortcut_w(
         desktop_lnk,
