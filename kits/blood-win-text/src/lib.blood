@@ -1,0 +1,20 @@
+/// `blood_win_text` — Reusable Pure-Blood 0.0.26 Direct2D / DirectWrite Virtualized Block Canvas Kit.
+///
+/// Modules (all in `namespace blood_win_text`):
+///   - `com_gfx.blood`       : Strictly separated `@indirect` COM vtables (`GfxComVtbl`) & Win32/WIC/IMM32/Clipboard API (`GfxWinApi`), UTF-8/UTF-16 codecs.
+///   - `d2d_engine.blood`    : Hardware D3D11 + Direct2D + DXGI Flip-Model (`Present1`) + DirectWrite engine with VRAM trim & focus-gated caret timer.
+///   - `theme_brushes.blood` : Day / Night pre-bound `ID2D1SolidColorBrush` palette with instant zero-reflow in-place color updates.
+///   - `layout_ring.blood`   : Fixed 128-slot `IDWriteTextLayout` ring cache with explicit `IUnknown::Release` on eviction + frame scratch buffers.
+///   - `viewport.blood`      : Virtualized block-list viewport over 100k+ lines + mixed inline blocks (text, image, translation, video, flowchart) + auto-width gutter.
+///   - `caret.blood`         : Grapheme/UTF-16 caret navigation & DirectWrite hit-testing.
+///   - `selection.blood`     : Anchor/active selection range & per-line highlight span computation.
+///   - `clipboard.blood`     : Win32 `CF_UNICODETEXT` clipboard copy/cut/paste with UTF-8 <-> UTF-16 conversion.
+///   - `ime.blood`           : Full CJK IME composition tracking (`ImmGetContext` / `ImmSetCompositionWindow`).
+///   - `image_cache.blood`   : Absorbed WIC image decoder/scaler + strict 32 MB VRAM LRU `ID2D1Bitmap` cache + zoom/pan transforms.
+namespace blood_win_text
+
+pub const BLOOD_WIN_TEXT_VERSION: str = "0.1.0"
+
+pub fn blood_win_text_version() -> str {
+    BLOOD_WIN_TEXT_VERSION
+}

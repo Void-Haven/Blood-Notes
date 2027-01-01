@@ -1,0 +1,512 @@
+/// Comprehensive unit tests for `blood_win_text`.
+///
+/// Covers:
+///   1. 128-slot layout ring eviction, hit/miss counters, stale gen replacement, per-line invalidation.
+///   2. Viewport virtualization over 100,000+ lines + mixed inline blocks, wheel scroll, gutter, scrollbar.
+///   3. Caret movement (incl. UTF-16 surrogate pairs), selection spans, UTF-8 <-> UTF-16 round-trips.
+///   4. 32 MB VRAM LRU image cache eviction math & zoom/pan transforms.
+///   5. Day/Night theme brush palette mapping & zero-reflow theme switch state.
+///   6. IME anchor rect clamping & composition lifecycle.
+namespace blood_win_text
+
+fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    if diff < 0.0f32 {
+        (-diff) <= eps
+    } else {
+        diff <= eps
+    }
+}
+
+// ============================================================================
+// 1. 128-Slot Layout Ring Cache
+// ============================================================================
+
+test "layout_ring_128_eviction_hits_misses_stale_gen_and_invalidation" {
+    let ring = ring_new()
+    assert(ring_occupied_count(ring) == 0u64)
+    assert(ring.hits == 0u64)
+    assert(ring.misses == 0u64)
+    assert(ring.evictions == 0u64)
+
+    // Fill 200 distinct lines -> first 128 do not evict, next 72 evict FIFO.
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let ptr = 0x1000u64 + i
+        let evicted = ring_insert(mut ring, i, 1u32, ptr, BLOCK_KIND_TEXT)
+        if i < RING_SLOTS {
+            assert(evicted == 0u64)
+        } else {
+            assert(evicted == 0x1000u64 + (i - RING_SLOTS))
+        }
+        i += 1u64
+    }
+
+    assert(ring_occupied_count(ring) == RING_SLOTS)
+    assert(ring.evictions == 200u64 - RING_SLOTS)
+
+    // Hit on retained line 199 (gen 1)
+    let hit_ptr = ring_lookup(mut ring, 199u64, 1u32)
+    assert(hit_ptr == 0x1000u64 + 199u64)
+    assert(ring.hits == 1u64)
+    assert(ring.misses == 0u64)
+
+    // Miss on evicted line 0
+    assert(ring_lookup(mut ring, 0u64, 1u32) == 0u64)
+    assert(ring.misses == 1u64)
+
+    // Miss on stale generation for retained line 199
+    assert(ring_lookup(mut ring, 199u64, 2u32) == 0u64)
+    assert(ring.misses == 2u64)
+
+    // In-place replacement of line 199 with newer generation and new pointer
+    let evictions_before = ring.evictions
+    let replaced_old = ring_insert(mut ring, 199u64, 2u32, 0x9999u64, BLOCK_KIND_IMAGE_CARD)
+    assert(replaced_old == 0x1000u64 + 199u64)
+    assert(ring.evictions == evictions_before + 1u64)
+    assert(ring_occupied_count(ring) == RING_SLOTS)
+    assert(ring_lookup(mut ring, 199u64, 2u32) == 0x9999u64)
+    assert(ring_lookup(mut ring, 199u64, 1u32) == 0u64)
+
+    // Per-line invalidation
+    let inv_ptr = ring_invalidate_line(mut ring, 199u64)
+    assert(inv_ptr == 0x9999u64)
+    assert(ring_occupied_count(ring) == RING_SLOTS - 1u64)
+    assert(ring_lookup(mut ring, 199u64, 2u32) == 0u64)
+
+    // Second invalidation of same line returns 0
+    assert(ring_invalidate_line(mut ring, 199u64) == 0u64)
+}
+
+// ============================================================================
+// 2. Viewport Virtualization (100k+ Lines + Mixed Inline Blocks)
+// ============================================================================
+
+test "viewport_100k_mixed_blocks_scroll_gutter_and_scrollbar" {
+    let total_blocks: u64 = 100050u64
+    let blocks = Vec.with_capacity<ViewportBlock>(total_blocks)
+    let y: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < total_blocks {
+        let kind = BLOCK_KIND_TEXT
+        let h = 20.0f32
+        if i % 1000u64 == 100u64 {
+            kind = BLOCK_KIND_IMAGE_CARD
+            h = 240.0f32
+        } else if i % 1000u64 == 300u64 {
+            kind = BLOCK_KIND_TRANSLATION_CARD
+            h = 120.0f32
+        } else if i % 1000u64 == 500u64 {
+            kind = BLOCK_KIND_VIDEO_CARD
+            h = 280.0f32
+        } else if i % 1000u64 == 700u64 {
+            kind = BLOCK_KIND_FLOWCHART_CARD
+            h = 200.0f32
+        }
+        blocks.push(ViewportBlock {
+            block_idx: i,
+            kind: kind,
+            y_top: y,
+            height: h,
+            gen: 1u32,
+        })
+        y = y + h
+        i += 1u64
+    }
+
+    let view = blocks.view_of()
+    assert(viewport_first_visible_block(view, 0.0f32) == 0u64)
+
+    // Exact y_top of block 50100 (an image card)
+    let img_y = blocks[50100].y_top
+    assert(blocks[50100].kind == BLOCK_KIND_IMAGE_CARD)
+    assert(viewport_first_visible_block(view, img_y) == 50100u64)
+    // Mid-card y should still resolve to block 50100
+    assert(viewport_first_visible_block(view, img_y + 120.0f32) == 50100u64)
+
+    // Past end of document
+    assert(viewport_first_visible_block(view, y + 100.0f32) == total_blocks)
+
+    // Visible range around block 50100 with 600px viewport
+    let (vis_start, vis_end) = viewport_visible_range(view, img_y, 600.0f32)
+    assert(vis_start == 50100u64)
+    assert(vis_end > vis_start)
+    assert(blocks[vis_end - 1u64].y_top < img_y + 600.0f32)
+    if vis_end < total_blocks {
+        assert(blocks[vis_end].y_top >= img_y + 600.0f32)
+    }
+
+    // Zero-height viewport returns empty range
+    let (e0, e1) = viewport_visible_range(view, 0.0f32, 0.0f32)
+    assert(e0 == 0u64 && e1 == 0u64)
+
+    // Auto-width gutter scaling (min 3 digits + 16px padding)
+    assert(f32_near(compute_gutter_width(1u64, 8.0f32), 40.0f32, 0.01f32))
+    assert(f32_near(compute_gutter_width(99u64, 8.0f32), 40.0f32, 0.01f32))
+    assert(f32_near(compute_gutter_width(1000u64, 8.0f32), 48.0f32, 0.01f32))
+    assert(f32_near(compute_gutter_width(100050u64, 8.0f32), 64.0f32, 0.01f32))
+    assert(f32_near(compute_gutter_width(1000000u64, 8.0f32), 72.0f32, 0.01f32))
+
+    // Viewport state + wheel scroll + clamping
+    let vp = viewport_new(1280.0f32, 720.0f32, 20.0f32)
+    viewport_update_doc_metrics(mut vp, total_blocks, y, 8.0f32)
+    assert(f32_near(vp.gutter_width, 64.0f32, 0.01f32))
+
+    // Scroll down one notch (-120) -> +60.0px (3 lines * 20px)
+    let sy1 = viewport_scroll_wheel(mut vp, -120i32)
+    assert(f32_near(sy1, 60.0f32, 0.01f32))
+
+    // Scroll up two notches (+240) -> clamps to 0.0
+    let sy2 = viewport_scroll_wheel(mut vp, 240i32)
+    assert(f32_near(sy2, 0.0f32, 0.01f32))
+
+    // Scrollbar metrics at top
+    let sb_top = compute_scrollbar_metrics(vp, 24.0f32)
+    assert(sb_top.visible)
+    assert(f32_near(sb_top.thumb_h, 24.0f32, 0.01f32))
+    assert(f32_near(sb_top.thumb_y, 0.0f32, 0.01f32))
+    assert(f32_near(sb_top.track_h, 720.0f32, 0.01f32))
+
+    // Scroll to bottom -> thumb_y == track_h - thumb_h
+    vp.scroll_y = y
+    viewport_clamp_scroll(mut vp)
+    let sb_bot = compute_scrollbar_metrics(vp, 24.0f32)
+    assert(sb_bot.visible)
+    assert(f32_near(sb_bot.thumb_y, sb_bot.track_h - sb_bot.thumb_h, 0.01f32))
+
+    // Scrollbar hidden when document fits in viewport
+    let small_vp = viewport_new(800.0f32, 600.0f32, 20.0f32)
+    viewport_update_doc_metrics(mut small_vp, 10u64, 200.0f32, 8.0f32)
+    let sb_small = compute_scrollbar_metrics(small_vp, 24.0f32)
+    assert(!sb_small.visible)
+}
+
+// ============================================================================
+// 3. Caret Movement, Selection, and UTF-8 <-> UTF-16 Codecs
+// ============================================================================
+
+test "caret_movement_surrogate_pairs_and_navigation" {
+    // Line "a🚀b": ['a', 0xD83D, 0xDE80, 'b'] (4 UTF-16 code units)
+    let units = Vec.new<u16>()
+    units.push(0x0061u16)
+    units.push(0xD83Du16)
+    units.push(0xDE80u16)
+    units.push(0x0062u16)
+    let uview = units.view_of()
+
+    let p = caret_new(1u64, 0u32)
+    // Right over 'a' -> col 1
+    p = caret_move_right(p, uview, 3u64)
+    assert(p.line == 1u64 && p.col_utf16 == 1u32)
+    // Right over surrogate pair '🚀' -> jumps directly to col 3
+    p = caret_move_right(p, uview, 3u64)
+    assert(p.line == 1u64 && p.col_utf16 == 3u32)
+    // Right over 'b' -> col 4
+    p = caret_move_right(p, uview, 3u64)
+    assert(p.line == 1u64 && p.col_utf16 == 4u32)
+    // Right at end of line -> wraps to next line col 0
+    p = caret_move_right(p, uview, 3u64)
+    assert(p.line == 2u64 && p.col_utf16 == 0u32)
+
+    // Left from col 0 on line 2 -> wraps to line 1 end (col 4)
+    p = caret_move_left(p, uview, 4u32)
+    assert(p.line == 1u64 && p.col_utf16 == 4u32)
+    // Left over 'b' -> col 3
+    p = caret_move_left(p, uview, 0u32)
+    assert(p.line == 1u64 && p.col_utf16 == 3u32)
+    // Left over surrogate pair '🚀' -> jumps directly to col 1
+    p = caret_move_left(p, uview, 0u32)
+    assert(p.line == 1u64 && p.col_utf16 == 1u32)
+
+    // Home / End
+    let p_home = caret_move_home(p)
+    assert(p_home.line == 1u64 && p_home.col_utf16 == 0u32)
+    let p_end = caret_move_end(p_home, 4u32)
+    assert(p_end.line == 1u64 && p_end.col_utf16 == 4u32)
+
+    // Up / Down with column clamping
+    let p_up = caret_move_up(caret_new(2u64, 10u32), 6u32)
+    assert(p_up.line == 1u64 && p_up.col_utf16 == 6u32)
+    let p_up_top = caret_move_up(caret_new(0u64, 5u32), 5u32)
+    assert(p_up_top.line == 0u64 && p_up_top.col_utf16 == 0u32)
+
+    let p_dn = caret_move_down(caret_new(1u64, 8u32), 5u64, 3u32)
+    assert(p_dn.line == 2u64 && p_dn.col_utf16 == 3u32)
+    let p_dn_bot = caret_move_down(caret_new(4u64, 2u32), 5u64, 7u32)
+    assert(p_dn_bot.line == 4u64 && p_dn_bot.col_utf16 == 7u32)
+
+    // PageUp / PageDown
+    let p_pgup = caret_move_page_up(caret_new(50u64, 12u32), 30u64, 8u32)
+    assert(p_pgup.line == 20u64 && p_pgup.col_utf16 == 8u32)
+    let p_pgdn = caret_move_page_down(caret_new(80u64, 5u32), 30u64, 100u64, 10u32)
+    assert(p_pgdn.line == 99u64 && p_pgdn.col_utf16 == 5u32)
+
+    // Ctrl+Home / Ctrl+End
+    let doc_start = caret_move_doc_start()
+    assert(doc_start.line == 0u64 && doc_start.col_utf16 == 0u32)
+    let doc_end = caret_move_doc_end(100u64, 42u32)
+    assert(doc_end.line == 99u64 && doc_end.col_utf16 == 42u32)
+}
+
+test "selection_ordering_extension_collapse_and_line_span" {
+    let p0 = caret_new(2u64, 5u32)
+    let sel = selection_empty(p0)
+    assert(selection_is_empty(sel))
+    let (h_empty, _, _) = selection_line_span(sel, 2u64, 20u32)
+    assert(!h_empty)
+
+    // Backward multi-line selection: anchor (4, 3) -> active (2, 5)
+    let bwd = selection_extend(selection_empty(caret_new(4u64, 3u32)), caret_new(2u64, 5u32))
+    assert(!selection_is_empty(bwd))
+    let (s_pos, e_pos) = selection_ordered(bwd)
+    assert(s_pos.line == 2u64 && s_pos.col_utf16 == 5u32)
+    assert(e_pos.line == 4u64 && e_pos.col_utf16 == 3u32)
+
+    // Line before selection
+    let (h1, _, _) = selection_line_span(bwd, 1u64, 10u32)
+    assert(!h1)
+    // Start line: [5, 12)
+    let (h2, s2, e2) = selection_line_span(bwd, 2u64, 12u32)
+    assert(h2 && s2 == 5u32 && e2 == 12u32)
+    // Middle line: [0, 8)
+    let (h3, s3, e3) = selection_line_span(bwd, 3u64, 8u32)
+    assert(h3 && s3 == 0u32 && e3 == 8u32)
+    // End line: [0, 3)
+    let (h4, s4, e4) = selection_line_span(bwd, 4u64, 10u32)
+    assert(h4 && s4 == 0u32 && e4 == 3u32)
+    // Line after selection
+    let (h5, _, _) = selection_line_span(bwd, 5u64, 10u32)
+    assert(!h5)
+
+    // Collapse selection
+    let collapsed = selection_collapse(caret_new(3u64, 2u32))
+    assert(selection_is_empty(collapsed))
+}
+
+test "utf8_utf16_roundtrip_ascii_cjk_and_emoji" {
+    let u16_buf = Vec.new<u16>()
+    let u8_buf = Vec.new<u8>()
+
+    // 1. ASCII
+    let ascii = std.bytes.of_str("Hello, Blood-Notes!")
+    let n_ascii = utf8_bytes_to_utf16_into(ascii.view_of(), mut u16_buf)
+    assert(n_ascii == 19u32)
+    assert(u16_buf[19] == 0u16)
+    utf16_to_utf8_into(u16_buf.view_of(), mut u8_buf)
+    assert(u8_buf.len() == ascii.len())
+    for i in 0..ascii.len() {
+        assert(u8_buf[i] == ascii[i])
+    }
+
+    // 2. CJK (3-byte UTF-8 -> 1 UTF-16 BMP code unit each)
+    let cjk = std.bytes.of_str("漢字かな")
+    let n_cjk = utf8_bytes_to_utf16_into(cjk.view_of(), mut u16_buf)
+    assert(n_cjk == 4u32)
+    assert(u16_buf[0] == 0x6F22u16)
+    assert(u16_buf[4] == 0u16)
+    utf16_to_utf8_into(u16_buf.view_of(), mut u8_buf)
+    assert(u8_buf.len() == cjk.len())
+    for i in 0..cjk.len() {
+        assert(u8_buf[i] == cjk[i])
+    }
+
+    // 3. 4-byte emoji surrogate pair ("a🚀z" -> 4 UTF-16 units: 'a', 0xD83D, 0xDE80, 'z')
+    let emoji = std.bytes.of_str("a🚀z")
+    let n_emoji = utf8_bytes_to_utf16_into(emoji.view_of(), mut u16_buf)
+    assert(n_emoji == 4u32)
+    assert(u16_buf[0] == 0x0061u16)
+    assert(u16_buf[1] == 0xD83Du16)
+    assert(u16_buf[2] == 0xDE80u16)
+    assert(u16_buf[3] == 0x007Au16)
+    assert(u16_buf[4] == 0u16)
+    utf16_to_utf8_into(u16_buf.view_of(), mut u8_buf)
+    assert(u8_buf.len() == emoji.len())
+    for i in 0..emoji.len() {
+        assert(u8_buf[i] == emoji[i])
+    }
+}
+
+// ============================================================================
+// 4. 32 MB VRAM LRU Image Cache & Zoom/Pan Transforms
+// ============================================================================
+
+test "image_cache_32mb_lru_eviction_and_oversized_rejection" {
+    assert(IMAGE_CACHE_MAX_BYTES == 33554432u64)
+    assert(image_cache_pixel_bytes(1024u32, 1024u32) == 4194304u64)
+
+    let cache = image_cache_new(IMAGE_CACHE_MAX_BYTES)
+    let evicted = Vec.new<u64>()
+
+    // Oversized image (4096x4096 = 64 MB > 32 MB) must be rejected
+    let ok_big = image_cache_insert(mut cache, 999u64, 4096u32, 4096u32, 0xDEADu64, mut evicted)
+    assert(!ok_big)
+    assert(cache.used_bytes == 0u64)
+    assert(evicted.len() == 0u64)
+
+    // Fill cache with 8 x 4 MB images (1024x1024) = exactly 32 MB
+    let k: u64 = 1u64
+    while k <= 8u64 {
+        let ok = image_cache_insert(mut cache, k, 1024u32, 1024u32, 0x100u64 + k, mut evicted)
+        assert(ok)
+        k += 1u64
+    }
+    assert(cache.used_bytes == IMAGE_CACHE_MAX_BYTES)
+    assert(cache.evictions == 0u64)
+    assert(evicted.len() == 0u64)
+
+    // Refresh key 1 via lookup so key 2 becomes LRU
+    assert(image_cache_lookup(mut cache, 1u64) == 0x101u64)
+    assert(cache.hits == 1u64)
+
+    // Insert 4 MB key 9 -> must evict key 2 (0x102), NOT key 1
+    assert(image_cache_insert(mut cache, 9u64, 1024u32, 1024u32, 0x109u64, mut evicted))
+    assert(cache.used_bytes == IMAGE_CACHE_MAX_BYTES)
+    assert(cache.evictions == 1u64)
+    assert(evicted.len() == 1u64)
+    assert(evicted[0] == 0x102u64)
+    assert(image_cache_lookup(mut cache, 1u64) == 0x101u64)
+    assert(image_cache_lookup(mut cache, 2u64) == 0u64)
+    assert(cache.misses == 1u64)
+
+    // Insert 8 MB key 10 (2048x1024) -> must deterministically evict keys 3 and 4
+    evicted.clear()
+    assert(image_cache_insert(mut cache, 10u64, 2048u32, 1024u32, 0x10Au64, mut evicted))
+    assert(cache.used_bytes == IMAGE_CACHE_MAX_BYTES)
+    assert(evicted.len() == 2u64)
+    assert(evicted[0] == 0x103u64)
+    assert(evicted[1] == 0x104u64)
+}
+
+test "image_viewport_zoom_pan_reset_and_dest_rect" {
+    let tr = image_transform_default()
+    assert(f32_near(tr.zoom, 1.0f32, 0.001f32))
+    assert(f32_near(tr.pan_x, 0.0f32, 0.001f32))
+    assert(f32_near(tr.pan_y, 0.0f32, 0.001f32))
+
+    // Zoom 2x around focus (100, 50) -> pan shifts to (-100, -50)
+    image_transform_zoom_at(mut tr, 2.0f32, 100.0f32, 50.0f32)
+    assert(f32_near(tr.zoom, 2.0f32, 0.001f32))
+    assert(f32_near(tr.pan_x, -100.0f32, 0.01f32))
+    assert(f32_near(tr.pan_y, -50.0f32, 0.01f32))
+
+    // Pan by (+20, +10)
+    image_transform_pan(mut tr, 20.0f32, 10.0f32)
+    let (l, t, r, b) = image_transform_dest_rect(tr, 400.0f32, 300.0f32)
+    assert(f32_near(l, -80.0f32, 0.01f32))
+    assert(f32_near(t, -40.0f32, 0.01f32))
+    assert(f32_near(r, 720.0f32, 0.01f32))
+    assert(f32_near(b, 560.0f32, 0.01f32))
+
+    // Clamp at max_zoom (8.0) and min_zoom (0.25)
+    image_transform_zoom_at(mut tr, 100.0f32, 0.0f32, 0.0f32)
+    assert(f32_near(tr.zoom, 8.0f32, 0.001f32))
+    image_transform_zoom_at(mut tr, 0.001f32, 0.0f32, 0.0f32)
+    assert(f32_near(tr.zoom, 0.25f32, 0.001f32))
+
+    // Reset
+    image_transform_reset(mut tr)
+    assert(f32_near(tr.zoom, 1.0f32, 0.001f32))
+    assert(f32_near(tr.pan_x, 0.0f32, 0.001f32))
+    assert(f32_near(tr.pan_y, 0.0f32, 0.001f32))
+}
+
+// ============================================================================
+// 5. Day / Night Theme Brush Palette & Zero-Reflow Switch State
+// ============================================================================
+
+test "theme_palette_night_and_day_colors_and_zero_reflow_switch" {
+    let night = theme_palette_for(THEME_NIGHT)
+    // Night bg: #0E131B (14, 19, 27)
+    assert(f32_near(night.bg.r, 14.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(night.bg.g, 19.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(night.bg.b, 27.0f32 / 255.0f32, 0.002f32))
+    // Night card_bg: #161D29 (22, 29, 41)
+    assert(f32_near(night.card_bg.r, 22.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(night.card_bg.g, 29.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(night.card_bg.b, 41.0f32 / 255.0f32, 0.002f32))
+
+    let day = theme_palette_for(THEME_DAY)
+    // Day bg: #F5EFE2 (245, 239, 226)
+    assert(f32_near(day.bg.r, 245.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.bg.g, 239.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.bg.b, 226.0f32 / 255.0f32, 0.002f32))
+    // Day card_bg: #23262E (35, 38, 46)
+    assert(f32_near(day.card_bg.r, 35.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.card_bg.g, 38.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.card_bg.b, 46.0f32 / 255.0f32, 0.002f32))
+    // Day card_text: #FAF4E8 (250, 244, 232)
+    assert(f32_near(day.card_text.r, 250.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.card_text.g, 244.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.card_text.b, 232.0f32 / 255.0f32, 0.002f32))
+    // Day accent: #D97706 (217, 119, 6)
+    assert(f32_near(day.accent.r, 217.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.accent.g, 119.0f32 / 255.0f32, 0.002f32))
+    assert(f32_near(day.accent.b, 6.0f32 / 255.0f32, 0.002f32))
+
+    // Zero-reflow theme switch with 0-handles
+    let brushes = theme_brushes_empty(THEME_NIGHT)
+    assert(brushes.mode == THEME_NIGHT)
+    assert(brushes.switch_count == 0u64)
+
+    provide { std.Unsafe } {
+        provide { GfxComVtbl } {
+            // Same mode -> no-op
+            assert(!theme_brushes_apply_mode(mut brushes, 0u64, THEME_NIGHT))
+            assert(brushes.switch_count == 0u64)
+
+            // Switch Night -> Day
+            assert(theme_brushes_apply_mode(mut brushes, 0u64, THEME_DAY))
+            assert(brushes.mode == THEME_DAY)
+            assert(brushes.switch_count == 1u64)
+
+            // Same mode again -> no-op
+            assert(!theme_brushes_apply_mode(mut brushes, 0u64, THEME_DAY))
+            assert(brushes.switch_count == 1u64)
+
+            // Switch Day -> Night
+            assert(theme_brushes_apply_mode(mut brushes, 0u64, THEME_NIGHT))
+            assert(brushes.mode == THEME_NIGHT)
+            assert(brushes.switch_count == 2u64)
+        }
+    }
+}
+
+// ============================================================================
+// 6. IME Anchor Rect Clamping & Composition Lifecycle
+// ============================================================================
+
+test "ime_anchor_rect_clamping_and_composition_lifecycle" {
+    // In-bounds
+    let r_ok = ime_compute_anchor_rect(120.0f32, 80.0f32, 800i32, 600i32)
+    assert(r_ok.x == 120i32 && r_ok.y == 80i32 && r_ok.width == 800i32 && r_ok.height == 600i32)
+
+    // Negative coordinates clamp to 0
+    let r_neg = ime_compute_anchor_rect(-25.0f32, -10.0f32, 800i32, 600i32)
+    assert(r_neg.x == 0i32 && r_neg.y == 0i32 && r_neg.width == 800i32 && r_neg.height == 600i32)
+
+    // Overflow coordinates clamp to viewport bounds
+    let r_over = ime_compute_anchor_rect(1200.0f32, 950.0f32, 800i32, 600i32)
+    assert(r_over.x == 800i32 && r_over.y == 600i32)
+
+    // Non-positive viewport clamps cleanly to 0
+    let r_zero = ime_compute_anchor_rect(50.0f32, 50.0f32, -10i32, -20i32)
+    assert(r_zero.x == 0i32 && r_zero.y == 0i32 && r_zero.width == 0i32 && r_zero.height == 0i32)
+
+    // Composition lifecycle
+    let st = ime_state_new()
+    assert(!st.composing)
+
+    ime_on_start_composition(mut st, 42u64, 7u32, r_ok)
+    assert(st.composing)
+    assert(st.caret_line == 42u64)
+    assert(st.caret_col == 7u32)
+    assert(st.anchor.x == 120i32 && st.anchor.y == 80i32)
+
+    let r_next = ime_compute_anchor_rect(160.0f32, 80.0f32, 800i32, 600i32)
+    ime_on_composition(mut st, r_next)
+    assert(st.composing)
+    assert(st.anchor.x == 160i32 && st.anchor.y == 80i32)
+
+    ime_on_end_composition(mut st)
+    assert(!st.composing)
+}

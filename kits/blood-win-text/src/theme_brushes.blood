@@ -1,0 +1,191 @@
+/// Pre-bound Direct2D solid-color brushes for zero-reflow Night/Day theme switching.
+///
+/// Updates brush colors in-place via `ID2D1SolidColorBrush::SetColor` without
+/// invalidating DirectWrite text layouts or recreating GPU resources.
+namespace blood_win_text
+
+pub const THEME_NIGHT: u8 = 0u8
+pub const THEME_DAY: u8   = 1u8
+
+@derive(Copy)
+pub struct RgbaColor {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub struct ThemePalette {
+    pub bg: RgbaColor
+    pub gutter_bg: RgbaColor
+    pub gutter_text: RgbaColor
+    pub text: RgbaColor
+    pub card_bg: RgbaColor
+    pub card_border: RgbaColor
+    pub card_text: RgbaColor
+    pub caret: RgbaColor
+    pub selection: RgbaColor
+    pub accent: RgbaColor
+}
+
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> RgbaColor {
+    RgbaColor { r: r, g: g, b: b, a: a }
+}
+
+/// Returns the color palette for `THEME_NIGHT` (0) or `THEME_DAY` (1).
+///
+/// - Night: dark slate `#0E131B` bg, dark cards `#161D29`, colored accents.
+/// - Day: warm parchment `#F5EFE2` bg, charcoal cards `#23262E`,
+///        cream card text `#FAF4E8`, amber `#D97706` accent.
+pub fn theme_palette_for(mode: u8) -> ThemePalette {
+    if mode == THEME_DAY {
+        ThemePalette {
+            bg:          rgba(0.9607843f32, 0.9372549f32, 0.8862745f32, 1.0f32),  // #F5EFE2
+            gutter_bg:   rgba(0.92941177f32, 0.8980392f32, 0.83137256f32, 1.0f32), // #EDE5D4
+            gutter_text: rgba(0.47058824f32, 0.44313726f32, 0.42352942f32, 1.0f32), // #78716C
+            text:        rgba(0.10980392f32, 0.09803922f32, 0.09019608f32, 1.0f32), // #1C1917
+            card_bg:     rgba(0.13725491f32, 0.14901961f32, 0.18039216f32, 1.0f32), // #23262E
+            card_border: rgba(0.23137255f32, 0.2509804f32, 0.3019608f32, 1.0f32),  // #3B404D
+            card_text:   rgba(0.98039216f32, 0.95686275f32, 0.9098039f32, 1.0f32), // #FAF4E8
+            caret:       rgba(0.8509804f32, 0.46666667f32, 0.023529412f32, 1.0f32), // #D97706
+            selection:   rgba(0.8509804f32, 0.46666667f32, 0.023529412f32, 0.25f32),
+            accent:      rgba(0.8509804f32, 0.46666667f32, 0.023529412f32, 1.0f32), // #D97706
+        }
+    } else {
+        ThemePalette {
+            bg:          rgba(0.05490196f32, 0.07450981f32, 0.10588235f32, 1.0f32), // #0E131B
+            gutter_bg:   rgba(0.07058824f32, 0.09411765f32, 0.13333334f32, 1.0f32), // #121822
+            gutter_text: rgba(0.3529412f32, 0.40784314f32, 0.4862745f32, 1.0f32),  // #5A687C
+            text:        rgba(0.9019608f32, 0.92941177f32, 0.96862745f32, 1.0f32), // #E6EDF7
+            card_bg:     rgba(0.08627451f32, 0.11372549f32, 0.16078432f32, 1.0f32), // #161D29
+            card_border: rgba(0.16470589f32, 0.20784314f32, 0.28235295f32, 1.0f32), // #2A3548
+            card_text:   rgba(0.8627451f32, 0.9019608f32, 0.9607843f32, 1.0f32),   // #DCE6F5
+            caret:       rgba(0.3764706f32, 0.64705884f32, 0.98039216f32, 1.0f32), // #60A5FA
+            selection:   rgba(0.23137255f32, 0.50980395f32, 0.9647059f32, 0.30f32),
+            accent:      rgba(0.21960784f32, 0.7411765f32, 0.972549f32, 1.0f32),   // #38BDF8
+        }
+    }
+}
+
+pub struct ThemeBrushes {
+    pub mode: u8
+    pub switch_count: u64
+    pub bg: u64
+    pub gutter_bg: u64
+    pub gutter_text: u64
+    pub text: u64
+    pub card_bg: u64
+    pub card_border: u64
+    pub card_text: u64
+    pub caret: u64
+    pub selection: u64
+    pub accent: u64
+}
+
+pub fn theme_brushes_empty(mode: u8) -> ThemeBrushes {
+    ThemeBrushes {
+        mode: mode,
+        switch_count: 0u64,
+        bg: 0u64,
+        gutter_bg: 0u64,
+        gutter_text: 0u64,
+        text: 0u64,
+        card_bg: 0u64,
+        card_border: 0u64,
+        card_text: 0u64,
+        caret: 0u64,
+        selection: 0u64,
+        accent: 0u64,
+    }
+}
+
+fn create_solid_brush(d2d_ctx: u64, scratch: u64, c: RgbaColor) -> u64 needs { GfxComVtbl, std.Unsafe } {
+    if d2d_ctx == 0u64 || scratch == 0u64 {
+        return 0u64
+    }
+    write_color_f(scratch, c.r, c.g, c.b, c.a)
+    let fp = vtbl_slot(d2d_ctx, VTBL_ID2D1RT_CREATE_SOLID_BRUSH)
+    if fp == 0u64 {
+        return 0u64
+    }
+    let out: u64 = 0u64
+    let hr = GfxComVtbl.d2d1_rt_create_solid_brush(fp, d2d_ctx, scratch, 0u64, mut out)
+    if hr < 0i32 { 0u64 } else { out }
+}
+
+fn set_brush_color(brush: u64, scratch: u64, c: RgbaColor) needs { GfxComVtbl, std.Unsafe } {
+    if brush == 0u64 || scratch == 0u64 {
+        return
+    }
+    write_color_f(scratch, c.r, c.g, c.b, c.a)
+    let fp = vtbl_slot(brush, VTBL_ID2D1SOLIDBRUSH_SET_COLOR)
+    if fp != 0u64 {
+        GfxComVtbl.d2d1_solid_brush_set_color(fp, brush, scratch)
+    }
+}
+
+pub fn theme_brushes_create(d2d_ctx: u64, scratch: u64, mode: u8) -> ThemeBrushes needs { GfxComVtbl, std.Unsafe } {
+    let pal = theme_palette_for(mode)
+    ThemeBrushes {
+        mode: mode,
+        switch_count: 0u64,
+        bg:          create_solid_brush(d2d_ctx, scratch, pal.bg),
+        gutter_bg:   create_solid_brush(d2d_ctx, scratch, pal.gutter_bg),
+        gutter_text: create_solid_brush(d2d_ctx, scratch, pal.gutter_text),
+        text:        create_solid_brush(d2d_ctx, scratch, pal.text),
+        card_bg:     create_solid_brush(d2d_ctx, scratch, pal.card_bg),
+        card_border: create_solid_brush(d2d_ctx, scratch, pal.card_border),
+        card_text:   create_solid_brush(d2d_ctx, scratch, pal.card_text),
+        caret:       create_solid_brush(d2d_ctx, scratch, pal.caret),
+        selection:   create_solid_brush(d2d_ctx, scratch, pal.selection),
+        accent:      create_solid_brush(d2d_ctx, scratch, pal.accent),
+    }
+}
+
+/// Updates all pre-bound brush colors in-place via `VTBL_ID2D1SOLIDBRUSH_SET_COLOR`.
+/// Returns `true` and increments `switch_count` when `new_mode != brushes.mode`.
+/// Safe when brush handles are `0` (for headless unit tests).
+pub fn theme_brushes_apply_mode(mut brushes: ThemeBrushes, scratch: u64, new_mode: u8) -> bool needs { GfxComVtbl, std.Unsafe } {
+    if brushes.mode == new_mode {
+        return false
+    }
+    brushes.mode = new_mode
+    brushes.switch_count += 1u64
+
+    let pal = theme_palette_for(new_mode)
+    set_brush_color(brushes.bg,          scratch, pal.bg)
+    set_brush_color(brushes.gutter_bg,   scratch, pal.gutter_bg)
+    set_brush_color(brushes.gutter_text, scratch, pal.gutter_text)
+    set_brush_color(brushes.text,        scratch, pal.text)
+    set_brush_color(brushes.card_bg,     scratch, pal.card_bg)
+    set_brush_color(brushes.card_border, scratch, pal.card_border)
+    set_brush_color(brushes.card_text,   scratch, pal.card_text)
+    set_brush_color(brushes.caret,       scratch, pal.caret)
+    set_brush_color(brushes.selection,   scratch, pal.selection)
+    set_brush_color(brushes.accent,      scratch, pal.accent)
+    true
+}
+
+pub fn theme_brushes_release(mut brushes: ThemeBrushes) needs { GfxComVtbl, std.Unsafe } {
+    com_release(brushes.bg)
+    com_release(brushes.gutter_bg)
+    com_release(brushes.gutter_text)
+    com_release(brushes.text)
+    com_release(brushes.card_bg)
+    com_release(brushes.card_border)
+    com_release(brushes.card_text)
+    com_release(brushes.caret)
+    com_release(brushes.selection)
+    com_release(brushes.accent)
+
+    brushes.bg          = 0u64
+    brushes.gutter_bg   = 0u64
+    brushes.gutter_text = 0u64
+    brushes.text        = 0u64
+    brushes.card_bg     = 0u64
+    brushes.card_border = 0u64
+    brushes.card_text   = 0u64
+    brushes.caret       = 0u64
+    brushes.selection   = 0u64
+    brushes.accent      = 0u64
+}

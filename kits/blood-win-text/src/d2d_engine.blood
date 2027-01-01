@@ -1,0 +1,551 @@
+/// Direct2D 1.1 + Direct3D 11 + DXGI Flip-Model + DirectWrite engine.
+///
+/// Features:
+///   - Hardware D3D11 BGRA device with automatic WARP software fallback.
+///   - Flip-Model `IDXGISwapChain1` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with `Present1` dirty rects.
+///   - 4 MiB D2D texture memory cap (`ID2D1Device::SetMaximumTextureMemory(4194304)`).
+///   - Explicit VRAM trim (`ID2D1Device::ClearResources(0)` + `IDXGIDevice3::Trim()`).
+///   - Focus-gated caret blink timer (zero idle `WM_TIMER` polling when unfocused).
+namespace blood_win_text
+
+pub const D2D_MAX_TEXTURE_MEM_BYTES: u64 = 4194304u64
+
+pub struct D2dEngine {
+    pub hwnd: u64
+    pub d3d_dev: u64
+    pub d3d_ctx: u64
+    pub dxgi_dev3: u64
+    pub adapter3: u64
+    pub swap_chain: u64
+    pub d2d_factory: u64
+    pub d2d_dev: u64
+    pub d2d_ctx: u64
+    pub d2d_target: u64
+    pub dwrite_factory: u64
+    pub text_format: u64
+    pub scratch: u64
+    pub width: u32
+    pub height: u32
+    pub used_warp: bool
+    pub has_focus: bool
+    pub caret_visible: bool
+    pub caret_timer_active: bool
+    pub brushes: ThemeBrushes
+}
+
+fn bind_swapchain_target(swap_chain: u64, d2d_ctx: u64, scratch: u64) -> Result<u64, i32> needs { GfxComVtbl, std.Unsafe } {
+    let fp_get_buf = vtbl_slot(swap_chain, VTBL_IDXGISWAPCHAIN_GET_BUFFER)
+    if fp_get_buf == 0u64 {
+        return Result.Err(-1i32)
+    }
+    let surf: u64 = 0u64
+    let hr_buf = GfxComVtbl.dxgi_sc_get_buffer(fp_get_buf, swap_chain, 0u32, iid_idxgi_surface(), mut surf)
+    if hr_buf < 0i32 || surf == 0u64 {
+        return Result.Err(hr_buf)
+    }
+
+    // D2D1_BITMAP_PROPERTIES1 (32 bytes on Win64)
+    wr_u32(scratch, 0u64, DXGI_FORMAT_B8G8R8A8_UNORM)
+    wr_u32(scratch, 4u64, DXGI_ALPHA_MODE_PREMULTIPLIED)
+    wr_f32(scratch, 8u64, 96.0f32)
+    wr_f32(scratch, 12u64, 96.0f32)
+    wr_u32(scratch, 16u64, D2D1_BITMAP_OPTIONS_TARGET_NO_DRAW)
+    wr_u32(scratch, 20u64, 0u32)
+    wr_u64(scratch, 24u64, 0u64)
+
+    let fp_create_bmp = vtbl_slot(d2d_ctx, VTBL_ID2D1CTX_CREATE_BMP_DXGI)
+    if fp_create_bmp == 0u64 {
+        com_release(surf)
+        return Result.Err(-1i32)
+    }
+    let bmp: u64 = 0u64
+    let hr_bmp = GfxComVtbl.d2d1_ctx_create_bmp_dxgi(fp_create_bmp, d2d_ctx, surf, scratch, mut bmp)
+    com_release(surf)
+    if hr_bmp < 0i32 || bmp == 0u64 {
+        return Result.Err(hr_bmp)
+    }
+
+    let fp_set_target = vtbl_slot(d2d_ctx, VTBL_ID2D1CTX_SET_TARGET)
+    if fp_set_target != 0u64 {
+        GfxComVtbl.d2d1_ctx_set_target(fp_set_target, d2d_ctx, bmp)
+    }
+    Result.Ok(bmp)
+}
+
+pub fn d2d_engine_init(hwnd: u64, w: u32, h: u32, theme_mode: u8) -> Result<D2dEngine, str> needs { GfxComVtbl, GfxWinApi, std.Unsafe } {
+    let scratch = gfx_alloc_zero(4096u64)
+    if scratch == 0u64 {
+        return Result.Err("d2d_engine_init: scratch allocation failed")
+    }
+
+    let init_w = if w == 0u32 { 1u32 } else { w }
+    let init_h = if h == 0u32 { 1u32 } else { h }
+
+    // 1. Create D3D11 device (Hardware BGRA -> WARP fallback)
+    let d3d_dev: u64 = 0u64
+    let d3d_ctx: u64 = 0u64
+    let fl: u32 = 0u32
+    let used_warp: bool = false
+
+    let hr_d3d = GfxWinApi.D3D11CreateDevice(
+        0u64,
+        D3D_DRIVER_TYPE_HARDWARE,
+        0u64,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        0u64,
+        0u32,
+        D3D11_SDK_VERSION,
+        mut d3d_dev,
+        mut fl,
+        mut d3d_ctx
+    )
+    if hr_d3d < 0i32 || d3d_dev == 0u64 {
+        used_warp = true
+        let hr_warp = GfxWinApi.D3D11CreateDevice(
+            0u64,
+            D3D_DRIVER_TYPE_WARP,
+            0u64,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            0u64,
+            0u32,
+            D3D11_SDK_VERSION,
+            mut d3d_dev,
+            mut fl,
+            mut d3d_ctx
+        )
+        if hr_warp < 0i32 || d3d_dev == 0u64 {
+            gfx_free(scratch)
+            return Result.Err("d2d_engine_init: D3D11CreateDevice failed (hardware and WARP)")
+        }
+    }
+
+    // 2. Query IDXGIDevice & IDXGIDevice3
+    let dxgi_dev = com_qi(d3d_dev, iid_idxgi_device())
+    if dxgi_dev == 0u64 {
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: QueryInterface(IDXGIDevice) failed")
+    }
+    let dxgi_dev3 = com_qi(d3d_dev, iid_idxgi_device3())
+
+    // 3. Get IDXGIAdapter -> IDXGIAdapter3 & IDXGIFactory2
+    let adapter: u64 = 0u64
+    let fp_get_adapter = vtbl_slot(dxgi_dev, VTBL_IDXGIDEVICE_GET_ADAPTER)
+    if fp_get_adapter == 0u64 || GfxComVtbl.dxgi_dev_get_adapter(fp_get_adapter, dxgi_dev, mut adapter) < 0i32 || adapter == 0u64 {
+        com_release(dxgi_dev3)
+        com_release(dxgi_dev)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: IDXGIDevice::GetAdapter failed")
+    }
+    let adapter3 = com_qi(adapter, iid_idxgi_adapter3())
+
+    let dxgi_factory2: u64 = 0u64
+    let fp_get_parent = vtbl_slot(adapter, VTBL_IDXGIADAPTER_GET_PARENT)
+    let hr_fac = if fp_get_parent != 0u64 {
+        GfxComVtbl.dxgi_adapter_get_parent(fp_get_parent, adapter, iid_idxgi_factory2(), mut dxgi_factory2)
+    } else {
+        -1i32
+    }
+    com_release(adapter)
+    if hr_fac < 0i32 || dxgi_factory2 == 0u64 {
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(dxgi_dev)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: IDXGIAdapter::GetParent(IDXGIFactory2) failed")
+    }
+
+    // 4. Create Flip-Model IDXGISwapChain1 (DXGI_SWAP_EFFECT_FLIP_DISCARD)
+    // DXGI_SWAP_CHAIN_DESC1 (48 bytes)
+    wr_u32(scratch, 0u64, init_w)
+    wr_u32(scratch, 4u64, init_h)
+    wr_u32(scratch, 8u64, DXGI_FORMAT_B8G8R8A8_UNORM)
+    wr_i32(scratch, 12u64, 0i32)
+    wr_u32(scratch, 16u64, 1u32)
+    wr_u32(scratch, 20u64, 0u32)
+    wr_u32(scratch, 24u64, DXGI_USAGE_RENDER_TARGET_OUTPUT)
+    wr_u32(scratch, 28u64, 2u32)
+    wr_u32(scratch, 32u64, DXGI_SCALING_STRETCH)
+    wr_u32(scratch, 36u64, DXGI_SWAP_EFFECT_FLIP_DISCARD)
+    wr_u32(scratch, 40u64, DXGI_ALPHA_MODE_UNSPECIFIED)
+    wr_u32(scratch, 44u64, 0u32)
+
+    let swap_chain: u64 = 0u64
+    let fp_create_sc = vtbl_slot(dxgi_factory2, VTBL_IDXGIFACTORY2_CREATE_SC_HWND)
+    let hr_sc = if fp_create_sc != 0u64 {
+        GfxComVtbl.dxgi_factory2_create_sc_hwnd(fp_create_sc, dxgi_factory2, d3d_dev, hwnd, scratch, 0u64, 0u64, mut swap_chain)
+    } else {
+        -1i32
+    }
+    com_release(dxgi_factory2)
+    if hr_sc < 0i32 || swap_chain == 0u64 {
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(dxgi_dev)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: CreateSwapChainForHwnd failed")
+    }
+
+    // 5. Create ID2D1Factory1
+    let d2d_factory: u64 = 0u64
+    let hr_d2d_fac = GfxWinApi.D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        iid_id2d1_factory1(),
+        0u64,
+        mut d2d_factory
+    )
+    if hr_d2d_fac < 0i32 || d2d_factory == 0u64 {
+        com_release(swap_chain)
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(dxgi_dev)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: D2D1CreateFactory failed")
+    }
+
+    // 6. Create ID2D1Device & cap texture memory at 4 MiB
+    let d2d_dev: u64 = 0u64
+    let fp_create_dev = vtbl_slot(d2d_factory, VTBL_ID2D1FACTORY1_CREATE_DEVICE)
+    let hr_d2d_dev = if fp_create_dev != 0u64 {
+        GfxComVtbl.d2d1_factory1_create_device(fp_create_dev, d2d_factory, dxgi_dev, mut d2d_dev)
+    } else {
+        -1i32
+    }
+    com_release(dxgi_dev)
+    if hr_d2d_dev < 0i32 || d2d_dev == 0u64 {
+        com_release(d2d_factory)
+        com_release(swap_chain)
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: ID2D1Factory1::CreateDevice failed")
+    }
+
+    let fp_max_tex = vtbl_slot(d2d_dev, VTBL_ID2D1DEVICE_SET_MAX_TEX_MEM)
+    if fp_max_tex != 0u64 {
+        GfxComVtbl.d2d1_device_set_max_tex_mem(fp_max_tex, d2d_dev, D2D_MAX_TEXTURE_MEM_BYTES)
+    }
+
+    // 7. Create ID2D1DeviceContext
+    let d2d_ctx: u64 = 0u64
+    let fp_create_ctx = vtbl_slot(d2d_dev, VTBL_ID2D1DEVICE_CREATE_CTX)
+    let hr_ctx = if fp_create_ctx != 0u64 {
+        GfxComVtbl.d2d1_device_create_ctx(fp_create_ctx, d2d_dev, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, mut d2d_ctx)
+    } else {
+        -1i32
+    }
+    if hr_ctx < 0i32 || d2d_ctx == 0u64 {
+        com_release(d2d_dev)
+        com_release(d2d_factory)
+        com_release(swap_chain)
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: ID2D1Device::CreateDeviceContext failed")
+    }
+
+    let fp_set_dpi = vtbl_slot(d2d_ctx, VTBL_ID2D1RT_SET_DPI)
+    if fp_set_dpi != 0u64 {
+        GfxComVtbl.d2d1_rt_set_dpi(fp_set_dpi, d2d_ctx, 96.0f32, 96.0f32)
+    }
+
+    // 8. Bind swap-chain backbuffer as D2D render target
+    let d2d_target = match bind_swapchain_target(swap_chain, d2d_ctx, scratch) {
+        Result.Ok(bmp) => bmp
+        Result.Err(_) => {
+            com_release(d2d_ctx)
+            com_release(d2d_dev)
+            com_release(d2d_factory)
+            com_release(swap_chain)
+            com_release(adapter3)
+            com_release(dxgi_dev3)
+            com_release(d3d_ctx)
+            com_release(d3d_dev)
+            gfx_free(scratch)
+            return Result.Err("d2d_engine_init: failed to bind DXGI backbuffer target")
+        }
+    }
+
+    // 9. Create IDWriteFactory & default IDWriteTextFormat
+    let dwrite_factory: u64 = 0u64
+    let hr_dw = GfxWinApi.DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, iid_idwrite_factory(), mut dwrite_factory)
+    if hr_dw < 0i32 || dwrite_factory == 0u64 {
+        let fp_st = vtbl_slot(d2d_ctx, VTBL_ID2D1CTX_SET_TARGET)
+        if fp_st != 0u64 {
+            GfxComVtbl.d2d1_ctx_set_target(fp_st, d2d_ctx, 0u64)
+        }
+        com_release(d2d_target)
+        com_release(d2d_ctx)
+        com_release(d2d_dev)
+        com_release(d2d_factory)
+        com_release(swap_chain)
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: DWriteCreateFactory failed")
+    }
+
+    let family_w = to_wstr("Segoe UI")
+    let locale_w = to_wstr("en-US")
+    let text_format: u64 = 0u64
+    let fp_create_fmt = vtbl_slot(dwrite_factory, VTBL_IDWRITE_CREATE_TEXT_FORMAT)
+    let hr_fmt = if fp_create_fmt != 0u64 {
+        GfxComVtbl.dwrite_create_text_format(
+            fp_create_fmt,
+            dwrite_factory,
+            family_w.view_of(),
+            0u64,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            15.0f32,
+            locale_w.view_of(),
+            mut text_format
+        )
+    } else {
+        -1i32
+    }
+    if hr_fmt < 0i32 || text_format == 0u64 {
+        com_release(dwrite_factory)
+        let fp_st = vtbl_slot(d2d_ctx, VTBL_ID2D1CTX_SET_TARGET)
+        if fp_st != 0u64 {
+            GfxComVtbl.d2d1_ctx_set_target(fp_st, d2d_ctx, 0u64)
+        }
+        com_release(d2d_target)
+        com_release(d2d_ctx)
+        com_release(d2d_dev)
+        com_release(d2d_factory)
+        com_release(swap_chain)
+        com_release(adapter3)
+        com_release(dxgi_dev3)
+        com_release(d3d_ctx)
+        com_release(d3d_dev)
+        gfx_free(scratch)
+        return Result.Err("d2d_engine_init: IDWriteFactory::CreateTextFormat failed")
+    }
+
+    let fp_wrap = vtbl_slot(text_format, VTBL_IDWRITE_FMT_SET_WORD_WRAP)
+    if fp_wrap != 0u64 {
+        let _ = GfxComVtbl.dwrite_fmt_set_word_wrap(fp_wrap, text_format, DWRITE_WORD_WRAPPING_NO_WRAP)
+    }
+
+    // 10. Create pre-bound theme brushes
+    let brushes = theme_brushes_create(d2d_ctx, scratch, theme_mode)
+
+    Result.Ok(D2dEngine {
+        hwnd: hwnd,
+        d3d_dev: d3d_dev,
+        d3d_ctx: d3d_ctx,
+        dxgi_dev3: dxgi_dev3,
+        adapter3: adapter3,
+        swap_chain: swap_chain,
+        d2d_factory: d2d_factory,
+        d2d_dev: d2d_dev,
+        d2d_ctx: d2d_ctx,
+        d2d_target: d2d_target,
+        dwrite_factory: dwrite_factory,
+        text_format: text_format,
+        scratch: scratch,
+        width: init_w,
+        height: init_h,
+        used_warp: used_warp,
+        has_focus: false,
+        caret_visible: true,
+        caret_timer_active: false,
+        brushes: brushes,
+    })
+}
+
+/// Clears D2D internal resource caches and trims DXGI GPU memory.
+pub fn d2d_engine_trim(eng: D2dEngine) needs { GfxComVtbl, std.Unsafe } {
+    if eng.d2d_dev != 0u64 {
+        let fp_clear = vtbl_slot(eng.d2d_dev, VTBL_ID2D1DEVICE_CLEAR_RESOURCES)
+        if fp_clear != 0u64 {
+            GfxComVtbl.d2d1_device_clear_resources(fp_clear, eng.d2d_dev, 0u32)
+        }
+    }
+    if eng.dxgi_dev3 != 0u64 {
+        let fp_trim = vtbl_slot(eng.dxgi_dev3, VTBL_IDXGIDEVICE3_TRIM)
+        if fp_trim != 0u64 {
+            GfxComVtbl.dxgi_dev3_trim(fp_trim, eng.dxgi_dev3)
+        }
+    }
+}
+
+/// Unbinds the D2D target, releases `d2d_target`, resizes swap-chain buffers,
+/// and rebinds the DXGI surface target.
+pub fn d2d_engine_resize(mut eng: D2dEngine, new_w: u32, new_h: u32) -> i32 needs { GfxComVtbl, std.Unsafe } {
+    if new_w == 0u32 || new_h == 0u32 {
+        return 0i32
+    }
+    if eng.swap_chain == 0u64 || eng.d2d_ctx == 0u64 || eng.scratch == 0u64 {
+        return -1i32
+    }
+
+    let fp_set_target = vtbl_slot(eng.d2d_ctx, VTBL_ID2D1CTX_SET_TARGET)
+    if fp_set_target != 0u64 {
+        GfxComVtbl.d2d1_ctx_set_target(fp_set_target, eng.d2d_ctx, 0u64)
+    }
+    com_release(eng.d2d_target)
+    eng.d2d_target = 0u64
+
+    let fp_resize = vtbl_slot(eng.swap_chain, VTBL_IDXGISWAPCHAIN_RESIZE_BUFFERS)
+    if fp_resize == 0u64 {
+        return -1i32
+    }
+    let hr = GfxComVtbl.dxgi_sc_resize_buffers(
+        fp_resize,
+        eng.swap_chain,
+        0u32,
+        new_w,
+        new_h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        0u32
+    )
+    if hr < 0i32 {
+        return hr
+    }
+
+    match bind_swapchain_target(eng.swap_chain, eng.d2d_ctx, eng.scratch) {
+        Result.Ok(bmp) => {
+            eng.d2d_target = bmp
+            eng.width = new_w
+            eng.height = new_h
+            0i32
+        }
+        Result.Err(err_hr) => err_hr
+    }
+}
+
+/// Presents the swap chain via `IDXGISwapChain1::Present1` with an optional dirty rect.
+pub fn d2d_engine_present_dirty(
+    eng: D2dEngine,
+    has_dirty: bool,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32
+) -> i32 needs { GfxComVtbl, std.Unsafe } {
+    if eng.swap_chain == 0u64 || eng.scratch == 0u64 {
+        return -1i32
+    }
+    let fp_present1 = vtbl_slot(eng.swap_chain, VTBL_IDXGISWAPCHAIN1_PRESENT1)
+    if fp_present1 == 0u64 {
+        return -1i32
+    }
+
+    // Use scratch+256 for DXGI_PRESENT_PARAMETERS (32 bytes) and scratch+288 for RECT (16 bytes).
+    let params_ptr = eng.scratch + 256u64
+    let rect_ptr   = eng.scratch + 288u64
+
+    if has_dirty && right > left && bottom > top {
+        wr_i32(rect_ptr, 0u64, left)
+        wr_i32(rect_ptr, 4u64, top)
+        wr_i32(rect_ptr, 8u64, right)
+        wr_i32(rect_ptr, 12u64, bottom)
+
+        wr_u32(params_ptr, 0u64, 1u32)
+        wr_u32(params_ptr, 4u64, 0u32)
+        wr_u64(params_ptr, 8u64, rect_ptr)
+        wr_u64(params_ptr, 16u64, 0u64)
+        wr_u64(params_ptr, 24u64, 0u64)
+    } else {
+        wr_u32(params_ptr, 0u64, 0u32)
+        wr_u32(params_ptr, 4u64, 0u32)
+        wr_u64(params_ptr, 8u64, 0u64)
+        wr_u64(params_ptr, 16u64, 0u64)
+        wr_u64(params_ptr, 24u64, 0u64)
+    }
+
+    GfxComVtbl.dxgi_sc1_present1(fp_present1, eng.swap_chain, 1u32, 0u32, params_ptr)
+}
+
+/// Starts the caret blink timer when window focus is gained.
+pub fn d2d_engine_on_focus_gained(mut eng: D2dEngine) needs { GfxWinApi } {
+    eng.has_focus = true
+    eng.caret_visible = true
+    if !eng.caret_timer_active && eng.hwnd != 0u64 {
+        let _ = GfxWinApi.SetTimer(eng.hwnd, CARET_TIMER_ID, CARET_BLINK_MS, 0u64)
+        eng.caret_timer_active = true
+    }
+}
+
+/// Kills the caret blink timer when window focus is lost (zero idle `WM_TIMER` polling).
+pub fn d2d_engine_on_focus_lost(mut eng: D2dEngine) needs { GfxWinApi } {
+    eng.has_focus = false
+    eng.caret_visible = false
+    if eng.caret_timer_active && eng.hwnd != 0u64 {
+        let _ = GfxWinApi.KillTimer(eng.hwnd, CARET_TIMER_ID)
+        eng.caret_timer_active = false
+    }
+}
+
+/// Toggles caret visibility on `WM_TIMER` while focused.
+pub fn d2d_engine_on_caret_timer(mut eng: D2dEngine) {
+    if eng.has_focus {
+        eng.caret_visible = !eng.caret_visible
+    } else {
+        eng.caret_visible = false
+    }
+}
+
+/// Releases all COM resources, kills any active caret timer, and frees the scratch buffer.
+pub fn d2d_engine_release(mut eng: D2dEngine) needs { GfxComVtbl, GfxWinApi, std.Unsafe } {
+    if eng.caret_timer_active && eng.hwnd != 0u64 {
+        let _ = GfxWinApi.KillTimer(eng.hwnd, CARET_TIMER_ID)
+        eng.caret_timer_active = false
+    }
+    eng.has_focus = false
+    eng.caret_visible = false
+
+    theme_brushes_release(mut eng.brushes)
+
+    if eng.d2d_ctx != 0u64 {
+        let fp_set_target = vtbl_slot(eng.d2d_ctx, VTBL_ID2D1CTX_SET_TARGET)
+        if fp_set_target != 0u64 {
+            GfxComVtbl.d2d1_ctx_set_target(fp_set_target, eng.d2d_ctx, 0u64)
+        }
+    }
+
+    com_release(eng.d2d_target)
+    com_release(eng.text_format)
+    com_release(eng.dwrite_factory)
+    com_release(eng.d2d_ctx)
+    com_release(eng.d2d_dev)
+    com_release(eng.d2d_factory)
+    com_release(eng.swap_chain)
+    com_release(eng.adapter3)
+    com_release(eng.dxgi_dev3)
+    com_release(eng.d3d_ctx)
+    com_release(eng.d3d_dev)
+
+    eng.d2d_target     = 0u64
+    eng.text_format    = 0u64
+    eng.dwrite_factory = 0u64
+    eng.d2d_ctx        = 0u64
+    eng.d2d_dev        = 0u64
+    eng.d2d_factory    = 0u64
+    eng.swap_chain     = 0u64
+    eng.adapter3       = 0u64
+    eng.dxgi_dev3      = 0u64
+    eng.d3d_ctx        = 0u64
+    eng.d3d_dev        = 0u64
+
+    gfx_free(eng.scratch)
+    eng.scratch = 0u64
+}

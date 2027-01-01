@@ -1,0 +1,261 @@
+/// Caret positioning, UTF-16 grapheme/surrogate-pair stepping, keyboard navigation,
+/// and DirectWrite hit-testing wrappers for `blood-win-text`.
+namespace blood_win_text
+
+@derive(Copy)
+pub struct CaretPos {
+    pub line: u64
+    pub col_utf16: u32
+    pub preferred_x: f32
+}
+
+pub fn caret_new(line: u64, col_utf16: u32) -> CaretPos {
+    CaretPos {
+        line: line,
+        col_utf16: col_utf16,
+        preferred_x: -1.0f32,
+    }
+}
+
+/// Compare two caret positions by `(line, col_utf16)`.
+/// Returns -1 if `a < b`, 0 if equal, 1 if `a > b`.
+pub fn caret_cmp(a: CaretPos, b: CaretPos) -> i32 {
+    if a.line < b.line {
+        return -1i32
+    }
+    if a.line > b.line {
+        return 1i32
+    }
+    if a.col_utf16 < b.col_utf16 {
+        return -1i32
+    }
+    if a.col_utf16 > b.col_utf16 {
+        return 1i32
+    }
+    0i32
+}
+
+/// Step backward by one UTF-16 code unit, or two if stepping over a valid surrogate pair.
+pub fn utf16_prev_cluster(units: [u16], col: u32) -> u32 {
+    let n = units.len().to_u32()
+    let c = if col > n { n } else { col }
+    if c == 0u32 {
+        return 0u32
+    }
+    let prev = c - 1u32
+    if prev > 0u32 {
+        let lo = units[prev.to_u64()]
+        let hi = units[(prev - 1u32).to_u64()]
+        if lo >= 0xDC00u16 && lo <= 0xDFFFu16 && hi >= 0xD800u16 && hi <= 0xDBFFu16 {
+            return prev - 1u32
+        }
+    }
+    prev
+}
+
+/// Step forward by one UTF-16 code unit, or two if stepping over a valid surrogate pair.
+pub fn utf16_next_cluster(units: [u16], col: u32) -> u32 {
+    let n = units.len().to_u32()
+    if col >= n {
+        return n
+    }
+    if col + 1u32 < n {
+        let hi = units[col.to_u64()]
+        let lo = units[(col + 1u32).to_u64()]
+        if hi >= 0xD800u16 && hi <= 0xDBFFu16 && lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+            return col + 2u32
+        }
+    }
+    col + 1u32
+}
+
+pub fn caret_move_left(pos: CaretPos, line_units: [u16], prev_line_len_utf16: u32) -> CaretPos {
+    if pos.col_utf16 > 0u32 {
+        let next_col = utf16_prev_cluster(line_units, pos.col_utf16)
+        return caret_new(pos.line, next_col)
+    }
+    if pos.line > 0u64 {
+        return caret_new(pos.line - 1u64, prev_line_len_utf16)
+    }
+    pos
+}
+
+pub fn caret_move_right(pos: CaretPos, line_units: [u16], total_lines: u64) -> CaretPos {
+    let line_len = line_units.len().to_u32()
+    if pos.col_utf16 < line_len {
+        let next_col = utf16_next_cluster(line_units, pos.col_utf16)
+        return caret_new(pos.line, next_col)
+    }
+    if pos.line + 1u64 < total_lines {
+        return caret_new(pos.line + 1u64, 0u32)
+    }
+    pos
+}
+
+pub fn caret_move_home(pos: CaretPos) -> CaretPos {
+    caret_new(pos.line, 0u32)
+}
+
+pub fn caret_move_end(pos: CaretPos, line_len_utf16: u32) -> CaretPos {
+    caret_new(pos.line, line_len_utf16)
+}
+
+pub fn caret_move_up(pos: CaretPos, target_line_len_utf16: u32) -> CaretPos {
+    if pos.line == 0u64 {
+        return caret_new(0u64, 0u32)
+    }
+    let col = if pos.col_utf16 > target_line_len_utf16 {
+        target_line_len_utf16
+    } else {
+        pos.col_utf16
+    }
+    CaretPos {
+        line: pos.line - 1u64,
+        col_utf16: col,
+        preferred_x: pos.preferred_x,
+    }
+}
+
+pub fn caret_move_down(pos: CaretPos, total_lines: u64, target_line_len_utf16: u32) -> CaretPos {
+    if total_lines == 0u64 || pos.line + 1u64 >= total_lines {
+        return caret_new(pos.line, target_line_len_utf16)
+    }
+    let col = if pos.col_utf16 > target_line_len_utf16 {
+        target_line_len_utf16
+    } else {
+        pos.col_utf16
+    }
+    CaretPos {
+        line: pos.line + 1u64,
+        col_utf16: col,
+        preferred_x: pos.preferred_x,
+    }
+}
+
+pub fn caret_move_page_up(pos: CaretPos, page_lines: u64, target_line_len_utf16: u32) -> CaretPos {
+    let new_line = if pos.line > page_lines {
+        pos.line - page_lines
+    } else {
+        0u64
+    }
+    let col = if pos.col_utf16 > target_line_len_utf16 {
+        target_line_len_utf16
+    } else {
+        pos.col_utf16
+    }
+    CaretPos {
+        line: new_line,
+        col_utf16: col,
+        preferred_x: pos.preferred_x,
+    }
+}
+
+pub fn caret_move_page_down(
+    pos: CaretPos,
+    page_lines: u64,
+    total_lines: u64,
+    target_line_len_utf16: u32
+) -> CaretPos {
+    if total_lines == 0u64 {
+        return caret_new(0u64, 0u32)
+    }
+    let max_line = total_lines - 1u64
+    let new_line = if pos.line + page_lines < max_line {
+        pos.line + page_lines
+    } else {
+        max_line
+    }
+    let col = if pos.col_utf16 > target_line_len_utf16 {
+        target_line_len_utf16
+    } else {
+        pos.col_utf16
+    }
+    CaretPos {
+        line: new_line,
+        col_utf16: col,
+        preferred_x: pos.preferred_x,
+    }
+}
+
+pub fn caret_move_doc_start() -> CaretPos {
+    caret_new(0u64, 0u32)
+}
+
+pub fn caret_move_doc_end(total_lines: u64, last_line_len_utf16: u32) -> CaretPos {
+    let last_line = if total_lines > 0u64 {
+        total_lines - 1u64
+    } else {
+        0u64
+    }
+    caret_new(last_line, last_line_len_utf16)
+}
+
+/// Hit-test a layout-relative point `(rel_x, rel_y)` against an `IDWriteTextLayout`.
+/// `metrics_scratch` must point to at least 36 bytes (`DWRITE_HIT_TEST_METRICS`).
+pub fn hit_test_point_to_col(
+    layout: u64,
+    rel_x: f32,
+    rel_y: f32,
+    metrics_scratch: u64
+) -> u32 needs { GfxComVtbl, std.Unsafe } {
+    if layout == 0u64 || metrics_scratch == 0u64 {
+        return 0u32
+    }
+    let fp = vtbl_slot(layout, VTBL_IDWRITE_LAYOUT_HIT_TEST_PT)
+    if fp == 0u64 {
+        return 0u32
+    }
+    let is_trailing: i32 = 0i32
+    let is_inside: i32 = 0i32
+    let hr = GfxComVtbl.dwrite_layout_hit_test_point(
+        fp,
+        layout,
+        rel_x,
+        rel_y,
+        mut is_trailing,
+        mut is_inside,
+        metrics_scratch
+    )
+    if hr < 0i32 {
+        return 0u32
+    }
+    let text_pos = rd_u32(metrics_scratch, 0u64)
+    let length = rd_u32(metrics_scratch, 4u64)
+    if is_trailing != 0i32 {
+        text_pos + length
+    } else {
+        text_pos
+    }
+}
+
+/// Map a UTF-16 column offset in an `IDWriteTextLayout` to layout-relative `(x, y)` DIPs.
+/// `metrics_scratch` must point to at least 36 bytes (`DWRITE_HIT_TEST_METRICS`).
+pub fn hit_test_col_to_point(
+    layout: u64,
+    col_utf16: u32,
+    metrics_scratch: u64
+) -> (f32, f32) needs { GfxComVtbl, std.Unsafe } {
+    if layout == 0u64 || metrics_scratch == 0u64 {
+        return (0.0f32, 0.0f32)
+    }
+    let fp = vtbl_slot(layout, VTBL_IDWRITE_LAYOUT_HIT_TEST_POS)
+    if fp == 0u64 {
+        return (0.0f32, 0.0f32)
+    }
+    let out_x: f32 = 0.0f32
+    let out_y: f32 = 0.0f32
+    let hr = GfxComVtbl.dwrite_layout_hit_test_pos(
+        fp,
+        layout,
+        col_utf16,
+        0i32,
+        mut out_x,
+        mut out_y,
+        metrics_scratch
+    )
+    if hr < 0i32 {
+        (0.0f32, 0.0f32)
+    } else {
+        (out_x, out_y)
+    }
+}
