@@ -309,3 +309,53 @@ test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
     }
     assert(is_fc)
 }
+
+test "sapi_commands_hr_hex_and_cli_flags" {
+    assert(format_hr_hex(0i32) == "0x00000000")
+    assert(format_hr_hex(-2147467259i32) == "0x80004005")
+
+    assert(match_live_voice_command("Screenshot!") == .Some(ACTION_SCREENSHOT))
+    assert(match_live_voice_command("  translate this  ") == .Some(ACTION_TRANSLATE_REGION))
+    assert(match_live_voice_command("Clip that.") == .Some(ACTION_CLIP_REPLAY))
+    assert(match_live_voice_command("New note") == .Some(ACTION_NEW_NOTE))
+    assert(match_live_voice_command("stop reading") == .Some(ACTION_STOP_READING))
+    assert(match_live_voice_command("start dictation") == .Some(ACTION_TOGGLE_DICTATION))
+    assert(match_live_voice_command("stop dictation") == .Some(ACTION_TOGGLE_DICTATION))
+    assert(match_live_voice_command("start recording") == .Some(ACTION_TOGGLE_RECORDING))
+    assert(match_live_voice_command("stop recording") == .Some(ACTION_TOGGLE_RECORDING))
+    assert(match_live_voice_command("hello world dictation") == .None)
+
+    let args = Vec.new<str>()
+    args.push("blood-notes.exe")
+    assert(!cli_has_probe_sapi_live(args.view_of()))
+    assert(!cli_has_bench_screenshot(args.view_of()))
+    args.push("--probe-sapi-live")
+    args.push("--bench-screenshot")
+    assert(cli_has_probe_sapi_live(args.view_of()))
+    assert(cli_has_bench_screenshot(args.view_of()))
+}
+
+test "media_fmp4_and_onnx_system32_guard" {
+    let mp4 = build_minimal_valid_fmp4(640u32, 360u32, 30u32, 2000u64)
+    let val = blood_win_media.fmp4_validate(mp4.clone())
+    assert(val.has_ftyp)
+    assert(val.has_moov)
+    assert(val.has_mvex)
+    assert(val.valid_fragments >= 1u32)
+
+    let empty_bgra = Vec.new<u8>()
+    let png = build_clip_thumbnail_png(empty_bgra.view_of(), 0i32, 0i32, mp4.view_of())
+    assert(png.len() >= 8u64)
+    assert(png[0u64] == 0x89u8)
+    assert(png[1u64] == 0x50u8)
+    assert(png[2u64] == 0x4Eu8)
+    assert(png[3u64] == 0x47u8)
+
+    let p = build_recorded_mp4_path(.Some("C:\\Users\\Demo\\AppData\\Local"), 42u64)
+    assert(p == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\clips\\rec_42.mp4")
+
+    assert(is_rejected_system32_onnx_dll("C:\\Windows\\System32\\onnxruntime.dll"))
+    assert(is_rejected_system32_onnx_dll("c:/windows/system32/onnxruntime.dll"))
+    assert(is_rejected_system32_onnx_dll("C:\\Windows\\SysWOW64\\onnxruntime.dll"))
+    assert(!is_rejected_system32_onnx_dll("C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\onnxruntime.dll"))
+}

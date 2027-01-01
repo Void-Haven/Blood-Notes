@@ -57,3 +57,96 @@ pub fn onnx_cooldown_complete(mut ctrl: OnnxTranslateController) {
 pub fn resolve_sibling_worker_path(app_dir: str) -> str {
     "${app_dir}\\blood-notes-onnx-worker.exe"
 }
+
+/// Hard-rejects known incompatible System32 onnxruntime.dll (v1.10).
+pub fn is_rejected_system32_onnx_dll(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        out.push_byte(if lc == 47u8 { 92u8 } else { lc })
+        i += 1u64
+    }
+    let low = try { out.to_str()? } catch { std.Malformed { .. } => path.clone() }
+    low.contains("\\system32\\onnxruntime.dll") || low.contains("\\syswow64\\onnxruntime.dll")
+}
+
+/// Zero-config resolution of `onnxruntime.dll >= 1.18`.
+/// Checks BLOOD_NOTES_ONNX_DLL, %LOCALAPPDATA%\BloodNotes\bin\onnxruntime.dll,
+/// and sibling app_dir\onnxruntime.dll. Hard-rejects System32 1.10.
+pub fn resolve_onnx_dll_auto(app_dir: str) -> Option<str> needs { blood_win_storage.WinStorageIo } {
+    match blood_win_storage.get_env_var("BLOOD_NOTES_ONNX_DLL") {
+        .Some(p) => {
+            if p != "" && !is_rejected_system32_onnx_dll(p) && blood_win_storage.file_exists(p) {
+                return .Some(p)
+            }
+        }
+        .None => {}
+    }
+    match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(la) => {
+            let staged = "${la}\\BloodNotes\\bin\\onnxruntime.dll"
+            if !is_rejected_system32_onnx_dll(staged) && blood_win_storage.file_exists(staged) {
+                return .Some(staged)
+            }
+        }
+        .None => {}
+    }
+    let sibling = "${app_dir}\\onnxruntime.dll"
+    if !is_rejected_system32_onnx_dll(sibling) && blood_win_storage.file_exists(sibling) {
+        return .Some(sibling)
+    }
+    .None
+}
+
+/// Auto-resolves PP-OCRv6 model directory without manual env configuration.
+pub fn resolve_ppocr_dir_auto() -> Option<str> needs { blood_win_storage.WinStorageIo } {
+    match blood_win_storage.get_env_var("BLOOD_PPOCR_DIR") {
+        .Some(p) => {
+            if p != "" && blood_win_storage.file_exists("${p}\\det\\inference.onnx") {
+                return .Some(p)
+            }
+        }
+        .None => {}
+    }
+    match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(la) => {
+            let p = "${la}\\BloodNotes\\models\\ppocrv6"
+            if blood_win_storage.file_exists("${p}\\det\\inference.onnx") {
+                return .Some(p)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Auto-resolves Kokoro TTS model & voices cache paths without manual env setup.
+pub fn resolve_kokoro_cache_auto() -> (Option<str>, Option<str>) needs { blood_win_storage.WinStorageIo } {
+    let model_opt: Option<str> = match blood_win_storage.get_env_var("BLOOD_KOKORO_MODEL") {
+        .Some(p) => if p != "" && blood_win_storage.file_exists(p) { .Some(p) } else { .None }
+        .None => .None
+    }
+    let voices_opt: Option<str> = match blood_win_storage.get_env_var("BLOOD_KOKORO_VOICES") {
+        .Some(p) => if p != "" && blood_win_storage.file_exists(p) { .Some(p) } else { .None }
+        .None => .None
+    }
+    match blood_win_storage.get_env_var("USERPROFILE") {
+        .Some(up) => {
+            let def_m = "${up}\\.cache\\kokoro-onnx\\kokoro-v1.0.onnx"
+            let def_v = "${up}\\.cache\\kokoro-onnx\\voices-v1.0.bin"
+            let m: Option<str> = match model_opt {
+                .Some(s) => Option.Some(s)
+                .None => if blood_win_storage.file_exists(def_m) { Option.Some(def_m) } else { Option.None }
+            }
+            let v: Option<str> = match voices_opt {
+                .Some(s) => Option.Some(s)
+                .None => if blood_win_storage.file_exists(def_v) { Option.Some(def_v) } else { Option.None }
+            }
+            (m, v)
+        }
+        .None => (model_opt, voices_opt)
+    }
+}

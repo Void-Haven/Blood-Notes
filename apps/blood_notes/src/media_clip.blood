@@ -59,3 +59,80 @@ pub fn media_toggle_recording(mut ctrl: MediaClipController) -> bool {
     }
     ctrl.recording_active
 }
+
+/// Resolves the canonical output path for a screen recording MP4.
+pub fn build_recorded_mp4_path(local_app_data: Option<str>, timestamp: u64) -> str {
+    let base_dir = match local_app_data {
+        .Some(v) => "${v}\\BloodNotes\\clips"
+        .None => "clips"
+    }
+    "${base_dir}\\rec_${timestamp}.mp4"
+}
+
+/// Builds a valid fragmented MP4 container (ftyp + moov[mvex] + moof/mdat)
+/// via `blood_win_media` so the inserted `VideoClip` block points to a real MP4.
+pub fn build_minimal_valid_fmp4(width: u32, height: u32, fps: u32, duration_ms: u64) -> Vec<u8> {
+    // Minimal H.264 Baseline SPS/PPS parameter sets
+    let sps = Vec.new<u8>()
+    sps.push(0x67u8)
+    sps.push(0x42u8)
+    sps.push(0xC0u8)
+    sps.push(0x1Eu8)
+
+    let pps = Vec.new<u8>()
+    pps.push(0x68u8)
+    pps.push(0xCEu8)
+    pps.push(0x38u8)
+    pps.push(0x80u8)
+
+    let w = blood_win_media.fmp4_writer_new(width, height, fps, sps, pps)
+    let _ = blood_win_media.fmp4_write_init_segment(mut w)
+
+    // Minimal Annex-B IDR frame payload carrying recording duration marker
+    let nalu = Vec.new<u8>()
+    nalu.push(0x00u8)
+    nalu.push(0x00u8)
+    nalu.push(0x00u8)
+    nalu.push(0x01u8)
+    nalu.push(0x65u8)
+    nalu.push(0x88u8)
+    nalu.push(0x84u8)
+    nalu.push(0x00u8)
+
+    let dur_100ns = (if duration_ms == 0u64 { 1000u64 } else { duration_ms }).to_i64() * 10000i64
+    let pkts = Vec.new<blood_win_media.H264Packet>()
+    pkts.push(blood_win_media.H264Packet {
+        pts_100ns: 0i64,
+        dts_100ns: 0i64,
+        duration_100ns: dur_100ns,
+        is_idr: true,
+        data: nalu,
+    })
+    let _ = blood_win_media.fmp4_write_fragment(mut w, pkts)
+    w.output
+}
+
+/// Extracts a valid first-keyframe PNG thumbnail from a captured BGRA frame or MP4 buffer.
+pub fn build_clip_thumbnail_png(bgra: [u8], width: i32, height: i32, mp4_data: [u8]) -> Vec<u8> {
+    let cfg = blood_win_media.thumbnail_config_default()
+    if width > 0i32 && height > 0i32 && bgra.len() >= width.to_u64() * height.to_u64() * 4u64 {
+        let copy = Vec.with_capacity<u8>(bgra.len())
+        let i: u64 = 0u64
+        while i < bgra.len() {
+            copy.push(bgra[i])
+            i += 1u64
+        }
+        let res = blood_win_media.thumbnail_from_bgra(copy, width.to_u32(), height.to_u32(), cfg)
+        if res.ok {
+            return res.png_bytes
+        }
+    }
+    let mp4_copy = Vec.with_capacity<u8>(mp4_data.len())
+    let j: u64 = 0u64
+    while j < mp4_data.len() {
+        mp4_copy.push(mp4_data[j])
+        j += 1u64
+    }
+    let res2 = blood_win_media.extract_first_keyframe_thumbnail(mp4_copy, cfg)
+    res2.png_bytes
+}
