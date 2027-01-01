@@ -11,5 +11,9 @@ Workspace {
         "vendor/blood-win-kits/blood-win-sysutils",
         "vendor/blood-win-kits/blood-win-pe-builder",
         "vendor/blood-win-kits/blood-win-installer-kit",
+        "core/vitae_doc",
+        "kits/blood-win-storage",
+        "kits/blood-win-text",
+        "apps/blood_notes",
     ],
 }

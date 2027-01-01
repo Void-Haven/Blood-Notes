@@ -1,0 +1,343 @@
+namespace blood_notes
+
+pub struct TabEntry {
+    pub id: u64
+    pub path: str
+    pub title: str
+    pub doc: vitae_doc.Document
+    pub dirty: bool
+    pub is_vitae: bool
+    pub encoding: str
+    pub line_ending_label: str
+}
+
+pub struct FindReplaceState {
+    pub open: bool
+    pub query: str
+    pub replacement: str
+    pub case_sensitive: bool
+    pub whole_word: bool
+    pub match_count: u64
+    pub active_match: u64
+}
+
+pub struct SidebarState {
+    pub visible: bool
+    pub search_query: str
+    pub notes: Vec<str>
+}
+
+pub struct AppState {
+    pub tabs: Vec<TabEntry>
+    pub active_tab: u64
+    pub next_tab_id: u64
+    pub sidebar: SidebarState
+    pub find: FindReplaceState
+    pub theme: vitae_doc.ThemeMode
+    pub capture_status: str
+    pub mic_status: str
+    pub status_message: str
+}
+
+pub fn app_state_new() -> AppState {
+    AppState {
+        tabs: Vec.new<TabEntry>(),
+        active_tab: 0u64,
+        next_tab_id: 1u64,
+        sidebar: SidebarState {
+            visible: true,
+            search_query: "",
+            notes: Vec.new<str>(),
+        },
+        find: FindReplaceState {
+            open: false,
+            query: "",
+            replacement: "",
+            case_sensitive: false,
+            whole_word: false,
+            match_count: 0u64,
+            active_match: 0u64,
+        },
+        theme: vitae_doc.ThemeMode.Night,
+        capture_status: "Capture: Ready",
+        mic_status: "Mic: Idle",
+        status_message: "Ready",
+    }
+}
+
+priv fn line_ending_label_of(le: vitae_doc.LineEnding) -> str {
+    match le {
+        .Lf => "LF"
+        .Crlf => "CRLF"
+    }
+}
+
+priv fn encoding_label_of(has_bom: bool) -> str {
+    if has_bom { "UTF-8 BOM" } else { "UTF-8" }
+}
+
+pub fn app_new_vitae_tab(mut state: AppState, title: str, initial_text: str) -> u64 {
+    let id = state.next_tab_id
+    state.next_tab_id = id + 1u64
+
+    let blocks = Vec.new<vitae_doc.Block>()
+    blocks.push(vitae_doc.Block.Text(vitae_doc.TextBlockData {
+        id: "block-0",
+        text: initial_text.clone(),
+    }))
+
+    let doc = vitae_doc.Document {
+        mode: vitae_doc.DocMode.Vitae,
+        line_ending: vitae_doc.LineEnding.Lf,
+        has_utf8_bom: false,
+        title: title.clone(),
+        theme: state.theme,
+        active_text: vitae_doc.piece_table_from_str(initial_text),
+        blocks: blocks,
+        caret_byte: 0u64,
+        scroll_y: 0.0,
+    }
+
+    let tab = TabEntry {
+        id: id,
+        path: "",
+        title: title.clone(),
+        doc: doc,
+        dirty: true,
+        is_vitae: true,
+        encoding: "UTF-8",
+        line_ending_label: "LF",
+    }
+
+    state.tabs.push(tab)
+    state.active_tab = state.tabs.len() - 1u64
+    state.status_message = "New note: ${title}"
+    id
+}
+
+pub fn app_open_file_tab(mut state: AppState, path: str, title: str, raw_bytes: [u8]) -> Result<u64, str> {
+    let doc = match vitae_doc.doc_open_plain(raw_bytes, title) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+
+    let is_vitae = path.ends_with(".vitae")
+    let id = state.next_tab_id
+    state.next_tab_id = id + 1u64
+
+    let le_label = line_ending_label_of(doc.line_ending)
+    let enc_label = encoding_label_of(doc.has_utf8_bom)
+
+    let tab = TabEntry {
+        id: id,
+        path: path.clone(),
+        title: title.clone(),
+        doc: doc,
+        dirty: false,
+        is_vitae: is_vitae,
+        encoding: enc_label,
+        line_ending_label: le_label,
+    }
+
+    state.tabs.push(tab)
+    state.active_tab = state.tabs.len() - 1u64
+    state.status_message = "Opened: ${title}"
+    .Ok(id)
+}
+
+pub fn app_close_tab(mut state: AppState, index: u64) -> bool {
+    let n = state.tabs.len()
+    if index >= n {
+        return false
+    }
+    let next_tabs = Vec.with_capacity<TabEntry>(n - 1u64)
+    for i in 0u64..n {
+        if i != index {
+            next_tabs.push(state.tabs[i].clone())
+        }
+    }
+    state.tabs = next_tabs
+    if state.tabs.len() == 0u64 {
+        state.active_tab = 0u64
+    } else if state.active_tab >= state.tabs.len() {
+        state.active_tab = state.tabs.len() - 1u64
+    }
+    true
+}
+
+pub fn app_next_tab(mut state: AppState) -> u64 {
+    let n = state.tabs.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    state.active_tab = (state.active_tab + 1u64) % n
+    state.active_tab
+}
+
+pub fn app_toggle_sidebar(mut state: AppState) -> bool {
+    state.sidebar.visible = !state.sidebar.visible
+    state.sidebar.visible
+}
+
+pub fn app_toggle_theme(mut state: AppState) -> vitae_doc.ThemeMode {
+    state.theme = match state.theme {
+        .Night => vitae_doc.ThemeMode.Day
+        .Day => vitae_doc.ThemeMode.Night
+    }
+    for i in 0u64..state.tabs.len() {
+        state.tabs[i].doc.theme = state.theme
+    }
+    state.theme
+}
+
+pub fn app_find_matches(mut state: AppState) -> u64 {
+    if state.tabs.len() == 0u64 || state.active_tab >= state.tabs.len() {
+        state.find.match_count = 0u64
+        state.find.active_match = 0u64
+        return 0u64
+    }
+    let text = vitae_doc.pt_to_str(state.tabs[state.active_tab].doc.active_text)
+    let opts = vitae_doc.FindOptions {
+        case_sensitive: state.find.case_sensitive,
+        whole_word: state.find.whole_word,
+    }
+    let hits = vitae_doc.find_all_in_str(text, state.find.query, opts)
+    state.find.match_count = hits.len()
+    if hits.len() == 0u64 {
+        state.find.active_match = 0u64
+    } else if state.find.active_match >= hits.len() {
+        state.find.active_match = 0u64
+    }
+    hits.len()
+}
+
+pub fn app_replace_all(mut state: AppState) -> u64 {
+    if state.tabs.len() == 0u64 || state.active_tab >= state.tabs.len() {
+        return 0u64
+    }
+    let idx = state.active_tab
+    let opts = vitae_doc.FindOptions {
+        case_sensitive: state.find.case_sensitive,
+        whole_word: state.find.whole_word,
+    }
+    let caret = state.tabs[idx].doc.caret_byte
+    let count = vitae_doc.replace_all_in_pt(
+        mut state.tabs[idx].doc.active_text,
+        state.find.query,
+        state.find.replacement,
+        opts,
+        caret,
+    )
+    if count > 0u64 {
+        state.tabs[idx].dirty = true
+    }
+    state.find.match_count = 0u64
+    state.find.active_match = 0u64
+    count
+}
+
+pub fn app_format_status_bar(state: AppState) -> str {
+    let theme_label = match state.theme {
+        .Night => "Night"
+        .Day => "Day"
+    }
+    if state.tabs.len() == 0u64 || state.active_tab >= state.tabs.len() {
+        return "No document | ${theme_label} | ${state.capture_status} | ${state.mic_status}"
+    }
+    let tab = state.tabs[state.active_tab]
+    let dirty_mark = if tab.dirty { "*" } else { "" }
+    let mode_label = if tab.is_vitae { "Vitae" } else { "Plain" }
+    "${tab.title}${dirty_mark} | ${mode_label} | ${tab.encoding} | ${tab.line_ending_label} | ${theme_label} | ${state.capture_status} | ${state.mic_status}"
+}
+
+pub fn app_export_active_md(state: AppState, asset_dir: str) -> Result<vitae_doc.MdExportResult, str> {
+    if state.tabs.len() == 0u64 || state.active_tab >= state.tabs.len() {
+        return .Err("no active tab to export")
+    }
+    let note = vitae_doc.doc_to_note_json(state.tabs[state.active_tab].doc)
+    .Ok(vitae_doc.export_note_to_markdown(note, asset_dir))
+}
+
+priv fn push_str_bytes(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_bytes(std.bytes.of_str(s).view_of())
+}
+
+pub fn app_session_serialize(state: AppState) -> str {
+    let theme_label = match state.theme {
+        .Night => "night"
+        .Day => "day"
+    }
+    let sb_label = if state.sidebar.visible { "1" } else { "0" }
+    let out = std.bytes.Bytes.new()
+    push_str_bytes(mut out, "theme=${theme_label}\n")
+    push_str_bytes(mut out, "sidebar=${sb_label}\n")
+    push_str_bytes(mut out, "active=${state.active_tab}\n")
+    for i in 0u64..state.tabs.len() {
+        let t = state.tabs[i]
+        push_str_bytes(mut out, "tab=${t.path}\n")
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "theme=night\nsidebar=1\nactive=0\n"
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let raw = std.bytes.of_str(text)
+    let b = raw.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = try {
+                std.text.from_utf8_slice(b[start..end])?
+            } catch {
+                std.Malformed { .. } => "<invalid>"
+            }
+            lines.push(line)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < b.len() {
+        let line = try {
+            std.text.from_utf8_slice(b[start..b.len()])?
+        } catch {
+            std.Malformed { .. } => "<invalid>"
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+pub fn app_session_deserialize(mut state: AppState, raw: str) -> u64 {
+    let lines = split_lines(raw)
+    let tab_count: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line == "theme=day" {
+            state.theme = vitae_doc.ThemeMode.Day
+        } else if line == "theme=night" {
+            state.theme = vitae_doc.ThemeMode.Night
+        } else if line == "sidebar=0" {
+            state.sidebar.visible = false
+        } else if line == "sidebar=1" {
+            state.sidebar.visible = true
+        } else if line.starts_with("tab=") {
+            let p_raw = std.bytes.of_str(line)
+            let path = try {
+                std.text.from_utf8_slice(p_raw.view_of()[4u64..p_raw.len()])?
+            } catch {
+                std.Malformed { .. } => "<invalid>"
+            }
+            if path != "" && path != "<invalid>" {
+                state.sidebar.notes.push(path)
+                tab_count = tab_count + 1u64
+            }
+        }
+    }
+    tab_count
+}
