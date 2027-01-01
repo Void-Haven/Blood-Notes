@@ -292,10 +292,10 @@ priv fn run_self_test_e2e(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32W
     let child_in_w: u64 = 0u64
     let child_out_r: u64 = 0u64
     let child_out_w: u64 = 0u64
-    if Kernel32Io.CreatePipe(mut child_in_r, mut child_in_w, sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
+    if Kernel32Io.CreatePipe(mut child_in_r, mut child_in_w, mut sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
         return 2u8
     }
-    if Kernel32Io.CreatePipe(mut child_out_r, mut child_out_w, sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
+    if Kernel32Io.CreatePipe(mut child_out_r, mut child_out_w, mut sa.items.slice_mut(0u64, 1u64), 0u32) == 0i32 {
         return 2u8
     }
     let _ = Kernel32Io.SetHandleInformation(child_in_w, HANDLE_FLAG_INHERIT, 0u32)
@@ -347,15 +347,15 @@ priv fn run_self_test_e2e(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32W
 
     let spawned = Kernel32Io.CreateProcessW(
         0u64,
-        cmd_w.items.slice_mut(0u64, cmd_w.len()),
+        mut cmd_w.items.slice_mut(0u64, cmd_w.len()),
         0u64,
         0u64,
         1i32,
         CREATE_NO_WINDOW,
         0u64,
         0u64,
-        si.items.slice_mut(0u64, 1u64),
-        pi.items.slice_mut(0u64, 1u64),
+        mut si.items.slice_mut(0u64, 1u64),
+        mut pi.items.slice_mut(0u64, 1u64),
     )
     let _ = Kernel32Worker.CloseHandle(child_in_r)
     let _ = Kernel32Worker.CloseHandle(child_out_w)
@@ -432,14 +432,14 @@ priv fn run_self_test_e2e(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32W
     if exit_code == 0u32 { 0u8 } else { 4u8 }
 }
 
-priv fn run_pipe_server(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl, std.Unsafe, std.sys.Fs, std.mem.Arena } {
+priv fn run_pipe_server(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl, std.Unsafe, std.sys.Fs, std.mem.Arena, std.sys.Random } {
     let h_in = Kernel32Io.GetStdHandle(STD_INPUT_HANDLE)
     let h_out = Kernel32Io.GetStdHandle(STD_OUTPUT_HANDLE)
     if h_in == 0u64 || h_in == INVALID_HANDLE_VALUE || h_out == 0u64 || h_out == INVALID_HANDLE_VALUE {
         return 1u8
     }
 
-    let state = worker_init(cfg)
+    let state = worker_init(move cfg)
     while !state.shutdown_requested {
         if state.parent_process_handle != 0u64 && !is_parent_alive(state.parent_process_handle) {
             break
@@ -493,12 +493,14 @@ priv fn run_pipe_server(cfg: WorkerConfig) -> u8 needs { Kernel32Io, Kernel32Wor
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.mem.Arena, Kernel32Io, Kernel32Worker } {
-        let (cfg, self_test) = resolve_default_config()
-        if self_test {
-            run_self_test_e2e(cfg)
-        } else {
-            run_pipe_server(cfg)
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.mem.Arena, Kernel32Io, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, blood_win_onnx.OrtVtbl } {
+            let (cfg, self_test) = resolve_default_config()
+            if self_test {
+                run_self_test_e2e(cfg)
+            } else {
+                run_pipe_server(cfg)
+            }
         }
     }
 }

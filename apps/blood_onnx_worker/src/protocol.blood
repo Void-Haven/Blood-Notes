@@ -248,7 +248,7 @@ priv fn parse_json_raw_token(b: [u8], start: u64) -> (str, u64) {
 
 /// Parse a flat JSON object into a `std.SecureMap<str, str>` (HashDoS-safe).
 pub fn parse_json_object_secure(json_bytes: [u8]) -> Result<std.SecureMap<str, str>, str> needs { std.sys.Random } {
-    let map: std.SecureMap<str, str> = std.SecureMap.new<str, str>()
+    let map: std.SecureMap<str, str> = try { std.SecureMap.new<str, str>()? } catch { _ => return Result.Err("secure map init failed") }
     let i = skip_ws(json_bytes, 0u64)
     if i >= json_bytes.len() || json_bytes[i] != 123u8 {
         return Result.Err("expected '{'")
@@ -297,13 +297,13 @@ pub fn parse_tts_request_json(json_bytes: [u8]) -> Result<TtsRequest, str> needs
         Result.Ok(m) => m,
         Result.Err(e) => return Result.Err(e),
     }
-    let text = map.lookup("text") ?? ""
-    let voice = map.lookup("voice") ?? "af_heart"
-    let lang = map.lookup("lang") ?? "en"
-    let speed_str = map.lookup("speed") ?? "1.0"
+    let text = map.get_cloned("text") ?? ""
+    let voice = map.get_cloned("voice") ?? "af_heart"
+    let lang = map.get_cloned("lang") ?? "en"
+    let speed_str = map.get_cloned("speed") ?? "1.0"
     let speed_f64 = try { std.num.parse_f64(speed_str)? } catch { _ => 1.0 }
     let speed = speed_f64.to_f32()
-    let play_str = map.lookup("play_waveout") ?? "false"
+    let play_str = map.get_cloned("play_waveout") ?? "false"
     let play = play_str == "true"
     Result.Ok(TtsRequest {
         text: text,

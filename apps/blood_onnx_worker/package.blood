@@ -1,9 +1,9 @@
 Package {
     name: "blood_onnx_worker",
     version: "0.1.0",
-    entry: "blood_onnx_worker.main.main",
+    entry: "blood_onnx_worker.main",
     deps: [
-        Dep { name: "blood_win_onnx", source: .Path { path: "../../kits/blood-win-onnx" } },
+        Dep { name: "blood_win_onnx" },
     ],
     ffi: Ffi {
         symbols: [

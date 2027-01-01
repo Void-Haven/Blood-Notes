@@ -33,6 +33,7 @@ test "bnox header rejects malformed" {
 }
 
 test "parse tts request json" {
+    provide { std.sys.Host } {
     let valid = std.bytes.of_str("{\"text\":\"Hello world\",\"voice\":\"af_heart\",\"speed\":1.25,\"lang\":\"en\",\"play_waveout\":true}")
     let req = match parse_tts_request_json(valid.view_of()) {
         Result.Ok(r) => r,
@@ -60,6 +61,7 @@ test "parse tts request json" {
 
     assert(parse_tts_request_json(std.bytes.of_str("").view_of()).is_err())
     assert(parse_tts_request_json(std.bytes.of_str("not-json").view_of()).is_err())
+    }
 }
 
 test "response encoders" {

@@ -107,7 +107,7 @@ pub fn query_private_usage_bytes() -> u64 needs { Kernel32Worker } {
 }
 
 /// Initialize `WorkerState` with no ONNX models loaded (strict lazy init).
-pub fn worker_init(config: WorkerConfig) -> WorkerState needs { Kernel32Worker } {
+pub fn worker_init(move config: WorkerConfig) -> WorkerState needs { Kernel32Worker } {
     let now = Kernel32Worker.GetTickCount64()
     let parent_handle = open_parent_watchdog(config.parent_pid)
     WorkerState {
@@ -317,7 +317,7 @@ priv fn encode_bnox_frame(req_id: u32, _op: u16, status: u16, payload: [u8]) -> 
 }
 
 /// Dispatch a single decoded BNOX v1 request frame and return the encoded response frame bytes.
-pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8> needs { std.Unsafe, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl, blood_win_onnx.Kernel32File, std.sys.Fs, std.mem.Arena } {
+pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8> needs { std.Unsafe, Kernel32Worker, blood_win_onnx.Kernel32Onnx, blood_win_onnx.OrtVtbl, blood_win_onnx.Kernel32File, blood_win_onnx.Kernel32Tick, std.sys.Fs, std.mem.Arena, std.sys.Random } {
     state.last_activity_ms = Kernel32Worker.GetTickCount64()
     let req_id = frame.header.req_id
 
@@ -332,7 +332,7 @@ pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8
     }
 
     if frame.header.code == OP_OCR_BGRA {
-        match ensure_ppocr_loaded(state) {
+        match ensure_ppocr_loaded(mut state) {
             Result.Ok(()) => {},
             Result.Err(st) => {
                 let msg = std.bytes.of_str("PP-OCRv6 model missing")
@@ -348,9 +348,9 @@ pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8
         }
         match state.ppocr_engine {
             Option.Some(eng) => {
-                match blood_win_onnx.ocr_bgra_buffer(eng, req.bgra.view_of(), req.width, req.height, req.stride) {
+                match blood_win_onnx.ocr_bgra_buffer(eng, req.width.to_u64(), req.height.to_u64(), req.bgra.view_of()) {
                     Result.Ok(res) => {
-                        let json_bytes = encode_ocr_response_json(res.text, res.lang_hint, res.foreign, res.elapsed_ms)
+                        let json_bytes = encode_ocr_response_json(res.text, res.lang_hint, res.foreign, res.boxes.len(), res.elapsed_ms)
                         return encode_bnox_frame(req_id, OP_OCR_BGRA, STATUS_OK, json_bytes.view_of())
                     },
                     Result.Err(e) => {
@@ -374,7 +374,7 @@ pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8
                 return encode_bnox_frame(req_id, OP_TTS_SPEAK, STATUS_BAD_REQUEST, msg.view_of())
             },
         }
-        match ensure_kokoro_loaded(state, req.voice) {
+        match ensure_kokoro_loaded(mut state, req.voice) {
             Result.Ok(()) => {},
             Result.Err(st) => {
                 let msg = std.bytes.of_str("Kokoro model missing")
@@ -418,7 +418,7 @@ pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8
                 return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_BAD_REQUEST, msg.view_of())
             },
         }
-        match ensure_moonshine_loaded(state) {
+        match ensure_moonshine_loaded(mut state) {
             Result.Ok(()) => {},
             Result.Err(st) => {
                 let msg = std.bytes.of_str("Moonshine model missing")
@@ -427,7 +427,7 @@ pub fn dispatch_bnox_request(mut state: WorkerState, frame: BnoxFrame) -> Vec<u8
         }
         match state.moonshine_session {
             Option.Some(sess) => {
-                match blood_win_onnx.moonshine_transcribe_pcm16(sess, req.pcm16le.view_of()) {
+                match blood_win_onnx.moonshine_transcribe_pcm16(sess, req.pcm16.view_of()) {
                     Result.Ok(text) => {
                         let body = std.bytes.of_str(text)
                         return encode_bnox_frame(req_id, OP_STT_PCM16, STATUS_OK, body.view_of())
