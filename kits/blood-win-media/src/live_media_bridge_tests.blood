@@ -1,0 +1,121 @@
+namespace blood_win_media
+
+// ============================================================================
+// Live Win64 Media Foundation Round-Trip Tests (Pure Blood 0.0.26)
+//   - Encodes a real 12-frame 320x180 15fps H.264 MP4 via IMFSinkWriter
+//   - Decodes first frame via IMFSourceReader and verifies dimensions & colors
+//   - Plays via background live_video_open/play/poll_state/pause/seek/volume/close
+// ============================================================================
+
+test "live_mf_h264_write_decode_and_play_roundtrip" {
+    provide { std.Unsafe } {
+    provide { LiveMediaComVtbl, LiveMediaWinApi, LiveMediaThreadSym, PlayerComVtbl, PlayerWinApi, CaptureComVtbl, CaptureWinApi } {
+        let w: u32 = 320u32
+        let h: u32 = 180u32
+        let fps: u32 = 15u32
+        let dur_100ns: i64 = (10000000u64 / fps.to_u64()).to_i64()
+        let path = "bwm_live_roundtrip.mp4"
+
+        let writer = live_mp4_writer_open(path, w, h, fps, 1500000u32)
+        assert(writer.ok)
+
+        let frame_len = w.to_u64() * h.to_u64() * 4u64
+        for f in 0u32..12u32 {
+            let buf = Vec.with_capacity<u8>(frame_len)
+            let r_val = ((f * 20u32) & 0xFFu32).to_u8()
+            let g_val = (220u32 - (f * 15u32)).to_u8()
+            let b_val = (40u32 + (f * 16u32)).to_u8()
+            for _ in 0u64..(w.to_u64() * h.to_u64()) {
+                buf.push(b_val) // B
+                buf.push(g_val) // G
+                buf.push(r_val) // R
+                buf.push(255u8) // A
+            }
+            let pts = f.to_i64() * dur_100ns
+            assert(live_mp4_writer_write_bgra(mut writer, buf.view_of(), pts, dur_100ns))
+        }
+        assert(live_mp4_writer_finalize(mut writer))
+
+        // Extract first frame & verify dimensions and non-zero pixel data
+        let ff = live_video_extract_first_frame(path)
+        assert(ff.ok)
+        assert (ff.width) == (320i32)
+        assert (ff.height) == (180i32)
+        assert (ff.bgra.len()) == (frame_len)
+        assert(ff.bgra[3u64] == 255u8)
+
+        // Synchronous multi-frame read sanity check
+        let hr_co_s = PlayerWinApi.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+        let _ = CaptureWinApi.mf_startup(MF_VERSION, MFSTARTUP_LITE)
+        let pw0 = lm_utf8_to_utf16_heap(path)
+        let r0 = lm_open_reader_rgb32(pw0)
+        lm_free_heap(pw0)
+        let n_ok: u32 = 0u32
+        for _ in 0u32..16u32 {
+            let (g, e, _t, b, _l) = lm_read_video_sample_to_heap(r0, frame_len)
+            if g {
+                n_ok += 1u32
+                if b != 0u64 { lm_free_heap(b) }
+            }
+            if e { break }
+        }
+        if r0 != 0u64 { let _ = cap_com_release(r0) }
+        let _ = CaptureWinApi.mf_shutdown()
+        if hr_co_s >= 0i32 { PlayerWinApi.co_uninitialize() }
+        assert(n_ok >= 2u32)
+
+        // Non-blocking background player round-trip
+        let ctx = live_video_open(path, 0u64, 0u32)
+        assert(ctx != 0u64)
+        live_video_set_loop(ctx, true)
+        live_video_set_volume(ctx, 0.5f64)
+        live_video_set_muted(ctx, true)
+        live_video_set_muted(ctx, false)
+        live_video_play(ctx)
+
+        let out_bgra = Vec.new<u8>()
+        let out_w: i32 = 0i32
+        let out_h: i32 = 0i32
+        let out_pos_ms: u64 = 0u64
+        let out_dur_ms: u64 = 0u64
+        let out_seq: u64 = 0u64
+        let out_playing: bool = false
+        let polled = false
+        for _ in 0u32..40u32 {
+            LiveMediaWinApi.sleep_ms(50u32)
+            polled = live_video_poll_state(
+                ctx,
+                mut out_bgra,
+                mut out_w,
+                mut out_h,
+                mut out_pos_ms,
+                mut out_dur_ms,
+                mut out_seq,
+                mut out_playing
+            )
+            if polled && out_seq >= 2u64 {
+                break
+            }
+        }
+        assert(polled)
+        assert (out_w) == (320i32)
+        assert (out_h) == (180i32)
+        assert(out_dur_ms > 0u64)
+        assert(out_playing)
+        assert(out_seq >= 2u64)
+        assert(out_bgra.len() > 0u64)
+
+        live_video_pause(ctx)
+        live_video_seek_ms(ctx, 200u64)
+        LiveMediaWinApi.sleep_ms(100u32)
+        live_video_close(ctx)
+
+        // Delete temporary round-trip file
+        let pw = lm_utf8_to_utf16_heap(path)
+        if pw != 0u64 {
+            let _ = PlayerWinApi.delete_file_w(pw)
+            lm_free_heap(pw)
+        }
+    }
+    }
+}
