@@ -1,0 +1,23 @@
+Package {
+    name: "blood_onnx_worker",
+    version: "0.1.0",
+    entry: "blood_onnx_worker.main",
+    deps: [
+        Dep { name: "blood_win_onnx", allow_ffi: true },
+    ],
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "winmm",
+                "bcrypt",
+                "ole32",
+                "winhttp",
+            ],
+        },
+    },
+}

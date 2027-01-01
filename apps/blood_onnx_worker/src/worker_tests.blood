@@ -1,0 +1,85 @@
+/// Unit tests for BNOX v1 framing, JSON codecs (`std.SecureMap`), and idle timeout logic.
+namespace blood_onnx_worker
+
+test "bnox header round trip" {
+    let frame = encode_frame(OP_PING, 42u32, std.bytes.of_str("pong").view_of())
+    assert(frame.len() == BNOX_HEADER_SIZE + 4u64)
+
+    let hdr = match decode_header(frame.view_of()) {
+        Result.Ok(h) => h,
+        Result.Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(hdr.magic == BNOX_MAGIC)
+    assert(hdr.version == BNOX_VERSION)
+    assert(hdr.code == OP_PING)
+    assert(hdr.req_id == 42u32)
+    assert(hdr.payload_len == 4u32)
+}
+
+test "bnox header rejects malformed" {
+    let short_buf: [u8; 8] = [0x42u8, 0x4Eu8, 0x4Fu8, 0x58u8, 1u8, 0u8, 0u8, 0u8]
+    assert(decode_header(short_buf).is_err())
+
+    let bad_magic = encode_header(OP_PING, 1u32, 0u32)
+    bad_magic[0u64] = 0xFFu8
+    assert(decode_header(bad_magic.view_of()).is_err())
+
+    let bad_ver = encode_header(OP_PING, 1u32, 0u32)
+    bad_ver[4u64] = 9u8
+    assert(decode_header(bad_ver.view_of()).is_err())
+}
+
+test "parse tts request json" {
+    provide { std.sys.Host } {
+    let valid = std.bytes.of_str("{\"text\":\"Hello world\",\"voice\":\"af_heart\",\"speed\":1.25,\"lang\":\"en\",\"play_waveout\":true}")
+    let req = match parse_tts_request_json(valid.view_of()) {
+        Result.Ok(r) => r,
+        Result.Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(req.text == "Hello world")
+    assert(req.voice == "af_heart")
+    assert(req.lang == "en")
+    assert(req.play_waveout)
+
+    let minimal = std.bytes.of_str("{\"text\":\"Hi\"}")
+    let r2 = match parse_tts_request_json(minimal.view_of()) {
+        Result.Ok(r) => r,
+        Result.Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(r2.voice == "af_heart")
+    assert(r2.lang == "en")
+    assert(!r2.play_waveout)
+
+    assert(parse_tts_request_json(std.bytes.of_str("").view_of()).is_err())
+    assert(parse_tts_request_json(std.bytes.of_str("not-json").view_of()).is_err())
+    }
+}
+
+test "response encoders" {
+    let ocr = encode_ocr_response_json("hi \"you\"", "en", false, 2u64, 15u64)
+    assert(ocr.len() > 0u64)
+
+    let stt = encode_stt_response_json("hello", true, 0.95f32)
+    assert(stt.len() > 0u64)
+
+    let pcm: [u8; 4] = [0u8, 0u8, 1u8, 0u8]
+    let tts = encode_tts_response(24000u32, pcm)
+    assert(tts.len() == 8u64)
+    assert(read_u32_le(tts.view_of(), 0u64) == 24000u32)
+}
+
+test "is idle expired" {
+    assert(!is_idle_expired(1000u64, 5000u64, 90u64))
+    assert(is_idle_expired(1000u64, 91000u64, 90u64))
+    assert(is_idle_expired(1000u64, 100000u64, 90u64))
+    assert(!is_idle_expired(1000u64, 999999u64, 0u64))
+}
