@@ -187,7 +187,7 @@ pub fn compute_toolbar_buttons_v2(
     mic_muted: bool,
 ) -> Vec<ToolbarButton> {
     let buttons: Vec<ToolbarButton> = Vec.new<ToolbarButton>()
-    let count = 12i32
+    let count = 13i32
     let pad_x = if toolbar.w < 1024i32 { 4i32 } else { 6i32 }
     let gap = if toolbar.w < 1024i32 { 3i32 } else { 4i32 }
     let btn_h = if toolbar.h > 8i32 { toolbar.h - 8i32 } else { toolbar.h }
@@ -212,6 +212,7 @@ pub fn compute_toolbar_buttons_v2(
     ids.push(ACTION_AUTO_ORGANIZE)
     ids.push(ACTION_EXPORT_MD)
     ids.push(ACTION_STOP_READING)
+    ids.push(ACTION_EMBED_YOUTUBE)
     ids.push(ACTION_TOGGLE_SETTINGS)
 
     let labels: Vec<str> = Vec.new<str>()
@@ -226,6 +227,7 @@ pub fn compute_toolbar_buttons_v2(
     labels.push("Organize")
     labels.push("Export .md")
     labels.push("Stop TTS")
+    labels.push("YT")
     labels.push("Settings")
 
     let x = toolbar.x + pad_x

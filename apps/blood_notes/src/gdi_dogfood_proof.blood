@@ -306,9 +306,17 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
     blood_win_canvas.world_ink_extend_stroke(mut scir, 1095.0, 665.0)
     let _ = blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, scir)
 
-    ui.app.status_message = "One Canvas | WIC=${wic_ok} | VideoFrame=${live_fseq} pos=${live_pos_ms}ms"
+    // 6. Embedded YouTube Canvas Card (0 MB WebView2 RAM at rest)
+    match vitae_doc.parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=42") {
+        .Some(yt_info) => {
+            let _ = vitae_doc.canvas_add_youtube_card(mut ui.canvas_board, 640.0, 200.0, yt_info, "Blood Notes v27.01.0 — YouTube Embed", "Void-Haven")
+        }
+        .None => {}
+    }
 
-    let path_main = "${out_dir}\\live_one_canvas_media.png"
+    ui.app.status_message = "v27.01.0 | One Canvas | WIC=${wic_ok} | VideoFrame=${live_fseq} pos=${live_pos_ms}ms"
+
+    let path_main = "${out_dir}\\live_v27010_proof.png"
     let ok = render_ui_to_png_file(mut ui, 1280i32, 800i32, path_main.clone())
     let _ = blood_win_storage.delete_file(tmp_png)
     let _ = blood_win_storage.delete_file(tmp_mp4)

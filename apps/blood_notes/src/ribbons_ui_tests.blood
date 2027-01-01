@@ -26,7 +26,7 @@ test "toolbar_v2_decluttered_and_fits_960_and_1280" {
     while wi < widths.len() {
         let bar = ChromeRect { x: 0i32, y: 36i32, w: widths[wi], h: 36i32 }
         let btns = compute_toolbar_buttons_v2(bar, false, false, false)
-        assert(btns.len() == 12u64)
+        assert(btns.len() == 13u64)
 
         let has_settings = false
         let has_organize = false
@@ -52,8 +52,8 @@ test "toolbar_v2_decluttered_and_fits_960_and_1280" {
         }
         assert(has_settings)
         assert(has_organize)
-        assert(btns[11u64].action_id == ACTION_TOGGLE_SETTINGS)
-        assert(btns[11u64].label == "Settings")
+        assert(btns[12u64].action_id == ACTION_TOGGLE_SETTINGS)
+        assert(btns[12u64].label == "Settings")
         wi = wi + 1u64
     }
 

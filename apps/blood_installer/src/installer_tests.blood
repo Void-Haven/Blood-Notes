@@ -124,7 +124,7 @@ test "parse args pack-from-dir and out" {
     assert(opts.pack_from_dir == "D:\\release")
     assert(opts.out_path == "D:\\release\\blood-notes-setup.exe")
     assert(opts.invalid_arg.is_empty())
-    assert(APP_VERSION == "26.00.4")
+    assert(APP_VERSION == "27.01.0")
     assert(EMBEDDED_PAYLOAD_RES_ID == 101u32)
 }
 

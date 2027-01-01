@@ -271,7 +271,7 @@ test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
         _ => false
     }
     assert(is_fc)
-    let set_out = ui_hit_test_and_click(mut ui, btns[11u64].rect.x + 4i32, btns[11u64].rect.y + 4i32)
+    let set_out = ui_hit_test_and_click(mut ui, btns[12u64].rect.x + 4i32, btns[12u64].rect.y + 4i32)
     let is_set = match set_out {
         .RunToolbarAction(aid) => aid == ACTION_TOGGLE_SETTINGS
         _ => false
@@ -617,11 +617,28 @@ test "ui_embed_youtube_url inserts 560x348 card and rejects invalid urls" {
     assert(ok)
     assert(ui.canvas_board.cards.len() == before + 1u64)
     let card = ui.canvas_board.cards[before]
+    let cid = card.id.clone()
     assert(vitae_doc.canvas_card_is_youtube(card))
     assert(card.youtube_id == "dQw4w9WgXcQ")
     assert(card.youtube_start_sec == 42u64)
     assert(card.w == YT_CARD_DEFAULT_W)
     assert(card.h == YT_CARD_DEFAULT_H)
+
+    // Metadata update + .vitae save/reload round-trip preserves the embedded YouTube card
+    let updated = vitae_doc.canvas_update_youtube_metadata(mut ui.canvas_board, cid.clone(), "Live Demo", "Void-Haven", "assets/youtube/dQw4w9WgXcQ.jpg")
+    assert(updated)
+    assert(ui.canvas_board.cards[before].title == "Live Demo")
+    assert(ui.canvas_board.cards[before].youtube_author == "Void-Haven")
+    assert(ui.canvas_board.cards[before].youtube_thumb_path == "assets/youtube/dQw4w9WgXcQ.jpg")
+    let base_note = vitae_doc.doc_to_note_json(ui.app.tabs[ui.app.active_tab].doc)
+    let synced_note = vitae_doc.canvas_sync_to_note_json(ui.canvas_board, base_note)
+    let reloaded = vitae_doc.canvas_from_note_json(synced_note)
+    assert(reloaded.cards.len() == before + 1u64)
+    let rc = reloaded.cards[before]
+    assert(vitae_doc.canvas_card_is_youtube(rc))
+    assert(rc.youtube_id == "dQw4w9WgXcQ")
+    assert(rc.youtube_start_sec == 42u64)
+    assert(rc.title == "Live Demo")
 
     // Invalid URL does NOT insert a card
     let bad = provide { std.Unsafe } {
