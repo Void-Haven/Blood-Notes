@@ -235,17 +235,24 @@ test "runtime_ui_typing_caret_and_undo" {
     let ui = runtime_ui_state_new()
     assert(ui.app.tabs.len() == 1u64)
     assert(ui.app.tabs[0u64].title == "Welcome.vitae")
+    assert(ui.app.tabs[0u64].is_vitae)
     assert(ui_is_dark(ui))
     assert(!ui.app.tabs[0u64].dirty)
+    // Launch focuses the welcome transparent numbered note on the infinite canvas
+    assert(ui.canvas_board.cards.len() == 1u64)
+    assert(ui.editing_card_id != "")
 
-    let before_len = vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text)
+    // Switch to a separate plain Doc tab to verify Notepad++ piece-table typing/caret/undo
+    let _ = ui_new_plain_doc_tab(mut ui)
+    assert(!ui.app.tabs[ui.app.active_tab].is_vitae)
+    let before_len = vitae_doc.pt_byte_len(ui.app.tabs[ui.app.active_tab].doc.active_text)
     ui_insert_char(mut ui, 65u32) // 'A'
     ui_insert_char(mut ui, 66u32) // 'B'
-    assert(ui.app.tabs[0u64].dirty)
-    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == before_len + 2u64)
+    assert(ui.app.tabs[ui.app.active_tab].dirty)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[ui.app.active_tab].doc.active_text) == before_len + 2u64)
 
     ui_handle_backspace(mut ui)
-    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == before_len + 1u64)
+    assert(vitae_doc.pt_byte_len(ui.app.tabs[ui.app.active_tab].doc.active_text) == before_len + 1u64)
 
     ui_handle_enter(mut ui)
     ui_handle_tab(mut ui)
@@ -358,42 +365,101 @@ test "media_fmp4_and_onnx_system32_guard" {
 
 test "wave_b_canvas_click_anywhere_type_delete_and_undo" {
     let ui = runtime_ui_state_new()
-    // Launch opens Welcome.vitae directly on live numbered lines with zero TextCard boxes!
-    assert(ui.canvas_board.cards.len() == 0u64)
+    // Launch opens Welcome.vitae on the infinite 2D canvas with 1 welcome numbered TextCard focused for immediate typing!
+    assert(ui.app.tabs[0u64].is_vitae)
+    assert(ui.canvas_board.cards.len() == 1u64)
+    assert(ui.editing_card_id == ui.canvas_board.cards[0u64].id)
 
-    // Click empty canvas space -> NEVER spawns a TextCard box; places live document caret!
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
     let vp = ui_canvas_viewport_rect(layout, ui)
-    let start_len = vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text)
-    let out = ui_hit_test_and_click(mut ui, vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + 18i32, vp.y + EDITOR_PAD_Y + 2i32)
+
+    // Click empty canvas space -> arms (armed_click_active = true) and remembers exact (wx, wy)
+    let click_x = vp.x + 820i32
+    let click_y = vp.y + 420i32
+    let out = ui_hit_test_and_click(mut ui, click_x, click_y)
     let handled = match out { .Handled => true, _ => false }
     assert(handled)
-    assert(!ui.armed_click_active)
-    assert(ui.canvas_board.cards.len() == 0u64)
+    assert(ui.armed_click_active)
     assert(ui.selected_card_id == "")
     assert(ui.editing_card_id == "")
-    assert(ui.caret_line == 0u64)
+    assert(ui.canvas_board.cards.len() == 1u64)
+    let (exp_wx, exp_wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, click_x.to_f64(), click_y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+    assert(ui.armed_world_x == exp_wx)
+    assert(ui.armed_world_y == exp_wy)
 
-    // Type straight into the live borderless numbered-line document (zero TextCard spawned!)
-    ui_insert_text(mut ui, "LIVE ")
-    assert(ui.canvas_board.cards.len() == 0u64)
-    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == start_len + 5u64)
+    // Typing spawns a transparent numbered TextCard right at (armed_world_x, armed_world_y)!
+    ui_insert_text(mut ui, "Line one")
+    assert(!ui.armed_click_active)
+    assert(ui.canvas_board.cards.len() == 2u64)
+    assert(ui.canvas_board.cards[1u64].x == exp_wx)
+    assert(ui.canvas_board.cards[1u64].y == exp_wy)
+    assert(ui.canvas_board.cards[1u64].body == "Line one")
+
+    // Multi-line Enter + auto-grow height so text never clips at the bottom
+    let h_before = ui.canvas_board.cards[1u64].h
+    ui_handle_enter(mut ui)
+    ui_insert_text(mut ui, "Line two")
+    ui_handle_enter(mut ui)
+    ui_insert_text(mut ui, "Line three")
+    ui_handle_enter(mut ui)
+    ui_insert_text(mut ui, "Line four")
+    assert(ui.canvas_board.cards[1u64].h > h_before)
+
+    // Caret Up/Down/Home/End across real \n lines
+    ui_move_caret_ex(mut ui, BN_VK_HOME, false)
+    let (ln_home, col_home) = ui_byte_to_line_col_str(ui.canvas_board.cards[1u64].body, ui.editing_caret_byte)
+    assert(ln_home == 3u64)
+    assert(col_home == 0u64)
+    ui_move_caret_ex(mut ui, BN_VK_UP, false)
+    let (ln_up, _) = ui_byte_to_line_col_str(ui.canvas_board.cards[1u64].body, ui.editing_caret_byte)
+    assert(ln_up == 2u64)
+
+    // Shift+Right selects and Backspace deletes selection cleanly
+    ui_move_caret_ex(mut ui, BN_VK_RIGHT, true)
+    ui_move_caret_ex(mut ui, BN_VK_RIGHT, true)
+    let len_before_del = std.bytes.of_str(ui.canvas_board.cards[1u64].body).len()
     ui_handle_backspace(mut ui)
-    assert(vitae_doc.pt_byte_len(ui.app.tabs[0u64].doc.active_text) == start_len + 4u64)
+    assert(std.bytes.of_str(ui.canvas_board.cards[1u64].body).len() == len_before_del - 2u64)
 
-    // Clicking below the last line gently extends blank numbered lines so caret lands on that line
-    let _ = ui_hit_test_and_click(mut ui, vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X, vp.y + EDITOR_PAD_Y + (EDITOR_LINE_HEIGHT * 12i32))
-    assert(ui.canvas_board.cards.len() == 0u64)
-    assert(ui.caret_line == 12u64)
+    // Undo restores snapshot prior to spawned note
+    assert(ui_undo(mut ui))
+    assert(ui.canvas_board.cards.len() == 1u64)
 
-    // Ctrl+Wheel zooms canvas
+    // Ctrl+Wheel zooms canvas (clamped 25%..300%)
     ui_canvas_wheel(mut ui, 120i32, vp.x + 200i32, vp.y + 200i32, true)
     assert(ui.canvas_board.camera.zoom > 1.0)
 
-    // Plain Wheel scrolls live numbered lines vertically
+    // Plain Wheel on empty canvas pans infinite canvas camera vertically!
+    let cam_y_before = ui.canvas_board.camera.cam_y
     ui_canvas_wheel(mut ui, -120i32, vp.x + 200i32, vp.y + 200i32, false)
-    assert(ui.scroll_y > 0i32)
-    assert(ui_undo(mut ui))
+    assert(ui.canvas_board.camera.cam_y != cam_y_before)
+}
+
+test "separate_canvas_and_plain_doc_tabs" {
+    let ui = runtime_ui_state_new()
+    assert(ui.app.tabs.len() == 1u64)
+    assert(ui_active_tab_is_canvas(ui))
+
+    // Simulate clicking '+' tab button -> creates Canvas (.vitae) tab
+    let n1 = ui.app.next_tab_id
+    let _ = app_new_vitae_tab(mut ui.app, "Note-${n1}.vitae", "")
+    ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+    assert(ui.app.tabs[ui.app.active_tab].is_vitae)
+    assert(ui_active_tab_is_canvas(ui))
+
+    // Simulate clicking '+ Doc' button -> creates separate plain Doc (!is_vitae) tab
+    let _ = ui_new_plain_doc_tab(mut ui)
+    assert(!ui.app.tabs[ui.app.active_tab].is_vitae)
+    assert(!ui_active_tab_is_canvas(ui))
+
+    // Toolbar has zero in-tab Doc/Canvas mode toggle button
+    let layout = compute_chrome_layout(1280i32, 800i32, true, false)
+    let btns = compute_toolbar_buttons_v2(layout.toolbar, false, false, false)
+    let bi: u64 = 0u64
+    while bi < btns.len() {
+        assert(btns[bi].label != "Canvas" && btns[bi].label != "Doc")
+        bi += 1u64
+    }
 }
 
 test "wave_b_flowchart_ribbon_place_connect_and_ink_ribbon" {
