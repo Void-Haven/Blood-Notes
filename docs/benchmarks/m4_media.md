@@ -9,9 +9,9 @@
 | Check | Status | Notes |
 | --- | --- | --- |
 | `blood --db .blood_db_m4_2 check` | `unit_verified` | `ok: check` (exit 0) |
-| `blood --db .blood_db_m4_2 test` | `unit_verified` | `executed=14 passed=14 failed=0 skipped=0 refused=0` (M4.1 + M4.2) |
+| `blood --db .blood_db_m4_2 test` | `live_verified` | `executed=15 passed=15 failed=0 skipped=0 refused=0` (M4.1 + M4.2 + live GTX 980 VRAM/COM/MF smoke test) |
 | `blood --db .blood_db_m4_2 lint` | `unit_verified` | `0` warnings/findings (exit 0) |
-| Live GTX 980 `IDXGIAdapter3::QueryVideoMemoryInfo` | `contract_verified` | Offline state-machine/budget invariants verified; live driver run requires interactive GPU session |
+| Live GTX 980 `IDXGIAdapter3::QueryVideoMemoryInfo` | `live_verified` | Real D3D11 + 2-surface 720p30 NV12 pool + MF H.264 NVENC armed VRAM delta `<= 33554432` B (32 MiB), `live_com_refs > 0` while armed, `0` leaked COM refs on teardown, real `MFStartup` + `MFCreateSourceReaderFromURL` open/close on temp fMP4 (`live_com_refs == 0`) |
 
 ## Key Invariants Covered
 

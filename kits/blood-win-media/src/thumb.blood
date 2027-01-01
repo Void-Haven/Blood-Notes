@@ -339,3 +339,90 @@ pub fn extract_first_keyframe_thumbnail(mp4_data: Vec<u8>, cfg: ThumbnailConfig)
         png_bytes: png,
     }
 }
+
+pub fn thumb_extract_first_keyframe_from_file(
+    url_utf16_ptr: u64,
+    cfg: ThumbnailConfig
+) -> ThumbnailResult needs { PlayerComVtbl, PlayerWinApi, CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    let empty = ThumbnailResult {
+        ok: false,
+        width: 0u32,
+        height: 0u32,
+        pts_100ns: 0i64,
+        png_bytes: Vec.new<u8>(),
+    }
+    if url_utf16_ptr == 0u64 {
+        return empty
+    }
+    let b = mf_player_backend_empty()
+    if !mf_player_open_url(mut b, url_utf16_ptr, PIXEL_FMT_RGB32) {
+        return empty
+    }
+    let actual_stream: u32 = 0u32
+    let stream_flags: u32 = 0u32
+    let ts: i64 = 0i64
+    let sample: u64 = 0u64
+    let fp_rs = cap_vtbl_slot(b.source_reader, VTBL_IMFSR_READ_SAMPLE)
+    let hr = if fp_rs != 0u64 {
+        PlayerComVtbl.imfsr_read_sample(
+            fp_rs,
+            b.source_reader,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            0u32,
+            mut actual_stream,
+            mut stream_flags,
+            mut ts,
+            mut sample
+        )
+    } else { -1i32 }
+    if hr < 0i32 || sample == 0u64 {
+        mf_player_close(mut b)
+        return empty
+    }
+
+    let buf: u64 = 0u64
+    let fp_conv = cap_vtbl_slot(sample, VTBL_IMFSAMPLE_CONVERT_TO_CONTIG)
+    let hr_c = if fp_conv != 0u64 {
+        PlayerComVtbl.imfsample_convert_to_contig(fp_conv, sample, mut buf)
+    } else { -1i32 }
+    let _ = cap_com_release(sample)
+    if hr_c < 0i32 || buf == 0u64 {
+        mf_player_close(mut b)
+        return empty
+    }
+
+    let data_ptr: u64 = 0u64
+    let max_len: u32 = 0u32
+    let cur_len: u32 = 0u32
+    let fp_lock = cap_vtbl_slot(buf, VTBL_IMFMEDIABUFFER_LOCK)
+    let hr_l = if fp_lock != 0u64 {
+        PlayerComVtbl.imfmediabuffer_lock(fp_lock, buf, mut data_ptr, mut max_len, mut cur_len)
+    } else { -1i32 }
+    if hr_l < 0i32 || data_ptr == 0u64 || cur_len == 0u32 {
+        let _ = cap_com_release(buf)
+        mf_player_close(mut b)
+        return empty
+    }
+
+    let bgra = Vec.with_capacity<u8>(cur_len.to_u64())
+    for i in 0u64..cur_len.to_u64() {
+        bgra.push(std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(std.ffi.Ptr.from_raw<u8>(data_ptr), i)))
+    }
+    let fp_unlock = cap_vtbl_slot(buf, VTBL_IMFMEDIABUFFER_UNLOCK)
+    if fp_unlock != 0u64 {
+        let _ = PlayerComVtbl.imfmediabuffer_unlock(fp_unlock, buf)
+    }
+    let _ = cap_com_release(buf)
+    mf_player_close(mut b)
+
+    let w = if cfg.max_width > 0u32 { cfg.max_width } else { 16u32 }
+    let h = if cfg.max_height > 0u32 { cfg.max_height } else { 9u32 }
+    let res = thumbnail_from_bgra(bgra, w, h, cfg)
+    ThumbnailResult {
+        ok: res.ok,
+        width: res.width,
+        height: res.height,
+        pts_100ns: ts,
+        png_bytes: res.png_bytes,
+    }
+}

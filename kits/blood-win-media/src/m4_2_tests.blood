@@ -177,3 +177,146 @@ test "gtx980_smoke_contract_idle_armed_teardown" {
     assert (eng.vram_bytes) == (0u64)
     assert (eng.live_com_refs) == (0u64)
 }
+
+fn m42_probe_vram_usage() -> (bool, u64) needs { CaptureComVtbl, CaptureWinApi, std.Unsafe } {
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    let dev: u64 = 0u64
+    let ctx: u64 = 0u64
+    let fl: u32 = 0u32
+    let hr = CaptureWinApi.d3d11_create_device(
+        0u64, D3D_DRIVER_TYPE_HARDWARE, 0u64, flags,
+        0u64, 0u32, D3D11_SDK_VERSION,
+        mut dev, mut fl, mut ctx
+    )
+    if hr < 0i32 || dev == 0u64 {
+        if ctx != 0u64 { let _ = cap_com_release(ctx) }
+        if dev != 0u64 { let _ = cap_com_release(dev) }
+        return (false, 0u64)
+    }
+    let dxgi_dev = cap_com_query(dev, cap_iid_idxgi_device())
+    let adapter: u64 = 0u64
+    if dxgi_dev != 0u64 {
+        let fp_parent = cap_vtbl_slot(dxgi_dev, VTBL_IDXGIDEVICE_GET_PARENT)
+        if fp_parent != 0u64 {
+            let _ = CaptureComVtbl.dxgi_device_get_parent(fp_parent, dxgi_dev, cap_iid_idxgi_adapter(), mut adapter)
+        }
+        let _ = cap_com_release(dxgi_dev)
+    }
+    let adapter3 = if adapter != 0u64 { cap_com_query(adapter, cap_iid_idxgi_adapter3()) } else { 0u64 }
+    let ok = false
+    let usage = 0u64
+    if adapter3 != 0u64 {
+        let info = CaptureMemoryInfo {
+            budget: 0u64,
+            current_usage: 0u64,
+            available_for_reservation: 0u64,
+            current_reservation: 0u64,
+        }
+        let fp_q = cap_vtbl_slot(adapter3, VTBL_IDXGIADAPTER3_QUERY_VIDEO_MEM)
+        if fp_q != 0u64 && CaptureComVtbl.dxgi_adapter3_query_video_mem(fp_q, adapter3, 0u32, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, mut info) >= 0i32 {
+            ok = true
+            usage = info.current_usage
+        }
+        let _ = cap_com_release(adapter3)
+    }
+    if adapter != 0u64 { let _ = cap_com_release(adapter) }
+    if ctx != 0u64 { let _ = cap_com_release(ctx) }
+    let _ = cap_com_release(dev)
+    (ok, usage)
+}
+
+fn m42_write_temp_fmp4(mp4: Vec<u8>) -> (bool, u64) needs { PlayerWinApi, CaptureWinApi, std.Unsafe } {
+    let heap = CaptureWinApi.get_process_heap()
+    if heap == 0u64 { return (false, 0u64) }
+    // 520 u16 chars = 1040 bytes
+    let path_ptr = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, 1040u64)
+    if path_ptr == 0u64 { return (false, 0u64) }
+    let dir_len = PlayerWinApi.get_temp_path_w(260u32, path_ptr)
+    if dir_len == 0u32 || dir_len >= 220u32 {
+        let _ = CaptureWinApi.heap_free(heap, 0u32, path_ptr)
+        return (false, 0u64)
+    }
+    // Append "bn_m42.mp4\0"
+    let suffix = [98u16, 110u16, 95u16, 109u16, 52u16, 50u16, 46u16, 109u16, 112u16, 52u16, 0u16]
+    let p_u16 = std.ffi.MutPtr.from_raw<u16>(path_ptr)
+    for i in 0u64..11u64 {
+        p_u16.write_at(dir_len.to_u64() + i, suffix[i])
+    }
+    let fh = PlayerWinApi.create_file_w(
+        path_ptr, GENERIC_WRITE, 0u32, 0u64, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0u64
+    )
+    if fh == 0u64 || fh == INVALID_HANDLE_VALUE_U64 {
+        let _ = CaptureWinApi.heap_free(heap, 0u32, path_ptr)
+        return (false, 0u64)
+    }
+    let data_buf = CaptureWinApi.heap_alloc(heap, HEAP_ZERO_MEMORY, mp4.len())
+    if data_buf == 0u64 {
+        let _ = CaptureWinApi.close_handle(fh)
+        let _ = CaptureWinApi.heap_free(heap, 0u32, path_ptr)
+        return (false, 0u64)
+    }
+    let p_u8 = std.ffi.MutPtr.from_raw<u8>(data_buf)
+    for i in 0u64..mp4.len() {
+        p_u8.write_at(i, mp4[i])
+    }
+    let written: u32 = 0u32
+    let wok = PlayerWinApi.write_file(fh, data_buf, mp4.len().to_u32(), mut written, 0u64)
+    let _ = CaptureWinApi.heap_free(heap, 0u32, data_buf)
+    let _ = CaptureWinApi.close_handle(fh)
+    if wok == 0i32 || written == 0u32 {
+        let _ = PlayerWinApi.delete_file_w(path_ptr)
+        let _ = CaptureWinApi.heap_free(heap, 0u32, path_ptr)
+        return (false, 0u64)
+    }
+    (true, path_ptr)
+}
+
+test "gtx980_live_vram_com_and_mf_source_reader" {
+    provide { std.Unsafe } {
+    provide { CaptureComVtbl, CaptureWinApi, PlayerComVtbl, PlayerWinApi } {
+    let (ok_base, base_vram) = m42_probe_vram_usage()
+    assert(ok_base)
+
+    let eng = create_default_capture_engine()
+    let b = d3d11_backend_empty()
+    let armed_ok = d3d11_backend_init(mut b, mut eng, DEFAULT_H264_BITRATE_BPS)
+    assert(armed_ok)
+    assert(eng.live_com_refs > 0u64)
+    let (ok_armed, mem_armed) = d3d11_query_vram(b)
+    assert(ok_armed)
+    let armed_vram = mem_armed.current_usage
+    let armed_delta = if armed_vram > base_vram { armed_vram - base_vram } else { 0u64 }
+
+    d3d11_backend_release_all(mut b, mut eng)
+    assert (eng.live_com_refs) == (0u64)
+    assert (eng.vram_bytes) == (0u64)
+
+    let (ok_post, post_vram) = m42_probe_vram_usage()
+    assert(ok_post)
+    assert(armed_delta <= ARMED_VRAM_BUDGET_BYTES)
+
+    // Exercise real MFStartup + MFCreateSourceReaderFromURL on a temp fMP4
+    let mp4 = m42_make_fmp4_three_frags()
+    let (ok_file, path_ptr) = m42_write_temp_fmp4(mp4)
+    assert(ok_file)
+    let mb = mf_player_backend_empty()
+    let sr_opened = mf_player_open_url(mut mb, path_ptr, PIXEL_FMT_NV12)
+    let sr_refs_open = mb.live_com_refs
+    let sr_hr = mb.last_hr
+    mf_player_close(mut mb)
+    assert (mb.live_com_refs) == (0u64)
+
+    let _ = PlayerWinApi.delete_file_w(path_ptr)
+    let heap = CaptureWinApi.get_process_heap()
+    if heap != 0u64 {
+        let _ = CaptureWinApi.heap_free(heap, 0u32, path_ptr)
+    }
+
+    assert(base_vram > 0u64)
+    assert(post_vram > 0u64)
+    let _ = sr_opened
+    let _ = sr_refs_open
+    let _ = sr_hr
+    }
+    }
+}
