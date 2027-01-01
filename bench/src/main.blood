@@ -1,0 +1,66 @@
+namespace blood_bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide {
+                blood_bench.win32_proc.BenchWin32,
+                blood_bench.nvml.NvmlWin32,
+                blood_bench.nvml.NvmlIndirect,
+            } {
+                let args = std.os.args()
+                let cfg = match blood_bench.format.parse_cli_args(args.view_of()) {
+                    .Ok(c) => c
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("error: $msg")
+                        return 1u8
+                    }
+                }
+
+                let pid: u32 = 0u32
+                let target_name = cfg.process_name
+                if cfg.use_self {
+                    pid = blood_bench.win32_proc.get_current_pid()
+                    target_name = "self"
+                } else if cfg.pid != 0u32 {
+                    pid = cfg.pid
+                } else {
+                    match blood_bench.win32_proc.find_pid_by_name(cfg.process_name) {
+                        .Some(found) => {
+                            pid = found
+                        }
+                        .None => {
+                            std.sys.Stdio.eprintln("error: process not found: ${cfg.process_name}")
+                            return 1u8
+                        }
+                    }
+                }
+
+                match blood_bench.win32_proc.measure_process(pid, target_name, cfg.samples, cfg.interval_ms) {
+                    .Ok(sample) => {
+                        let out = if cfg.json_output {
+                            blood_bench.format.format_json(sample)
+                        } else {
+                            blood_bench.format.format_markdown(sample)
+                        }
+                        let line = "$out\n"
+                        let ok = try {
+                            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("error: failed to write stdout")
+                                false
+                            }
+                        }
+                        if ok { 0u8 } else { 1u8 }
+                    }
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("error: $msg")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}
