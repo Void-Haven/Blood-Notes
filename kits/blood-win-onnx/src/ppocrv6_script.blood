@@ -1,0 +1,163 @@
+/// Pure Blood 0.0.26 Unicode script and foreign-language detector for OCR output.
+/// Covers Latin/English vs Spanish/European diacritics, CJK, Cyrillic, Arabic,
+/// Hangul, Kana (Hiragana/Katakana), Devanagari, and Thai.
+namespace blood_win_onnx
+
+pub struct ForeignCheck {
+    pub detected_lang: str,
+    pub script: str,
+    pub foreign: bool,
+    pub confidence: f32,
+}
+
+fn is_ascii_letter(cp: u32) -> bool {
+    (cp >= 0x0041u32 && cp <= 0x005Au32) || (cp >= 0x0061u32 && cp <= 0x007Au32)
+}
+
+fn is_latin_diacritic(cp: u32) -> bool {
+    (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x024Fu32)
+}
+
+fn is_cyrillic(cp: u32) -> bool {
+    cp >= 0x0400u32 && cp <= 0x04FFu32
+}
+
+fn is_arabic(cp: u32) -> bool {
+    (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0x0750u32 && cp <= 0x077Fu32)
+}
+
+fn is_devanagari(cp: u32) -> bool {
+    cp >= 0x0900u32 && cp <= 0x097Fu32
+}
+
+fn is_thai(cp: u32) -> bool {
+    cp >= 0x0E00u32 && cp <= 0x0E7Fu32
+}
+
+fn is_kana(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x309Fu32) || (cp >= 0x30A0u32 && cp <= 0x30FFu32)
+}
+
+fn is_hangul(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+}
+
+fn is_cjk(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+}
+
+/// Detect the dominant Unicode script / language hint in `text` and determine
+/// whether it is foreign relative to `native_lang` (e.g. `"en"`, `"es"`, `"zh"`, `"ja"`).
+pub fn detect_foreign_script(text: str, native_lang: str) -> ForeignCheck {
+    let latin_ascii: u64 = 0u64
+    let latin_ext: u64 = 0u64
+    let cjk: u64 = 0u64
+    let kana: u64 = 0u64
+    let hangul: u64 = 0u64
+    let cyrillic: u64 = 0u64
+    let arabic: u64 = 0u64
+    let devanagari: u64 = 0u64
+    let thai: u64 = 0u64
+
+    for cp in text.chars() {
+        if is_ascii_letter(cp) {
+            latin_ascii = latin_ascii + 1u64
+        } else if is_latin_diacritic(cp) {
+            latin_ext = latin_ext + 1u64
+        } else if is_kana(cp) {
+            kana = kana + 1u64
+        } else if is_hangul(cp) {
+            hangul = hangul + 1u64
+        } else if is_cjk(cp) {
+            cjk = cjk + 1u64
+        } else if is_cyrillic(cp) {
+            cyrillic = cyrillic + 1u64
+        } else if is_arabic(cp) {
+            arabic = arabic + 1u64
+        } else if is_devanagari(cp) {
+            devanagari = devanagari + 1u64
+        } else if is_thai(cp) {
+            thai = thai + 1u64
+        }
+    }
+
+    let latin_total = latin_ascii + latin_ext
+    let total = latin_total + cjk + kana + hangul + cyrillic + arabic + devanagari + thai
+    if total == 0u64 {
+        return ForeignCheck {
+            detected_lang: native_lang.clone(),
+            script: "unknown",
+            foreign: false,
+            confidence: 0.0,
+        }
+    }
+
+    let script = "latin"
+    let lang = "en"
+    let best = latin_total
+
+    if kana > 0u64 && kana + cjk >= best {
+        script = "kana"
+        lang = "ja"
+        best = kana + cjk
+    } else if hangul > best {
+        script = "hangul"
+        lang = "ko"
+        best = hangul
+    } else if cjk > best {
+        script = "cjk"
+        lang = "zh"
+        best = cjk
+    }
+    if cyrillic > best {
+        script = "cyrillic"
+        lang = "ru"
+        best = cyrillic
+    }
+    if arabic > best {
+        script = "arabic"
+        lang = "ar"
+        best = arabic
+    }
+    if devanagari > best {
+        script = "devanagari"
+        lang = "hi"
+        best = devanagari
+    }
+    if thai > best {
+        script = "thai"
+        lang = "th"
+        best = thai
+    }
+
+    // Distinguish English vs European/Spanish diacritics within Latin script.
+    if script == "latin" && latin_ext > 0u64 {
+        lang = "eu"
+    }
+
+    let conf = best.to_f32() / total.to_f32()
+    let is_foreign = if native_lang == "en" {
+        if script != "latin" {
+            true
+        } else {
+            latin_ext > 0u64
+        }
+    } else if lang == native_lang {
+        false
+    } else if native_lang == "es" || native_lang == "fr" || native_lang == "de" || native_lang == "pt" || native_lang == "it" {
+        script != "latin"
+    } else {
+        true
+    }
+
+    ForeignCheck {
+        detected_lang: lang,
+        script: script,
+        foreign: is_foreign,
+        confidence: conf,
+    }
+}

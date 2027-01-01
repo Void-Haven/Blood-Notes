@@ -1,0 +1,279 @@
+/// PP-OCRv6 detection + 50-language recognition pipeline wired to `ort_abi.blood` (OrtApi v17).
+/// Enforces `SetIntraOpNumThreads(4)` and `memory.enable_memory_arena_shrinkage="cpu:0"`.
+namespace blood_win_onnx
+
+pub struct PpocrBox {
+    pub quad: QuadBox,
+    pub text: str,
+    pub rec_score: f32,
+}
+
+pub struct OcrResult {
+    pub text: str,
+    pub boxes: Vec<PpocrBox>,
+    pub lang_hint: str,
+    pub foreign: bool,
+    pub elapsed_ms: u64,
+}
+
+pub struct PpocrEngine {
+    pub rt: OrtRuntime,
+    pub env: u64,
+    pub mem_info: u64,
+    pub det_session: u64,
+    pub rec_session: u64,
+    pub dict: CtcDict,
+    pub det_bucket: u64,
+    pub native_lang: str,
+}
+
+extern service Kernel32Tick {
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+}
+
+priv fn cstr_buf(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0u8)
+    out
+}
+
+/// Create a PP-OCRv6 engine using an already-loaded `OrtRuntime` (v17, >= 1.18).
+pub fn ppocr_create_engine(
+    move rt: OrtRuntime,
+    det_model_path: str,
+    rec_model_path: str,
+    dict_yaml_path: str,
+    det_bucket: u64,
+    native_lang: str,
+) -> Result<PpocrEngine, str> needs { std.Unsafe, Kernel32Onnx, OrtVtbl, std.sys.Fs } {
+    if !file_exists(det_model_path) {
+        return Result.Err("PP-OCRv6 detection model missing")
+    }
+    if !file_exists(rec_model_path) {
+        return Result.Err("PP-OCRv6 recognition model missing")
+    }
+    let dict = match load_ctc_dict_file(dict_yaml_path) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(e),
+    }
+
+    let env = match ort_create_env(rt, ORT_LOGGING_LEVEL_WARNING, "blood-ppocrv6") {
+        Result.Ok(e) => e,
+        Result.Err(err) => return Result.Err(err),
+    }
+
+    let opts = match ort_create_session_options_default(rt) {
+        Result.Ok(o) => o,
+        Result.Err(err) => {
+            ort_release_env(rt, env)
+            return Result.Err(err)
+        },
+    }
+
+    let det_session = match ort_create_session(rt, env, det_model_path, opts) {
+        Result.Ok(s) => s,
+        Result.Err(err) => {
+            ort_release_session_options(rt, opts)
+            ort_release_env(rt, env)
+            return Result.Err(err)
+        },
+    }
+
+    let rec_session = match ort_create_session(rt, env, rec_model_path, opts) {
+        Result.Ok(s) => s,
+        Result.Err(err) => {
+            ort_release_session(rt, det_session)
+            ort_release_session_options(rt, opts)
+            ort_release_env(rt, env)
+            return Result.Err(err)
+        },
+    }
+
+    ort_release_session_options(rt, opts)
+
+    let mem_info = match ort_create_cpu_memory_info(rt, ORT_DEVICE_ALLOCATOR, ORT_MEM_TYPE_DEFAULT) {
+        Result.Ok(m) => m,
+        Result.Err(err) => {
+            ort_release_session(rt, rec_session)
+            ort_release_session(rt, det_session)
+            ort_release_env(rt, env)
+            return Result.Err(err)
+        },
+    }
+
+    let bucket = if det_bucket == DET_BUCKET_LARGE { DET_BUCKET_LARGE } else { DET_BUCKET_SMALL }
+    Result.Ok(PpocrEngine {
+        rt: rt,
+        env: env,
+        mem_info: mem_info,
+        det_session: det_session,
+        rec_session: rec_session,
+        dict: dict,
+        det_bucket: bucket,
+        native_lang: native_lang.clone(),
+    })
+}
+
+/// Release ORT sessions, memory info, and env owned by `engine`.
+pub fn ppocr_release_engine(engine: PpocrEngine) needs { std.Unsafe, OrtVtbl } {
+    ort_release_memory_info(engine.rt, engine.mem_info)
+    ort_release_session(engine.rt, engine.rec_session)
+    ort_release_session(engine.rt, engine.det_session)
+    ort_release_env(engine.rt, engine.env)
+}
+
+priv fn run_single_f32_session(
+    rt: OrtRuntime,
+    session: u64,
+    mem_info: u64,
+    input_name: str,
+    output_name: str,
+    data: [f32],
+    shape: [i64],
+) -> Result<OrtTensorF32, str> needs { std.Unsafe, OrtVtbl, std.mem.Arena } {
+    let in_val = match ort_create_tensor_f32(rt, mem_info, data, shape) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+
+    let in_name_c = try { std.ffi.CStr.from_str(input_name)? } catch {
+        _ => {
+            ort_release_value(rt, in_val)
+            return Result.Err("invalid input tensor name")
+        },
+    }
+    let out_name_c = try { std.ffi.CStr.from_str(output_name)? } catch {
+        _ => {
+            ort_release_value(rt, in_val)
+            return Result.Err("invalid output tensor name")
+        },
+    }
+    let in_ptrs: [u64; 1] = [in_name_c.as_ptr()]
+    let in_vals: [u64; 1] = [in_val]
+    let out_ptrs: [u64; 1] = [out_name_c.as_ptr()]
+
+    let run_res = ort_run(rt, session, in_ptrs, in_vals, out_ptrs)
+    ort_release_value(rt, in_val)
+
+    let outputs = match run_res {
+        Result.Ok(o) => o,
+        Result.Err(e) => return Result.Err(e),
+    }
+    if outputs.len() == 0u64 || outputs[0u64] == 0u64 {
+        return Result.Err("ONNX Runtime returned empty output tensor")
+    }
+
+    let out_val = outputs[0u64]
+    let tensor_res = ort_read_tensor_f32(rt, out_val)
+    ort_release_value(rt, out_val)
+    tensor_res
+}
+
+/// Run end-to-end PP-OCRv6 detection + recognition on a packed BGRA8 buffer.
+pub fn ocr_bgra_buffer(
+    engine: PpocrEngine,
+    width: u64,
+    height: u64,
+    bgra_bytes: [u8],
+) -> Result<OcrResult, str> needs { std.Unsafe, OrtVtbl, Kernel32Tick, std.mem.Arena } {
+    let t0 = Kernel32Tick.GetTickCount64()
+    if width == 0u64 || height == 0u64 {
+        return Result.Err("empty image dimensions")
+    }
+    if bgra_bytes.len() < width * height * 4u64 {
+        return Result.Err("BGRA buffer shorter than width * height * 4")
+    }
+
+    let rgb = bgra_to_rgb(bgra_bytes, width, height)
+    let det_in = preprocess_det_rgb(rgb.view_of(), width, height, engine.det_bucket)
+    let det_shape: [i64; 4] = [1i64, 3i64, det_in.h.to_i64(), det_in.w.to_i64()]
+
+    let det_out = match run_single_f32_session(
+        engine.rt,
+        engine.det_session,
+        engine.mem_info,
+        "x",
+        "fetch_name_0",
+        det_in.data.view_of(),
+        det_shape,
+    ) {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err(e),
+    }
+
+    let raw_boxes = extract_boxes(det_out.data.view_of(), det_in.w, det_in.h, default_dbnet_params())
+    let sx = width.to_f32() / det_in.w.to_f32()
+    let sy = height.to_f32() / det_in.h.to_f32()
+
+    let out_boxes: Vec<PpocrBox> = Vec.new<PpocrBox>()
+    let full_text: str = ""
+
+    let bi: u64 = 0u64
+    while bi < raw_boxes.len() {
+        let b = raw_boxes[bi]
+        let scaled_pts: [Point2f; 4] = [
+            Point2f { x: b.pts[0u64].x * sx, y: b.pts[0u64].y * sy },
+            Point2f { x: b.pts[1u64].x * sx, y: b.pts[1u64].y * sy },
+            Point2f { x: b.pts[2u64].x * sx, y: b.pts[2u64].y * sy },
+            Point2f { x: b.pts[3u64].x * sx, y: b.pts[3u64].y * sy },
+        ]
+        let (crop_rgb, crop_w, crop_h) = warp_perspective_rgb(
+            rgb.view_of(),
+            width,
+            height,
+            scaled_pts,
+            REC_HEIGHT,
+            REC_MAX_WIDTH,
+        )
+        if crop_w > 0u64 && crop_h > 0u64 {
+            let rec_in = preprocess_rec_rgb(crop_rgb.view_of(), crop_w, crop_h, REC_HEIGHT, REC_MAX_WIDTH)
+            let rec_shape: [i64; 4] = [1i64, 3i64, REC_HEIGHT.to_i64(), rec_in.w.to_i64()]
+            match run_single_f32_session(
+                engine.rt,
+                engine.rec_session,
+                engine.mem_info,
+                "x",
+                "fetch_name_0",
+                rec_in.data.view_of(),
+                rec_shape,
+            ) {
+                Result.Ok(rec_out) => {
+                    let classes = if rec_out.shape.len() >= 3u64 && rec_out.shape[2u64] > 0i64 {
+                        rec_out.shape[2u64].to_u64()
+                    } else {
+                        PPOCRV6_REC_CLASSES
+                    }
+                    let steps = if classes > 0u64 {
+                        rec_out.data.len() / classes
+                    } else {
+                        0u64
+                    }
+                    let decoded = ctc_greedy_decode(rec_out.data.view_of(), steps, classes, engine.dict)
+                    if decoded.text.len() > 0u64 {
+                        if full_text.len() > 0u64 {
+                            full_text.push(" ")
+                        }
+                        full_text.push(decoded.text)
+                    }
+                    out_boxes.push(PpocrBox {
+                        quad: QuadBox { pts: scaled_pts, score: b.score },
+                        text: decoded.text,
+                        rec_score: decoded.score,
+                    })
+                },
+                Result.Err(_) => {},
+            }
+        }
+        bi = bi + 1u64
+    }
+
+    let fcheck = detect_foreign_script(full_text, engine.native_lang)
+    let elapsed = Kernel32Tick.GetTickCount64() - t0
+    Result.Ok(OcrResult {
+        text: full_text,
+        boxes: out_boxes,
+        lang_hint: fcheck.detected_lang,
+        foreign: fcheck.foreign,
+        elapsed_ms: elapsed,
+    })
+}

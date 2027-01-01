@@ -1,0 +1,318 @@
+/// Pure-Blood Kokoro v1.0 TTS engine using `ort_abi.blood`, `zip_npy.blood`,
+/// and `g2p.blood`, with an async Win32 SAPI5 `ISpVoice` fallback helper for
+/// non-English voices or when the Kokoro model is unavailable.
+namespace blood_win_onnx
+
+pub const KOKORO_SAMPLE_RATE: u32 = 24000u32
+pub const KOKORO_INT8_FILENAME: str = "kokoro-v1.0.int8.onnx"
+pub const KOKORO_FP32_FILENAME: str = "kokoro-v1.0.onnx"
+
+/// Resolve the Kokoro model path:
+/// - If `explicit_path` is non-empty, return it unchanged.
+/// - Otherwise check `model_dir` and prefer `kokoro-v1.0.int8.onnx` over
+///   `kokoro-v1.0.onnx` if present.
+pub fn resolve_kokoro_model_in_dir(model_dir: str, explicit_path: str) -> str needs { Kernel32Onnx } {
+    if !explicit_path.is_empty() {
+        return explicit_path.clone()
+    }
+    if model_dir.is_empty() {
+        return ""
+    }
+    let sep = if model_dir.ends_with("\\") || model_dir.ends_with("/") { "" } else { "\\" }
+    let int8_path = "${model_dir}${sep}${KOKORO_INT8_FILENAME}"
+    if file_exists(int8_path) {
+        return int8_path
+    }
+    let fp32_path = "${model_dir}${sep}${KOKORO_FP32_FILENAME}"
+    if file_exists(fp32_path) {
+        return fp32_path
+    }
+    ""
+}
+
+/// Returns `true` when speech should fall back to Windows SAPI5 `ISpVoice`
+/// (non-English language code or Kokoro model unavailable).
+pub fn should_use_sapi_fallback(lang: str, kokoro_model_available: bool) -> bool {
+    if !kokoro_model_available {
+        return true
+    }
+    if lang.is_empty() {
+        return false
+    }
+    let lb = std.bytes.of_str(lang)
+    if lb.len() < 2u64 {
+        return true
+    }
+    let c0 = if lb[0u64] >= 65u8 && lb[0u64] <= 90u8 { lb[0u64] + 32u8 } else { lb[0u64] }
+    let c1 = if lb[1u64] >= 65u8 && lb[1u64] <= 90u8 { lb[1u64] + 32u8 } else { lb[1u64] }
+    let is_en = c0 == 101u8 && c1 == 110u8
+    if !is_en {
+        return true
+    }
+    if lb.len() > 2u64 {
+        let c2 = lb[2u64]
+        return c2 != 45u8 && c2 != 95u8 // '-' or '_' (e.g. en-US, en_GB)
+    }
+    false
+}
+
+/// Load a Kokoro voice embedding (e.g. `"af_heart"` or `"af_heart.npy"`) from
+/// `voices-v1.0.bin` via STORE-ZIP Central Directory single-entry seek.
+pub fn load_kokoro_voice(voices_zip_path: str, voice_name: str) -> Result<VoiceNpy, str> needs { Kernel32File } {
+    if voice_name.is_empty() {
+        return Result.Err("empty voice name")
+    }
+    let entry = if voice_name.ends_with(".npy") {
+        voice_name.clone()
+    } else {
+        "${voice_name}.npy"
+    }
+    read_zip_npy_voice(voices_zip_path, entry)
+}
+
+/// Run a single Kokoro v1.0 ONNX inference pass from padded token IDs.
+///
+/// Inputs:
+///   - `tokens`: `[1, N]` i64
+///   - `style`:  `[1, 256]` f32 (selected from `voice` row `clamp(N - 2, 0, rows - 1)`)
+///   - `speed`:  `[1]` f32
+/// Output:
+///   - `audio`:  `f32` PCM samples @ 24 kHz
+pub fn kokoro_synthesize_tokens(
+    rt: OrtRuntime,
+    session: u64,
+    mem_info: u64,
+    tokens: [i64],
+    voice: VoiceNpy,
+    speed_val: f32,
+) -> Result<Vec<f32>, str> needs { std.Unsafe, OrtVtbl, std.mem.Arena } {
+    let tok_len = tokens.len()
+    if tok_len < 2u64 {
+        return Result.Err("kokoro token sequence too short")
+    }
+    let row_idx = {
+        let p = tok_len - 2u64
+        if p >= voice.rows { voice.rows - 1u64 } else { p }
+    }
+    let style = match voice_npy_row(voice, row_idx) {
+        Result.Ok(r) => r,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let speed: Vec<f32> = [speed_val]
+
+    let tok_shape: Vec<i64> = [1i64, tok_len.to_i64()]
+    let style_shape: Vec<i64> = [1i64, 256i64]
+    let speed_shape: Vec<i64> = [1i64]
+
+    let t_tok = match ort_create_tensor_i64(rt, mem_info, tokens, tok_shape.view_of()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let t_style = match ort_create_tensor_f32(rt, mem_info, style.view_of(), style_shape.view_of()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            ort_release_value(rt, t_tok)
+            return Result.Err(e)
+        },
+    }
+    let t_speed = match ort_create_tensor_f32(rt, mem_info, speed.view_of(), speed_shape.view_of()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            ort_release_value(rt, t_style)
+            ort_release_value(rt, t_tok)
+            return Result.Err(e)
+        },
+    }
+
+    let n_tokens = try { std.ffi.CStr.from_str("tokens")? } catch { _ => return Result.Err("cstr tokens") }
+    let n_style = try { std.ffi.CStr.from_str("style")? } catch { _ => return Result.Err("cstr style") }
+    let n_speed = try { std.ffi.CStr.from_str("speed")? } catch { _ => return Result.Err("cstr speed") }
+    let n_audio = try { std.ffi.CStr.from_str("audio")? } catch { _ => return Result.Err("cstr audio") }
+
+    let in_names: Vec<u64> = [
+        n_tokens.as_ptr(),
+        n_style.as_ptr(),
+        n_speed.as_ptr(),
+    ]
+    let in_vals: Vec<u64> = [t_tok, t_style, t_speed]
+    let out_names: Vec<u64> = [n_audio.as_ptr()]
+
+    let outs = match ort_run(rt, session, in_names.view_of(), in_vals.view_of(), out_names.view_of()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            ort_release_value(rt, t_speed)
+            ort_release_value(rt, t_style)
+            ort_release_value(rt, t_tok)
+            return Result.Err(e)
+        },
+    }
+
+    let audio_res: Result<Vec<f32>, str> = if outs.len() > 0u64 && outs[0u64] != 0u64 {
+        match ort_read_tensor_f32(rt, outs[0u64]) {
+            Result.Ok(t) => Result.Ok(t.data),
+            Result.Err(e) => Result.Err(e),
+        }
+    } else {
+        Result.Err("ort_run returned empty output")
+    }
+
+    let i: u64 = 0u64
+    while i < outs.len() {
+        if outs[i] != 0u64 {
+            ort_release_value(rt, outs[i])
+        }
+        i += 1u64
+    }
+    ort_release_value(rt, t_speed)
+    ort_release_value(rt, t_style)
+    ort_release_value(rt, t_tok)
+    let _keep = tokens.len() + style.len() + speed.len()
+    if _keep == 0u64 {
+        return Result.Err("unreachable")
+    }
+    audio_res
+}
+
+/// Synthesize arbitrary English text by chunking on sentence boundaries
+/// (`MAX_PHONEME_LENGTH = 510`) and concatenating the 24 kHz `f32` audio output.
+pub fn kokoro_synthesize_text(
+    rt: OrtRuntime,
+    session: u64,
+    mem_info: u64,
+    text: str,
+    voice: VoiceNpy,
+    speed_val: f32,
+) -> Result<Vec<f32>, str> needs { std.Unsafe, OrtVtbl, std.mem.Arena } {
+    let chunks = chunk_sentences(text, MAX_PHONEME_LENGTH)
+    let combined: Vec<f32> = Vec.with_capacity<f32>(0u64)
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let toks = text_to_tokens(chunks[ci])
+        if toks.len() >= 2u64 {
+            match kokoro_synthesize_tokens(rt, session, mem_info, toks.view_of(), voice, speed_val) {
+                Result.Ok(part) => {
+                    let si: u64 = 0u64
+                    while si < part.len() {
+                        combined.push(part[si])
+                        si += 1u64
+                    }
+                },
+                Result.Err(e) => return Result.Err(e),
+            }
+        }
+        ci += 1u64
+    }
+    Result.Ok(combined)
+}
+
+// ---------------------------------------------------------------------------
+// SAPI5 ISpVoice Async Fallback (matches blood_win_sapi contract/GUIDs)
+// ---------------------------------------------------------------------------
+
+const SAPI_COINIT_APARTMENTTHREADED: u32 = 0x2u32
+const SAPI_CLSCTX_ALL: u32 = 23u32
+const SAPI_S_OK: i32 = 0i32
+const SAPI_S_FALSE: i32 = 1i32
+const SAPI_RPC_E_CHANGED_MODE: i32 = -2147417850i32
+const SAPI_SPF_ASYNC: u32 = 1u32
+const SAPI_SPF_PURGEBEFORESPEAK: u32 = 2u32
+const SAPI_SPF_IS_NOT_XML: u32 = 16u32
+const SAPI_VTBL_RELEASE: u64 = 2u64
+const SAPI_VTBL_SPEAK: u64 = 20u64
+
+@repr(C) @derive(Copy)
+pub struct KokoroSapiGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+// Strictly separate non-@indirect ole32 imports from @indirect COM vtable dispatch.
+extern service KokoroSapiOle32 {
+    fn CoInitializeEx(pv_reserved: u64, dw_co_init: u32) -> i32 = "CoInitializeEx"
+    fn CoCreateInstance(rclsid: KokoroSapiGuid, p_unk_outer: u64, dw_cls_context: u32, riid: KokoroSapiGuid, mut ppv: u64) -> i32 = "CoCreateInstance"
+    fn CoUninitialize() = "CoUninitialize"
+}
+
+extern service KokoroSapiVtbl {
+    @indirect fn release(fp: u64, this: u64) -> u32
+    @indirect fn speak_w(fp: u64, this: u64, @ptr pwcs: [u16], dw_flags: u32, pul_stream_number: u64) -> i32
+}
+
+priv fn sapi_vtbl_slot(obj_addr: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl_addr = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj_addr))
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl_addr), slot))
+}
+
+priv fn kokoro_utf8_to_utf16_z(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(text.len() + 1u64)
+    for cp in text.chars() {
+        if cp == 0u32 {
+            continue
+        }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Speak UTF-8 text asynchronously via Windows SAPI5 `ISpVoice` (used as fallback
+/// when `lang != "en"` or when the Kokoro ONNX model is unavailable).
+pub fn kokoro_sapi_speak_async(text: str) -> Result<bool, str> needs { KokoroSapiOle32, KokoroSapiVtbl, std.Unsafe } {
+    let init_hr = KokoroSapiOle32.CoInitializeEx(0u64, SAPI_COINIT_APARTMENTTHREADED)
+    let did_co = if init_hr == SAPI_S_OK || init_hr == SAPI_S_FALSE {
+        true
+    } else if init_hr == SAPI_RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return Result.Err("CoInitializeEx failed for SAPI5 fallback")
+    }
+
+    let clsid = KokoroSapiGuid {
+        data1: 0x96749377u32,
+        data2: 0x3391u16,
+        data3: 0x11D2u16,
+        data4: [0x9Eu8, 0xE3u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+    }
+    let iid = KokoroSapiGuid {
+        data1: 0x6C44DF74u32,
+        data2: 0x72B9u16,
+        data3: 0x4992u16,
+        data4: [0xA1u8, 0xECu8, 0xEFu8, 0x99u8, 0x6Eu8, 0x04u8, 0x22u8, 0xD4u8],
+    }
+
+    let voice: u64 = 0u64
+    let hr = KokoroSapiOle32.CoCreateInstance(clsid, 0u64, SAPI_CLSCTX_ALL, iid, mut voice)
+    if hr < 0i32 || voice == 0u64 {
+        if did_co {
+            KokoroSapiOle32.CoUninitialize()
+        }
+        return Result.Err("CoCreateInstance(CLSID_SpVoice) failed")
+    }
+
+    let wtext = kokoro_utf8_to_utf16_z(text)
+    let flags = SAPI_SPF_ASYNC | SAPI_SPF_PURGEBEFORESPEAK | SAPI_SPF_IS_NOT_XML
+    let speak_hr = KokoroSapiVtbl.speak_w(
+        sapi_vtbl_slot(voice, SAPI_VTBL_SPEAK),
+        voice,
+        wtext.view_of(),
+        flags,
+        0u64,
+    )
+
+    let _ = KokoroSapiVtbl.release(sapi_vtbl_slot(voice, SAPI_VTBL_RELEASE), voice)
+    if did_co {
+        KokoroSapiOle32.CoUninitialize()
+    }
+    if speak_hr < 0i32 {
+        return Result.Err("ISpVoice.Speak failed")
+    }
+    Result.Ok(true)
+}
