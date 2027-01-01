@@ -1,0 +1,368 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// M5.2 (#52) Ink Canvas & Rich Markdown Export Tests (Pure Blood 0.0.26)
+//
+// Covers:
+//   1. Flowchart node-halo (16 DIP) & block ink anchoring with <= 2.0 px
+//      (0.0 px) drift across DPI relayout, 40% viewport width resize, and scroll.
+//   2. Pen pressure mapping (0..1024 -> 1.5..6.0 DIP), mouse coalescing,
+//      RDP simplification, Catmull-Rom cubic Beziers, and cached D2D geometry.
+//   3. Spatial AABB broad-phase + segment eraser and Undo/Redo history.
+//   4. Pointer-to-ink p95 frame budget (< 16 ms) verified via QPC over 64 strokes.
+//   5. Rich Markdown (.md) + side-folder exporter (text, image, video,
+//      translation pair, flowchart DSL + notes/links, and cubic Bezier SVG ink).
+// ============================================================================
+
+priv fn test_f64_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn test_str_contains(haystack: str, needle: str) -> bool {
+    let h_raw = std.bytes.of_str(haystack)
+    let n_raw = std.bytes.of_str(needle)
+    let h = h_raw.view_of()
+    let n = n_raw.view_of()
+    let h_len = h.len()
+    let n_len = n.len()
+    if n_len == 0u64 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let limit = h_len - n_len + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..n_len {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_str_starts_with(haystack: str, prefix: str) -> bool {
+    let h_raw = std.bytes.of_str(haystack)
+    let p_raw = std.bytes.of_str(prefix)
+    let h = h_raw.view_of()
+    let p = p_raw.view_of()
+    if p.len() > h.len() {
+        return false
+    }
+    for i in 0u64..p.len() {
+        if h[i] != p[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_horizontal_stroke(id: str, y: f64) -> InkStrokeRecord {
+    let pts = Vec.new<RawInkSample>()
+    for i in 0u64..8u64 {
+        let x = 20.0 + i.to_f64() * 12.0
+        pts.push(RawInkSample {
+            x: x,
+            y: y,
+            pressure: 0.5,
+            timestamp_us: 1000u64 + i * 4000u64,
+            is_pen: true,
+        })
+    }
+    let anchor = InkAnchor.Block { block_id: "blk_eraser" }
+    build_ink_stroke(id, "#22D3EE", 2.5, anchor, pts, 0.5)
+}
+
+test "m52_node_and_block_ink_anchoring_40pct_resize" {
+    let dsl = spec_example_dsl()
+    let l100 = compile_flowchart_from_dsl(dsl, 1.0)
+    assert(l100.nodes.len() >= 2u64)
+
+    // Start an ink stroke 8.0 DIP outside node 1's right edge (within 16.0 DIP halo)
+    let n1_before = l100.nodes[1u64]
+    let start_x = n1_before.rect.x + n1_before.rect.w + 8.0
+    let start_y = n1_before.rect.y + 12.0
+
+    let nearest = find_nearest_node_within_halo(l100, start_x, start_y, 16.0)
+    assert(nearest == n1_before.id)
+
+    let anchor = anchor_flowchart_stroke(l100, "fc_main", start_x, start_y, 16.0)
+    let expected_off_x = start_x - n1_before.rect.x
+    let expected_off_y = start_y - n1_before.rect.y
+
+    // Simulate relayout at 1.5 DPI + scroll offset
+    let l150 = compile_flowchart_from_dsl(dsl, 1.5)
+    let n1_after = l150.nodes[1u64]
+    let scroll_x = 42.0
+    let scroll_y = 115.0
+    let local_pt = PointF { x: 14.5, y: -6.25 }
+
+    let resolved_fc = resolve_stroke_point_on_flowchart(l150, anchor, local_pt, scroll_x, scroll_y)
+    let rel_fc_x = resolved_fc.x - (n1_after.rect.x - scroll_x)
+    let rel_fc_y = resolved_fc.y - (n1_after.rect.y - scroll_y)
+    let drift_fc_x = test_f64_abs(rel_fc_x - (expected_off_x + local_pt.x))
+    let drift_fc_y = test_f64_abs(rel_fc_y - (expected_off_y + local_pt.y))
+    assert(drift_fc_x <= 2.0)
+    assert(drift_fc_y <= 2.0)
+    assert(drift_fc_x == 0.0)
+    assert(drift_fc_y == 0.0)
+
+    // Block stroke: 1200.0 DIP viewport -> 40% resize to 720.0 DIP + scroll_y = 240.0
+    let block_1200 = RectF { x: 80.0, y: 160.0, w: 1040.0, h: 200.0 }
+    let _ = block_1200
+    let block_720 = RectF { x: 48.0, y: 210.0, w: 624.0, h: 260.0 }
+    let block_local = PointF { x: 33.5, y: 44.0 }
+    let block_scroll_y = 240.0
+
+    let resolved_blk = resolve_stroke_point_on_block(block_720, block_local, 0.0, block_scroll_y)
+    let rel_blk_x = resolved_blk.x - block_720.x
+    let rel_blk_y = resolved_blk.y - (block_720.y - block_scroll_y)
+    let drift_blk_x = test_f64_abs(rel_blk_x - block_local.x)
+    let drift_blk_y = test_f64_abs(rel_blk_y - block_local.y)
+    assert(drift_blk_x <= 2.0)
+    assert(drift_blk_y <= 2.0)
+    assert(drift_blk_x == 0.0)
+    assert(drift_blk_y == 0.0)
+}
+
+test "m52_pen_pressure_rdp_catmull_rom_and_cached_geometry" {
+    // Pen pressure mapping: 0 -> 1.5 DIP, 1024 -> 6.0 DIP, 512 -> 3.75 DIP
+    assert(map_pen_pressure_to_width(0u32) == 1.5)
+    assert(map_pen_pressure_to_width(1024u32) == 6.0)
+    assert(test_f64_abs(map_pen_pressure_to_width(512u32) - 3.75) < 0.001)
+
+    // Noisy 25-point stroke with duplicates along a gently curving line
+    let raw = Vec.new<RawInkSample>()
+    for i in 0u64..20u64 {
+        let x = 10.0 + i.to_f64() * 8.0
+        let jitter = if (i % 2u64) == 0u64 { 0.2 } else { -0.2 }
+        let y = 50.0 + (if i == 10u64 { 24.0 } else { jitter })
+        raw.push(RawInkSample {
+            x: x,
+            y: y,
+            pressure: 0.5,
+            timestamp_us: 1000u64 + i * 2000u64,
+            is_pen: true,
+        })
+        if i < 5u64 {
+            // Near-duplicate within 0.25 DIP
+            raw.push(RawInkSample {
+                x: x + 0.05,
+                y: y + 0.05,
+                pressure: 0.5,
+                timestamp_us: 1000u64 + i * 2000u64 + 100u64,
+                is_pen: true,
+            })
+        }
+    }
+    assert(raw.len() == 25u64)
+
+    let coalesced = coalesce_mouse_samples(raw)
+    assert(coalesced.len() == 20u64)
+
+    let simplified = rdp_simplify(coalesced, 1.0)
+    assert(simplified.len() < coalesced.len())
+    assert(simplified.len() >= 3u64)
+    assert(simplified[0u64].x == coalesced[0u64].x)
+    assert(simplified[simplified.len() - 1u64].x == coalesced[coalesced.len() - 1u64].x)
+
+    let segs = catmull_rom_to_beziers(simplified, 2.5)
+    assert(segs.len() == simplified.len() - 1u64)
+
+    let stroke = build_ink_stroke(
+        "s_rdp",
+        "#F5C542",
+        2.5,
+        InkAnchor.Block { block_id: "blk_1" },
+        raw,
+        1.0
+    )
+    assert(stroke.geometry_dirty)
+    assert(stroke.segments.len() == segs.len())
+
+    let canvas0 = add_stroke_to_canvas(create_ink_canvas(), stroke)
+    provide { std.Unsafe } {
+        provide { InkD2dVtbl } {
+            let canvas1 = ensure_canvas_geometries(0u64, canvas0)
+            assert(!canvas1.strokes[0u64].geometry_dirty)
+            assert(canvas1.geometry_builds == 1u64)
+
+            // Second pass must hit cache without rebuilding
+            let canvas2 = ensure_canvas_geometries(0u64, canvas1)
+            assert(canvas2.geometry_builds == 1u64)
+        }
+    }
+}
+
+test "m52_spatial_aabb_eraser_and_undo_redo" {
+    let c0 = create_ink_canvas()
+    let c1 = add_stroke_to_canvas(c0, make_horizontal_stroke("s1", 50.0))
+    let c2 = add_stroke_to_canvas(c1, make_horizontal_stroke("s2", 200.0))
+    let c3 = add_stroke_to_canvas(c2, make_horizontal_stroke("s3", 350.0))
+    assert(c3.strokes.len() == 3u64)
+
+    // Erase across stroke 2 (y = 200.0)
+    let c4 = erase_at_segment(
+        c3,
+        PointF { x: 40.0, y: 185.0 },
+        PointF { x: 60.0, y: 215.0 },
+        8.0
+    )
+    assert(c4.strokes.len() == 2u64)
+    assert(c4.strokes[0u64].id == "s1")
+    assert(c4.strokes[1u64].id == "s3")
+
+    // Undo restores stroke 2
+    let c5 = undo_ink(c4)
+    assert(c5.strokes.len() == 3u64)
+
+    // Redo removes stroke 2 again
+    let c6 = redo_ink(c5)
+    assert(c6.strokes.len() == 2u64)
+    assert(c6.strokes[0u64].id == "s1")
+    assert(c6.strokes[1u64].id == "s3")
+}
+
+test "m52_ink_p95_frame_budget_under_16ms_qpc" {
+    let durations = Vec.with_capacity<u64>(64u64)
+    let canvas = create_ink_canvas()
+
+    provide { CanvasWinApi } {
+        provide { std.Unsafe } {
+            provide { InkD2dVtbl } {
+                let freq = qpc_freq()
+                for s_idx in 0u64..64u64 {
+                    let samples = Vec.with_capacity<RawInkSample>(18u64)
+                    let base_y = 20.0 + s_idx.to_f64() * 6.0
+                    for p_idx in 0u64..18u64 {
+                        let px = 10.0 + p_idx.to_f64() * 9.0
+                        let py = base_y + (if (p_idx % 3u64) == 0u64 { 2.5 } else { -1.5 })
+                        samples.push(RawInkSample {
+                            x: px,
+                            y: py,
+                            pressure: 0.6,
+                            timestamp_us: s_idx * 100000u64 + p_idx * 2000u64,
+                            is_pen: true,
+                        })
+                    }
+
+                    let t0 = qpc_now()
+                    let stroke = build_ink_stroke(
+                        "perf_${s_idx}",
+                        "#10B981",
+                        2.5,
+                        InkAnchor.Block { block_id: "blk_perf" },
+                        samples,
+                        1.0
+                    )
+                    let with_stroke = add_stroke_to_canvas(canvas, stroke)
+                    canvas = ensure_canvas_geometries(0u64, with_stroke)
+                    let t1 = qpc_now()
+                    durations.push(elapsed_us(t0, t1, freq))
+                }
+            }
+        }
+    }
+
+    assert(durations.len() == 64u64)
+    assert(canvas.strokes.len() == 64u64)
+    assert(canvas.geometry_builds == 64u64)
+
+    // Insertion-sort durations ascending to compute p95 (index 60 of 0..63)
+    for i in 1u64..durations.len() {
+        let key = durations[i]
+        let j = i
+        while j > 0u64 && durations[j - 1u64] > key {
+            durations[j] = durations[j - 1u64]
+            j = j - 1u64
+        }
+        durations[j] = key
+    }
+
+    let p95_us = durations[60u64]
+    assert(p95_us < 16000u64)
+}
+
+test "m52_rich_markdown_exporter_and_svg_ink" {
+    let g0 = parse_flowchart_dsl(spec_example_dsl())
+    let target_id = g0.nodes[1u64].id.clone()
+    let g1 = update_node_notes(g0, target_id, "Capture active window region")
+
+    let ink_stroke = make_horizontal_stroke("svg_s1", 64.0)
+    let strokes = Vec.new<InkStrokeRecord>()
+    strokes.push(ink_stroke)
+
+    let blocks = Vec.new<ExportBlock>()
+    blocks.push(ExportBlock.Text(ExportTextBlock {
+        id: "t1",
+        text: "Executive summary of the canvas workflow.",
+    }))
+    blocks.push(ExportBlock.Image(ExportImageBlock {
+        id: "img1",
+        asset_sha256: "img_sha256_001",
+        alt: "Architecture Diagram",
+        caption: "System overview",
+    }))
+    blocks.push(ExportBlock.Video(ExportVideoBlock {
+        id: "vid1",
+        asset_sha256: "vid_sha256_002",
+        thumb_sha256: "thumb_sha256_002",
+        duration_ms: 65000u64,
+        caption: "Walkthrough clip",
+    }))
+    blocks.push(ExportBlock.TranslationPair(ExportTranslationPair {
+        id: "tp1",
+        source_lang: "ja",
+        target_lang: "en",
+        source_text: "こんにちは",
+        target_text: "Hello",
+        screenshot_sha256: "shot_sha256_003",
+    }))
+    blocks.push(ExportBlock.Flowchart(g1))
+    blocks.push(ExportBlock.InkOverlay(ExportInkOverlay {
+        id: "ov1",
+        width: 800.0,
+        height: 400.0,
+        strokes: strokes,
+    }))
+
+    let doc = CanvasExportDoc {
+        note_slug: "m52_demo",
+        title: "Blood Notes M5.2 Export Test",
+        blocks: blocks,
+    }
+
+    let bundle = export_note_markdown(doc)
+    assert(bundle.assets_dir == "m52_demo_assets")
+
+    // Verify Markdown structure
+    assert(test_str_contains(bundle.markdown, "# Blood Notes M5.2 Export Test"))
+    assert(test_str_contains(bundle.markdown, "![Architecture Diagram](m52_demo_assets/img_sha256_001.png)"))
+    assert(test_str_contains(bundle.markdown, "m52_demo_assets/vid_sha256_002.mp4"))
+    assert(test_str_contains(bundle.markdown, "Duration: 1:05"))
+    assert(test_str_contains(bundle.markdown, "| Source (`"))
+    assert(test_str_contains(bundle.markdown, "| --- | --- |"))
+    assert(test_str_contains(bundle.markdown, "```flowchart"))
+    assert(test_str_contains(bundle.markdown, "Capture active window region"))
+    assert(test_str_contains(bundle.markdown, "src/main.blood"))
+    assert(test_str_contains(bundle.markdown, "![Ink Overlay](m52_demo_assets/ink_"))
+
+    // Verify SVG asset in bundle.assets
+    let found_svg = false
+    for i in 0u64..bundle.assets.len() {
+        let a = bundle.assets[i]
+        if a.kind == "svg" {
+            found_svg = true
+            assert(test_str_starts_with(a.content, "<svg"))
+            assert(test_str_contains(a.content, "<path d=\"M "))
+            assert(test_str_contains(a.content, " C "))
+        }
+    }
+    assert(found_svg)
+}

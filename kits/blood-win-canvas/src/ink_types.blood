@@ -1,0 +1,360 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Ink Canvas Data Model, AABB Bounds & Flowchart/Block Anchoring
+// Pure Blood 0.0.26 — M5.2
+// ============================================================================
+
+pub enum InkAnchor {
+    Flowchart {
+        canvas_id: str,
+        anchor_node_id: str,
+        anchor_offset_x: f64,
+        anchor_offset_y: f64,
+    },
+    Block {
+        block_id: str,
+    },
+}
+
+@derive(Copy)
+pub struct RawInkSample {
+    pub x: f64
+    pub y: f64
+    pub pressure: f64
+    pub timestamp_us: u64
+    pub is_pen: bool
+}
+
+pub struct CubicBezierSegment {
+    pub p0: PointF
+    pub c1: PointF
+    pub c2: PointF
+    pub p3: PointF
+    pub width_start: f64
+    pub width_end: f64
+}
+
+@derive(Copy)
+pub struct Aabb {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub struct InkStrokeRecord {
+    pub id: str
+    pub color_hex: str
+    pub base_width: f64
+    pub anchor: InkAnchor
+    pub raw_points: Vec<RawInkSample>
+    pub simplified_points: Vec<RawInkSample>
+    pub segments: Vec<CubicBezierSegment>
+    pub bounds: Aabb
+    pub cached_d2d_geometry: u64
+    pub geometry_dirty: bool
+}
+
+pub enum InkCommand {
+    AddStroke(InkStrokeRecord),
+    EraseStrokes(Vec<InkStrokeRecord>),
+}
+
+pub struct InkHistory {
+    pub undo_stack: Vec<InkCommand>
+    pub redo_stack: Vec<InkCommand>
+}
+
+pub struct InkCanvas {
+    pub strokes: Vec<InkStrokeRecord>
+    pub history: InkHistory
+    pub geometry_builds: u64
+}
+
+// ---- Private Math Helpers ----
+
+fn ink_types_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn ink_types_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn ink_types_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0u64..16u64 {
+        g = 0.5 * (g + (x / g))
+    }
+    g
+}
+
+fn dist_point_to_rect(r: RectF, x: f64, y: f64) -> f64 {
+    let dx: f64 = if x < r.x {
+        r.x - x
+    } else if x > (r.x + r.w) {
+        x - (r.x + r.w)
+    } else {
+        0.0
+    }
+    let dy: f64 = if y < r.y {
+        r.y - y
+    } else if y > (r.y + r.h) {
+        y - (r.y + r.h)
+    } else {
+        0.0
+    }
+    ink_types_sqrt(dx * dx + dy * dy)
+}
+
+// ---- AABB & Canvas Helpers ----
+
+pub fn empty_aabb() -> Aabb {
+    Aabb {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+    }
+}
+
+pub fn aabb_intersects(a: Aabb, b: Aabb) -> bool {
+    if a.min_x > a.max_x || a.min_y > a.max_y || b.min_x > b.max_x || b.min_y > b.max_y {
+        return false
+    }
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+pub fn compute_stroke_bounds(
+    segments: Vec<CubicBezierSegment>,
+    raw_points: Vec<RawInkSample>,
+    pad: f64
+) -> Aabb {
+    let has_any = false
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+
+    for i in 0u64..segments.len() {
+        let seg = segments[i]
+        let pts = Vec.with_capacity<PointF>(4u64)
+        pts.push(seg.p0)
+        pts.push(seg.c1)
+        pts.push(seg.c2)
+        pts.push(seg.p3)
+        for j in 0u64..pts.len() {
+            let pt = pts[j]
+            if !has_any {
+                min_x = pt.x
+                max_x = pt.x
+                min_y = pt.y
+                max_y = pt.y
+                has_any = true
+            } else {
+                min_x = ink_types_min(min_x, pt.x)
+                max_x = ink_types_max(max_x, pt.x)
+                min_y = ink_types_min(min_y, pt.y)
+                max_y = ink_types_max(max_y, pt.y)
+            }
+        }
+    }
+
+    for i in 0u64..raw_points.len() {
+        let rp = raw_points[i]
+        if !has_any {
+            min_x = rp.x
+            max_x = rp.x
+            min_y = rp.y
+            max_y = rp.y
+            has_any = true
+        } else {
+            min_x = ink_types_min(min_x, rp.x)
+            max_x = ink_types_max(max_x, rp.x)
+            min_y = ink_types_min(min_y, rp.y)
+            max_y = ink_types_max(max_y, rp.y)
+        }
+    }
+
+    if !has_any {
+        return empty_aabb()
+    }
+
+    let p = if pad < 0.0 { 0.0 } else { pad }
+    Aabb {
+        min_x: min_x - p,
+        min_y: min_y - p,
+        max_x: max_x + p,
+        max_y: max_y + p,
+    }
+}
+
+pub fn new_ink_canvas() -> InkCanvas {
+    InkCanvas {
+        strokes: Vec.new<InkStrokeRecord>(),
+        history: InkHistory {
+            undo_stack: Vec.new<InkCommand>(),
+            redo_stack: Vec.new<InkCommand>(),
+        },
+        geometry_builds: 0u64,
+    }
+}
+
+pub fn clone_ink_anchor(a: InkAnchor) -> InkAnchor {
+    match a {
+        InkAnchor.Flowchart { canvas_id, anchor_node_id, anchor_offset_x, anchor_offset_y } => {
+            InkAnchor.Flowchart {
+                canvas_id: canvas_id.clone(),
+                anchor_node_id: anchor_node_id.clone(),
+                anchor_offset_x: anchor_offset_x,
+                anchor_offset_y: anchor_offset_y,
+            }
+        },
+        InkAnchor.Block { block_id } => {
+            InkAnchor.Block {
+                block_id: block_id.clone(),
+            }
+        },
+    }
+}
+
+pub fn clone_bezier_segment(s: CubicBezierSegment) -> CubicBezierSegment {
+    CubicBezierSegment {
+        p0: s.p0,
+        c1: s.c1,
+        c2: s.c2,
+        p3: s.p3,
+        width_start: s.width_start,
+        width_end: s.width_end,
+    }
+}
+
+pub fn clone_ink_stroke(s: InkStrokeRecord) -> InkStrokeRecord {
+    let raw_copy = Vec.with_capacity<RawInkSample>(s.raw_points.len())
+    for i in 0u64..s.raw_points.len() {
+        raw_copy.push(s.raw_points[i])
+    }
+    let simp_copy = Vec.with_capacity<RawInkSample>(s.simplified_points.len())
+    for i in 0u64..s.simplified_points.len() {
+        simp_copy.push(s.simplified_points[i])
+    }
+    let seg_copy = Vec.with_capacity<CubicBezierSegment>(s.segments.len())
+    for i in 0u64..s.segments.len() {
+        seg_copy.push(clone_bezier_segment(s.segments[i]))
+    }
+    InkStrokeRecord {
+        id: s.id.clone(),
+        color_hex: s.color_hex.clone(),
+        base_width: s.base_width,
+        anchor: clone_ink_anchor(s.anchor),
+        raw_points: raw_copy,
+        simplified_points: simp_copy,
+        segments: seg_copy,
+        bounds: s.bounds,
+        cached_d2d_geometry: s.cached_d2d_geometry,
+        geometry_dirty: s.geometry_dirty,
+    }
+}
+
+// ---- Flowchart & Block Anchoring ----
+
+pub fn find_nearest_node_within_halo(
+    layout: FlowchartLayout,
+    x: f64,
+    y: f64,
+    halo_dip: f64
+) -> str {
+    let max_halo = if halo_dip < 0.0 { 0.0 } else { halo_dip }
+    let best_id: str = ""
+    let best_dist: f64 = max_halo + 1.0
+    for i in 0u64..layout.nodes.len() {
+        let nd = layout.nodes[i]
+        let d = dist_point_to_rect(nd.rect, x, y)
+        if d <= max_halo && d < best_dist {
+            best_dist = d
+            best_id = nd.id.clone()
+        }
+    }
+    best_id
+}
+
+pub fn anchor_flowchart_stroke(
+    layout: FlowchartLayout,
+    canvas_id: str,
+    start_x: f64,
+    start_y: f64,
+    halo_dip: f64
+) -> InkAnchor {
+    let node_id = find_nearest_node_within_halo(layout, start_x, start_y, halo_dip)
+    if node_id.len() > 0u64 {
+        for i in 0u64..layout.nodes.len() {
+            let nd = layout.nodes[i]
+            if nd.id == node_id {
+                return InkAnchor.Flowchart {
+                    canvas_id: canvas_id.clone(),
+                    anchor_node_id: node_id,
+                    anchor_offset_x: start_x - nd.rect.x,
+                    anchor_offset_y: start_y - nd.rect.y,
+                }
+            }
+        }
+    }
+    InkAnchor.Flowchart {
+        canvas_id: canvas_id.clone(),
+        anchor_node_id: "",
+        anchor_offset_x: start_x,
+        anchor_offset_y: start_y,
+    }
+}
+
+pub fn resolve_stroke_point_on_flowchart(
+    layout: FlowchartLayout,
+    anchor: InkAnchor,
+    local_pt: PointF,
+    scroll_x: f64,
+    scroll_y: f64
+) -> PointF {
+    match anchor {
+        InkAnchor.Flowchart { canvas_id, anchor_node_id, anchor_offset_x, anchor_offset_y } => {
+            let _ = canvas_id
+            if anchor_node_id.len() > 0u64 {
+                for i in 0u64..layout.nodes.len() {
+                    let nd = layout.nodes[i]
+                    if nd.id == anchor_node_id {
+                        return PointF {
+                            x: nd.rect.x + anchor_offset_x + local_pt.x - scroll_x,
+                            y: nd.rect.y + anchor_offset_y + local_pt.y - scroll_y,
+                        }
+                    }
+                }
+            }
+            PointF {
+                x: anchor_offset_x + local_pt.x - scroll_x,
+                y: anchor_offset_y + local_pt.y - scroll_y,
+            }
+        },
+        InkAnchor.Block { block_id } => {
+            let _ = block_id
+            PointF {
+                x: local_pt.x - scroll_x,
+                y: local_pt.y - scroll_y,
+            }
+        },
+    }
+}
+
+pub fn resolve_stroke_point_on_block(
+    block_rect: RectF,
+    local_pt: PointF,
+    scroll_x: f64,
+    scroll_y: f64
+) -> PointF {
+    PointF {
+        x: block_rect.x + local_pt.x - scroll_x,
+        y: block_rect.y + local_pt.y - scroll_y,
+    }
+}

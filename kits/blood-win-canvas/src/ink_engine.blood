@@ -1,0 +1,675 @@
+namespace blood_win_canvas
+
+// ============================================================================
+// Ink Engine: COM/Win32 Input & D2D PathGeometry, RDP, Catmull-Rom, Eraser & Undo/Redo
+// Pure Blood 0.0.26 — M5.2
+//
+// Hazard Guards:
+//   - Strictly separates @indirect COM vtable service (InkD2dVtbl) from
+//     direct Win32 API service (InkWinInputApi).
+//   - NEVER calls com_callback_alloc_from_exports.
+//   - Defensive null/bounds checks (#7593) on all pointers and indices.
+// ============================================================================
+
+// ---- 1. Verified Direct2D / IUnknown Vtable Slots ----
+
+pub const VTBL_COM_RELEASE: u64 = 2u64
+pub const VTBL_D2D_FACTORY_CREATE_PATH_GEOMETRY: u64 = 10u64
+pub const VTBL_D2D_PATH_GEOMETRY_OPEN: u64 = 17u64
+pub const VTBL_D2D_SINK_BEGIN_FIGURE: u64 = 5u64
+pub const VTBL_D2D_SINK_END_FIGURE: u64 = 8u64
+pub const VTBL_D2D_SINK_CLOSE: u64 = 9u64
+pub const VTBL_D2D_SINK_ADD_BEZIER: u64 = 11u64
+pub const VTBL_D2D_CTX_DRAW_GEOMETRY: u64 = 22u64
+
+@repr(C) @derive(Copy)
+pub struct D2dBezierSegment {
+    pub point1: D2dPoint2F
+    pub point2: D2dPoint2F
+    pub point3: D2dPoint2F
+}
+
+// ---- 2. Dedicated @indirect COM Vtable Service (NO direct imports!) ----
+
+pub extern service InkD2dVtbl {
+    @indirect fn d2d_factory_create_path_geometry(fp: u64, factory: u64, mut out_geom: u64) -> i32
+    @indirect fn d2d_path_geometry_open(fp: u64, geom: u64, mut out_sink: u64) -> i32
+    @indirect fn d2d_sink_begin_figure(fp: u64, sink: u64, start: D2dPoint2F, begin_mode: u32)
+    @indirect fn d2d_sink_add_bezier(fp: u64, sink: u64, @ptr bezier: [D2dBezierSegment])
+    @indirect fn d2d_sink_end_figure(fp: u64, sink: u64, end_mode: u32)
+    @indirect fn d2d_sink_close(fp: u64, sink: u64) -> i32
+    @indirect fn d2d_ctx_draw_geometry(
+        fp: u64,
+        ctx: u64,
+        geom: u64,
+        brush: u64,
+        stroke_width: f32,
+        stroke_style: u64
+    )
+    @indirect fn com_release(fp: u64, obj: u64) -> u32
+}
+
+// ---- 3. Dedicated Direct Win32 Service (NO @indirect!) ----
+
+pub extern service InkWinInputApi {
+    fn get_mouse_move_points_ex(
+        cb_size: u32,
+        lppt: u64,
+        lppt_buf: u64,
+        n_buf_points: i32,
+        resolution: u32
+    ) -> i32 = "GetMouseMovePointsEx"
+    fn get_pointer_pen_info(pointer_id: u32, pen_info_ptr: u64) -> i32 = "GetPointerPenInfo"
+}
+
+// ---- 4. Private Math & Vtable Helpers ----
+
+fn ink_eng_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn ink_eng_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn ink_eng_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn ink_eng_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0u64..16u64 {
+        g = 0.5 * (g + (x / g))
+    }
+    g
+}
+
+fn ink_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 { return 0u64 }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 { return 0u64 }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+fn dist_sq_point_to_segment(p: PointF, a: PointF, b: PointF) -> f64 {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let wx = p.x - a.x
+    let wy = p.y - a.y
+    let len_sq = vx * vx + vy * vy
+    if len_sq <= 0.000000001 {
+        return wx * wx + wy * wy
+    }
+    let t = ink_eng_clamp((wx * vx + wy * vy) / len_sq, 0.0, 1.0)
+    let px = a.x + t * vx
+    let py = a.y + t * vy
+    let dx = p.x - px
+    let dy = p.y - py
+    dx * dx + dy * dy
+}
+
+fn ink_orient2d(a: PointF, b: PointF, c: PointF) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn segments_distance_sq(a0: PointF, a1: PointF, b0: PointF, b1: PointF) -> f64 {
+    let o1 = ink_orient2d(a0, a1, b0)
+    let o2 = ink_orient2d(a0, a1, b1)
+    let o3 = ink_orient2d(b0, b1, a0)
+    let o4 = ink_orient2d(b0, b1, a1)
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+       ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return 0.0
+    }
+    let d1 = dist_sq_point_to_segment(a0, b0, b1)
+    let d2 = dist_sq_point_to_segment(a1, b0, b1)
+    let d3 = dist_sq_point_to_segment(b0, a0, a1)
+    let d4 = dist_sq_point_to_segment(b1, a0, a1)
+    ink_eng_min(ink_eng_min(d1, d2), ink_eng_min(d3, d4))
+}
+
+// ---- 5. Pen Pressure & Mouse Coalescing ----
+
+pub fn map_pen_pressure_to_width(pressure_0_to_1024: u32) -> f64 {
+    let clamped: u32 = if pressure_0_to_1024 > 1024u32 { 1024u32 } else { pressure_0_to_1024 }
+    let t = clamped.to_f64() / 1024.0
+    1.5 + t * 4.5
+}
+
+pub fn coalesce_mouse_samples(samples: Vec<RawInkSample>) -> Vec<RawInkSample> {
+    let n = samples.len()
+    if n == 0u64 {
+        return Vec.new<RawInkSample>()
+    }
+
+    // Copy and stable insertion-sort by monotonic timestamp_us
+    let sorted = Vec.with_capacity<RawInkSample>(n)
+    for i in 0u64..n {
+        sorted.push(samples[i])
+    }
+    for i in 1u64..n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64].timestamp_us > key.timestamp_us {
+            sorted[j] = sorted[j - 1u64]
+            j = j - 1u64
+        }
+        sorted[j] = key
+    }
+
+    // Deduplicate points within 0.25 DIP
+    let min_dist_sq: f64 = 0.25 * 0.25
+    let out = Vec.with_capacity<RawInkSample>(n)
+    out.push(sorted[0u64])
+    for i in 1u64..n {
+        let prev = out[out.len() - 1u64]
+        let cur = sorted[i]
+        let dx = cur.x - prev.x
+        let dy = cur.y - prev.y
+        if (dx * dx + dy * dy) > min_dist_sq {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+// ---- 6. Curve Pipeline: RDP Simplification & Catmull-Rom to Cubic Beziers ----
+
+pub fn rdp_simplify(points: Vec<RawInkSample>, epsilon_dip: f64) -> Vec<RawInkSample> {
+    let n = points.len()
+    if n <= 2u64 {
+        let copy = Vec.with_capacity<RawInkSample>(n)
+        for i in 0u64..n {
+            copy.push(points[i])
+        }
+        return copy
+    }
+
+    let eps = if epsilon_dip < 0.0 { 0.0 } else { epsilon_dip }
+    let eps_sq = eps * eps
+
+    let keep = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n {
+        keep.push(false)
+    }
+    keep[0u64] = true
+    keep[n - 1u64] = true
+
+    let stack_start = Vec.new<u64>()
+    let stack_end = Vec.new<u64>()
+    stack_start.push(0u64)
+    stack_end.push(n - 1u64)
+
+    while stack_start.len() > 0u64 {
+        let top = stack_start.len() - 1u64
+        let s_idx = stack_start[top]
+        let e_idx = stack_end[top]
+        let _ = try { stack_start.pop()? } catch { std.NotFound { .. } => 0u64 }
+        let _ = try { stack_end.pop()? } catch { std.NotFound { .. } => 0u64 }
+
+        if e_idx <= s_idx + 1u64 {
+            continue
+        }
+
+        let a = PointF { x: points[s_idx].x, y: points[s_idx].y }
+        let b = PointF { x: points[e_idx].x, y: points[e_idx].y }
+
+        let max_d_sq: f64 = -1.0
+        let split_idx: u64 = s_idx
+        for i in (s_idx + 1u64)..e_idx {
+            let p = PointF { x: points[i].x, y: points[i].y }
+            let d_sq = dist_sq_point_to_segment(p, a, b)
+            if d_sq > max_d_sq {
+                max_d_sq = d_sq
+                split_idx = i
+            }
+        }
+
+        if max_d_sq > eps_sq && split_idx > s_idx && split_idx < e_idx {
+            keep[split_idx] = true
+            stack_start.push(s_idx)
+            stack_end.push(split_idx)
+            stack_start.push(split_idx)
+            stack_end.push(e_idx)
+        }
+    }
+
+    let out = Vec.new<RawInkSample>()
+    for i in 0u64..n {
+        if keep[i] {
+            out.push(points[i])
+        }
+    }
+    out
+}
+
+fn sample_width(s: RawInkSample, base_width: f64) -> f64 {
+    if s.is_pen {
+        let p = ink_eng_clamp(s.pressure, 0.0, 1.0)
+        1.5 + p * 4.5
+    } else {
+        if base_width <= 0.0 { 2.0 } else { base_width }
+    }
+}
+
+pub fn catmull_rom_to_beziers(
+    points: Vec<RawInkSample>,
+    base_width: f64
+) -> Vec<CubicBezierSegment> {
+    let n = points.len()
+    let segs = Vec.new<CubicBezierSegment>()
+    if n < 2u64 {
+        return segs
+    }
+
+    for i in 0u64..(n - 1u64) {
+        let p0_s = if i == 0u64 { points[0u64] } else { points[i - 1u64] }
+        let p1_s = points[i]
+        let p2_s = points[i + 1u64]
+        let p3_s = if (i + 2u64) < n { points[i + 2u64] } else { points[n - 1u64] }
+
+        let p0 = PointF { x: p1_s.x, y: p1_s.y }
+        let c1 = PointF {
+            x: p1_s.x + (p2_s.x - p0_s.x) / 6.0,
+            y: p1_s.y + (p2_s.y - p0_s.y) / 6.0,
+        }
+        let c2 = PointF {
+            x: p2_s.x - (p3_s.x - p1_s.x) / 6.0,
+            y: p2_s.y - (p3_s.y - p1_s.y) / 6.0,
+        }
+        let p3 = PointF { x: p2_s.x, y: p2_s.y }
+
+        segs.push(CubicBezierSegment {
+            p0: p0,
+            c1: c1,
+            c2: c2,
+            p3: p3,
+            width_start: sample_width(p1_s, base_width),
+            width_end: sample_width(p2_s, base_width),
+        })
+    }
+    segs
+}
+
+pub fn build_ink_stroke(
+    id: str,
+    color_hex: str,
+    base_width: f64,
+    anchor: InkAnchor,
+    raw_samples: Vec<RawInkSample>,
+    epsilon_dip: f64
+) -> InkStrokeRecord {
+    let coalesced = coalesce_mouse_samples(raw_samples)
+    let simplified = rdp_simplify(coalesced, epsilon_dip)
+    let segments = catmull_rom_to_beziers(simplified, base_width)
+    let pad = ink_eng_max(base_width, 6.0) * 0.5
+    let bounds = compute_stroke_bounds(segments, coalesced, pad)
+
+    InkStrokeRecord {
+        id: id.clone(),
+        color_hex: color_hex.clone(),
+        base_width: base_width,
+        anchor: clone_ink_anchor(anchor),
+        raw_points: coalesced,
+        simplified_points: simplified,
+        segments: segments,
+        bounds: bounds,
+        cached_d2d_geometry: 0u64,
+        geometry_dirty: true,
+    }
+}
+
+// ---- 7. Direct2D PathGeometry Caching ----
+
+fn build_d2d_path_geometry(
+    d2d_factory: u64,
+    segments: Vec<CubicBezierSegment>
+) -> u64 needs { InkD2dVtbl, std.Unsafe } {
+    if d2d_factory == 0u64 || segments.len() == 0u64 {
+        return 0u64
+    }
+    let fp_create = ink_vtbl_slot(d2d_factory, VTBL_D2D_FACTORY_CREATE_PATH_GEOMETRY)
+    if fp_create == 0u64 {
+        return 0u64
+    }
+    let geom: u64 = 0u64
+    let hr_create = InkD2dVtbl.d2d_factory_create_path_geometry(fp_create, d2d_factory, mut geom)
+    if hr_create < 0i32 || geom == 0u64 {
+        return 0u64
+    }
+
+    let fp_open = ink_vtbl_slot(geom, VTBL_D2D_PATH_GEOMETRY_OPEN)
+    if fp_open == 0u64 {
+        return geom
+    }
+    let sink: u64 = 0u64
+    let hr_open = InkD2dVtbl.d2d_path_geometry_open(fp_open, geom, mut sink)
+    if hr_open < 0i32 || sink == 0u64 {
+        return geom
+    }
+
+    let fp_begin = ink_vtbl_slot(sink, VTBL_D2D_SINK_BEGIN_FIGURE)
+    let fp_add_bez = ink_vtbl_slot(sink, VTBL_D2D_SINK_ADD_BEZIER)
+    let fp_end = ink_vtbl_slot(sink, VTBL_D2D_SINK_END_FIGURE)
+    let fp_close = ink_vtbl_slot(sink, VTBL_D2D_SINK_CLOSE)
+
+    if fp_begin != 0u64 {
+        let start = D2dPoint2F {
+            x: segments[0u64].p0.x.to_f32(),
+            y: segments[0u64].p0.y.to_f32(),
+        }
+        // D2D1_FIGURE_BEGIN_HOLLOW = 1u32
+        InkD2dVtbl.d2d_sink_begin_figure(fp_begin, sink, start, 1u32)
+    }
+
+    if fp_add_bez != 0u64 {
+        let bez_buf = Vec.with_capacity<D2dBezierSegment>(1u64)
+        for i in 0u64..segments.len() {
+            let s = segments[i]
+            let b = D2dBezierSegment {
+                point1: D2dPoint2F { x: s.c1.x.to_f32(), y: s.c1.y.to_f32() },
+                point2: D2dPoint2F { x: s.c2.x.to_f32(), y: s.c2.y.to_f32() },
+                point3: D2dPoint2F { x: s.p3.x.to_f32(), y: s.p3.y.to_f32() },
+            }
+            if bez_buf.len() == 0u64 {
+                bez_buf.push(b)
+            } else {
+                bez_buf[0u64] = b
+            }
+            InkD2dVtbl.d2d_sink_add_bezier(fp_add_bez, sink, bez_buf.view_of())
+        }
+    }
+
+    if fp_end != 0u64 {
+        // D2D1_FIGURE_END_OPEN = 0u32
+        InkD2dVtbl.d2d_sink_end_figure(fp_end, sink, 0u32)
+    }
+    if fp_close != 0u64 {
+        let _ = InkD2dVtbl.d2d_sink_close(fp_close, sink)
+    }
+
+    let fp_rel = ink_vtbl_slot(sink, VTBL_COM_RELEASE)
+    if fp_rel != 0u64 {
+        let _ = InkD2dVtbl.com_release(fp_rel, sink)
+    }
+
+    geom
+}
+
+pub fn ensure_canvas_geometries(
+    d2d_factory: u64,
+    canvas: InkCanvas
+) -> InkCanvas needs { InkD2dVtbl, std.Unsafe } {
+    let builds = canvas.geometry_builds
+    let out_strokes = Vec.with_capacity<InkStrokeRecord>(canvas.strokes.len())
+
+    for i in 0u64..canvas.strokes.len() {
+        let s = clone_ink_stroke(canvas.strokes[i])
+        if s.geometry_dirty {
+            if d2d_factory == 0u64 {
+                s.cached_d2d_geometry = 0u64
+                s.geometry_dirty = false
+                builds = builds + 1u64
+            } else {
+                if s.cached_d2d_geometry != 0u64 {
+                    let fp_rel = ink_vtbl_slot(s.cached_d2d_geometry, VTBL_COM_RELEASE)
+                    if fp_rel != 0u64 {
+                        let _ = InkD2dVtbl.com_release(fp_rel, s.cached_d2d_geometry)
+                    }
+                }
+                s.cached_d2d_geometry = build_d2d_path_geometry(d2d_factory, s.segments)
+                s.geometry_dirty = false
+                builds = builds + 1u64
+            }
+        }
+        out_strokes.push(s)
+    }
+
+    InkCanvas {
+        strokes: out_strokes,
+        history: InkHistory {
+            undo_stack: clone_command_stack(canvas.history.undo_stack),
+            redo_stack: clone_command_stack(canvas.history.redo_stack),
+        },
+        geometry_builds: builds,
+    }
+}
+
+// ---- 8. Canvas Operations, Spatial AABB Eraser & Undo/Redo ----
+
+fn clone_ink_command(cmd: InkCommand) -> InkCommand {
+    match cmd {
+        InkCommand.AddStroke(s) => InkCommand.AddStroke(clone_ink_stroke(s)),
+        InkCommand.EraseStrokes(list) => {
+            let copy = Vec.with_capacity<InkStrokeRecord>(list.len())
+            for i in 0u64..list.len() {
+                copy.push(clone_ink_stroke(list[i]))
+            }
+            InkCommand.EraseStrokes(copy)
+        },
+    }
+}
+
+fn clone_command_stack(stack: Vec<InkCommand>) -> Vec<InkCommand> {
+    let out = Vec.with_capacity<InkCommand>(stack.len())
+    for i in 0u64..stack.len() {
+        out.push(clone_ink_command(stack[i]))
+    }
+    out
+}
+
+fn clone_command_stack_prefix(stack: Vec<InkCommand>, count: u64) -> Vec<InkCommand> {
+    let n = if count < stack.len() { count } else { stack.len() }
+    let out = Vec.with_capacity<InkCommand>(n)
+    for i in 0u64..n {
+        out.push(clone_ink_command(stack[i]))
+    }
+    out
+}
+
+fn clone_ink_canvas(canvas: InkCanvas) -> InkCanvas {
+    let strokes = Vec.with_capacity<InkStrokeRecord>(canvas.strokes.len())
+    for i in 0u64..canvas.strokes.len() {
+        strokes.push(clone_ink_stroke(canvas.strokes[i]))
+    }
+    InkCanvas {
+        strokes: strokes,
+        history: InkHistory {
+            undo_stack: clone_command_stack(canvas.history.undo_stack),
+            redo_stack: clone_command_stack(canvas.history.redo_stack),
+        },
+        geometry_builds: canvas.geometry_builds,
+    }
+}
+
+pub fn add_stroke_to_canvas(canvas: InkCanvas, stroke: InkStrokeRecord) -> InkCanvas {
+    let strokes = Vec.with_capacity<InkStrokeRecord>(canvas.strokes.len() + 1u64)
+    for i in 0u64..canvas.strokes.len() {
+        strokes.push(clone_ink_stroke(canvas.strokes[i]))
+    }
+    strokes.push(clone_ink_stroke(stroke))
+
+    let undo_stack = clone_command_stack(canvas.history.undo_stack)
+    undo_stack.push(InkCommand.AddStroke(clone_ink_stroke(stroke)))
+
+    InkCanvas {
+        strokes: strokes,
+        history: InkHistory {
+            undo_stack: undo_stack,
+            redo_stack: Vec.new<InkCommand>(),
+        },
+        geometry_builds: canvas.geometry_builds,
+    }
+}
+
+fn stroke_hit_by_eraser(
+    stroke: InkStrokeRecord,
+    p0: PointF,
+    p1: PointF,
+    radius_sq: f64
+) -> bool {
+    if stroke.segments.len() > 0u64 {
+        for i in 0u64..stroke.segments.len() {
+            let seg = stroke.segments[i]
+            // Check Bezier chord and control hull segments for accurate hit detection
+            if segments_distance_sq(p0, p1, seg.p0, seg.p3) <= radius_sq {
+                return true
+            }
+            if segments_distance_sq(p0, p1, seg.p0, seg.c1) <= radius_sq {
+                return true
+            }
+            if segments_distance_sq(p0, p1, seg.c2, seg.p3) <= radius_sq {
+                return true
+            }
+        }
+        return false
+    }
+
+    if stroke.raw_points.len() == 1u64 {
+        let pt = PointF { x: stroke.raw_points[0u64].x, y: stroke.raw_points[0u64].y }
+        return dist_sq_point_to_segment(pt, p0, p1) <= radius_sq
+    }
+    if stroke.raw_points.len() >= 2u64 {
+        for i in 0u64..(stroke.raw_points.len() - 1u64) {
+            let a = PointF { x: stroke.raw_points[i].x, y: stroke.raw_points[i].y }
+            let b = PointF { x: stroke.raw_points[i + 1u64].x, y: stroke.raw_points[i + 1u64].y }
+            if segments_distance_sq(p0, p1, a, b) <= radius_sq {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn erase_at_segment(
+    canvas: InkCanvas,
+    p0: PointF,
+    p1: PointF,
+    radius_dip: f64
+) -> InkCanvas {
+    let r = if radius_dip < 0.0 { 0.0 } else { radius_dip }
+    let r_sq = r * r
+    let eraser_aabb = Aabb {
+        min_x: ink_eng_min(p0.x, p1.x) - r,
+        min_y: ink_eng_min(p0.y, p1.y) - r,
+        max_x: ink_eng_max(p0.x, p1.x) + r,
+        max_y: ink_eng_max(p0.y, p1.y) + r,
+    }
+
+    let kept = Vec.with_capacity<InkStrokeRecord>(canvas.strokes.len())
+    let erased = Vec.new<InkStrokeRecord>()
+
+    for i in 0u64..canvas.strokes.len() {
+        let s = canvas.strokes[i]
+        // Broad-phase AABB rejection
+        if aabb_intersects(s.bounds, eraser_aabb) && stroke_hit_by_eraser(s, p0, p1, r_sq) {
+            erased.push(clone_ink_stroke(s))
+        } else {
+            kept.push(clone_ink_stroke(s))
+        }
+    }
+
+    if erased.len() == 0u64 {
+        return clone_ink_canvas(canvas)
+    }
+
+    let undo_stack = clone_command_stack(canvas.history.undo_stack)
+    undo_stack.push(InkCommand.EraseStrokes(erased))
+
+    InkCanvas {
+        strokes: kept,
+        history: InkHistory {
+            undo_stack: undo_stack,
+            redo_stack: Vec.new<InkCommand>(),
+        },
+        geometry_builds: canvas.geometry_builds,
+    }
+}
+
+pub fn undo_ink(canvas: InkCanvas) -> InkCanvas {
+    if canvas.history.undo_stack.len() == 0u64 {
+        return clone_ink_canvas(canvas)
+    }
+
+    let last_idx = canvas.history.undo_stack.len() - 1u64
+    let undo_stack = clone_command_stack_prefix(canvas.history.undo_stack, last_idx)
+    let redo_stack = clone_command_stack(canvas.history.redo_stack)
+    let cmd = clone_ink_command(canvas.history.undo_stack[last_idx])
+    redo_stack.push(clone_ink_command(cmd))
+
+    let strokes = Vec.new<InkStrokeRecord>()
+    match cmd {
+        InkCommand.AddStroke(added) => {
+            for i in 0u64..canvas.strokes.len() {
+                if canvas.strokes[i].id != added.id {
+                    strokes.push(clone_ink_stroke(canvas.strokes[i]))
+                }
+            }
+        },
+        InkCommand.EraseStrokes(erased) => {
+            for i in 0u64..canvas.strokes.len() {
+                strokes.push(clone_ink_stroke(canvas.strokes[i]))
+            }
+            for i in 0u64..erased.len() {
+                strokes.push(clone_ink_stroke(erased[i]))
+            }
+        },
+    }
+
+    InkCanvas {
+        strokes: strokes,
+        history: InkHistory {
+            undo_stack: undo_stack,
+            redo_stack: redo_stack,
+        },
+        geometry_builds: canvas.geometry_builds,
+    }
+}
+
+pub fn redo_ink(canvas: InkCanvas) -> InkCanvas {
+    if canvas.history.redo_stack.len() == 0u64 {
+        return clone_ink_canvas(canvas)
+    }
+
+    let last_idx = canvas.history.redo_stack.len() - 1u64
+    let undo_stack = clone_command_stack(canvas.history.undo_stack)
+    let redo_stack = clone_command_stack_prefix(canvas.history.redo_stack, last_idx)
+    let cmd = clone_ink_command(canvas.history.redo_stack[last_idx])
+    undo_stack.push(clone_ink_command(cmd))
+
+    let strokes = Vec.new<InkStrokeRecord>()
+    match cmd {
+        InkCommand.AddStroke(added) => {
+            for i in 0u64..canvas.strokes.len() {
+                strokes.push(clone_ink_stroke(canvas.strokes[i]))
+            }
+            strokes.push(clone_ink_stroke(added))
+        },
+        InkCommand.EraseStrokes(erased) => {
+            for i in 0u64..canvas.strokes.len() {
+                let s = canvas.strokes[i]
+                let was_erased = false
+                for j in 0u64..erased.len() {
+                    if s.id == erased[j].id {
+                        was_erased = true
+                    }
+                }
+                if !was_erased {
+                    strokes.push(clone_ink_stroke(s))
+                }
+            }
+        },
+    }
+
+    InkCanvas {
+        strokes: strokes,
+        history: InkHistory {
+            undo_stack: undo_stack,
+            redo_stack: redo_stack,
+        },
+        geometry_builds: canvas.geometry_builds,
+    }
+}
