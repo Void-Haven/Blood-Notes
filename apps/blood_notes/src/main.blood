@@ -119,6 +119,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     blood_win_media.PlayerWinApi,
                     blood_win_media.CaptureComVtbl,
                     blood_win_media.CaptureWinApi,
+                    blood_win_webview.Wv2WinApi,
+                    blood_win_webview.Wv2ComVtbl,
+                    blood_win_webview.Wv2Sym,
+                    blood_win_webview.YtWinHttp,
+                    blood_win_webview.YtSym,
                 } {
                     run_render_dogfood_proof(out_dir)
                 }
@@ -155,6 +160,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             blood_win_media.PlayerWinApi,
             blood_win_media.CaptureComVtbl,
             blood_win_media.CaptureWinApi,
+            blood_win_webview.Wv2WinApi,
+            blood_win_webview.Wv2ComVtbl,
+            blood_win_webview.Wv2Sym,
+            blood_win_webview.YtWinHttp,
+            blood_win_webview.YtSym,
         } {
             // Zero-console GUI launch: detach console when not running CLI flags.
             let _ = BnWin32Ui.FreeConsole()

@@ -65,7 +65,7 @@ test "uninstall entry formatting" {
     )
     assert(entry.key_name == "BloodNotes")
     assert(entry.display_name == "Blood Notes")
-    assert(entry.display_version == "26.00.4")
+    assert(entry.display_version == "27.01.0")
     assert(entry.publisher == "Void-Haven")
     assert(entry.install_location == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes")
     assert(entry.display_icon == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes.ico")

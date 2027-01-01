@@ -13,7 +13,12 @@ pub fn action_clipboard_copy(hwnd: u64, mut ui: RuntimeUiState) needs { blood_wi
     }
 }
 
-pub fn action_clipboard_paste(hwnd: u64, mut ui: RuntimeUiState) needs { blood_win_text.GfxWinApi, std.Unsafe } {
+pub fn action_clipboard_paste(hwnd: u64, mut ui: RuntimeUiState) needs {
+    blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    std.Unsafe
+} {
     let out = Vec.new<u8>()
     if blood_win_text.clipboard_get_text_utf8(hwnd, mut out) {
         let pasted_res: Result<str, str> = try {
@@ -24,6 +29,12 @@ pub fn action_clipboard_paste(hwnd: u64, mut ui: RuntimeUiState) needs { blood_w
         match pasted_res {
             .Ok(pasted) => {
                 if pasted != "" {
+                    // Auto-embed standalone YouTube URLs on canvas tabs when not searching
+                    if ui_active_tab_is_canvas(ui) && !ui.find_focused && !ui.replace_focused {
+                        if ui_embed_youtube_url(hwnd, mut ui, pasted.clone()) {
+                            return
+                        }
+                    }
                     ui_insert_text(mut ui, pasted)
                     ui.app.status_message = "Pasted ${out.len()} bytes"
                 }
@@ -31,6 +42,31 @@ pub fn action_clipboard_paste(hwnd: u64, mut ui: RuntimeUiState) needs { blood_w
             .Err(e) => ui_show_toast(mut ui, "Paste Failed", e)
         }
     }
+}
+
+pub fn action_embed_youtube_from_clipboard(hwnd: u64, mut ui: RuntimeUiState) needs {
+    blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+    std.Unsafe
+} {
+    let out = Vec.new<u8>()
+    if blood_win_text.clipboard_get_text_utf8(hwnd, mut out) {
+        let pasted_res: Result<str, str> = try {
+            .Ok(std.text.from_utf8_slice(out.view_of())?)
+        } catch {
+            std.Malformed { .. } => .Err("invalid UTF-8 on clipboard")
+        }
+        match pasted_res {
+            .Ok(pasted) => {
+                if ui_embed_youtube_url(hwnd, mut ui, pasted) {
+                    return
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    ui_show_toast(mut ui, "Copy a YouTube link first", "Paste any youtube.com or youtu.be URL with Ctrl+V or Ctrl+Shift+Y")
 }
 
 // ---- Unified Action Dispatcher (Toolbar Buttons + Hotkeys + Shortcuts) ----
@@ -96,6 +132,7 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
+    blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
     blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
@@ -103,6 +140,10 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
 } {
     ui.app.shell.last_action_id = action_id
 
+    if action_id == ACTION_EMBED_YOUTUBE {
+        action_embed_youtube_from_clipboard(hwnd, mut ui)
+        return
+    }
     if action_id == ACTION_SCREENSHOT {
         action_capture_screenshot(hwnd, mut ui)
         return

@@ -600,3 +600,40 @@ test "voice_command_debounce_and_snip_reentrancy_guard" {
     }
     assert(ui.canvas_board.cards.len() == cards_before)
 }
+
+test "ui_embed_youtube_url inserts 560x348 card and rejects invalid urls" {
+    let ui = runtime_ui_state_new()
+    let before = ui.canvas_board.cards.len()
+    let ok = provide { std.Unsafe } {
+        provide {
+            blood_win_webview.YtWinHttp,
+            blood_win_webview.YtSym,
+            blood_win_storage.WinStorageIo,
+            blood_win_storage.WinBCrypt,
+        } {
+            ui_embed_youtube_url(0u64, mut ui, "https://youtu.be/dQw4w9WgXcQ?t=42")
+        }
+    }
+    assert(ok)
+    assert(ui.canvas_board.cards.len() == before + 1u64)
+    let card = ui.canvas_board.cards[before]
+    assert(vitae_doc.canvas_card_is_youtube(card))
+    assert(card.youtube_id == "dQw4w9WgXcQ")
+    assert(card.youtube_start_sec == 42u64)
+    assert(card.w == YT_CARD_DEFAULT_W)
+    assert(card.h == YT_CARD_DEFAULT_H)
+
+    // Invalid URL does NOT insert a card
+    let bad = provide { std.Unsafe } {
+        provide {
+            blood_win_webview.YtWinHttp,
+            blood_win_webview.YtSym,
+            blood_win_storage.WinStorageIo,
+            blood_win_storage.WinBCrypt,
+        } {
+            ui_embed_youtube_url(0u64, mut ui, "https://example.com/not-youtube")
+        }
+    }
+    assert(!bad)
+    assert(ui.canvas_board.cards.len() == before + 1u64)
+}
