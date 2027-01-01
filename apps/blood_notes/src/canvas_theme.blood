@@ -1,0 +1,43 @@
+namespace blood_notes
+
+/// M5 Canvas / Theme / Ink / Unified Search bridge (`blood_win_canvas` + `blood_win_text`).
+pub struct CanvasThemeController {
+    pub ink_mode: bool
+    pub eraser_active: bool
+    pub flowchart_dsl_open: bool
+    pub palette: blood_win_canvas.CanvasThemePalette
+}
+
+pub fn canvas_theme_controller_new(theme: vitae_doc.ThemeMode) -> CanvasThemeController {
+    let mode = match theme {
+        .Night => blood_win_canvas.CanvasThemeMode.Night
+        .Day => blood_win_canvas.CanvasThemeMode.Day
+    }
+    CanvasThemeController {
+        ink_mode: false,
+        eraser_active: false,
+        flowchart_dsl_open: false,
+        palette: blood_win_canvas.canvas_theme_for(mode),
+    }
+}
+
+pub fn canvas_sync_theme(mut ctrl: CanvasThemeController, theme: vitae_doc.ThemeMode) {
+    let mode = match theme {
+        .Night => blood_win_canvas.CanvasThemeMode.Night
+        .Day => blood_win_canvas.CanvasThemeMode.Day
+    }
+    ctrl.palette = blood_win_canvas.canvas_theme_for(mode)
+}
+
+pub fn canvas_toggle_ink(mut ctrl: CanvasThemeController) -> bool {
+    ctrl.ink_mode = !ctrl.ink_mode
+    if !ctrl.ink_mode {
+        ctrl.eraser_active = false
+    }
+    ctrl.ink_mode
+}
+
+pub fn canvas_toggle_flowchart_dsl(mut ctrl: CanvasThemeController) -> bool {
+    ctrl.flowchart_dsl_open = !ctrl.flowchart_dsl_open
+    ctrl.flowchart_dsl_open
+}

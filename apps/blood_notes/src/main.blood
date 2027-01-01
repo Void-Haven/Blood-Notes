@@ -21,6 +21,15 @@ pub fn main() -> u8 needs { std.sys.Env } {
         }
         return rc.to_u8()
     }
+    // CLI fast-path: pure-Blood Desktop shortcut installer (IShellLinkW, zero PowerShell/VBS).
+    if cli_has_install_shortcut(args.view_of()) {
+        let rc = provide { std.Unsafe } {
+            provide { blood_win_storage.WinStorageIo, blood_win_installer_kit.WinInstallerApi } {
+                install_desktop_shortcut()
+            }
+        }
+        return rc.to_u8()
+    }
 
     provide { BnWin32Ui, BnWndProcSym } {
         // Single-instance named mutex check (activate existing window if already running).

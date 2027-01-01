@@ -106,7 +106,52 @@ pub fn run_e2e_self_test() -> i32 needs { blood_win_storage.WinStorageIo, blood_
         .Err(_) => return 14i32
     }
 
-    // 6. Clean up temp files (best effort)
+    // 6. Verify M2+M3+M4+M5 integrated controllers and cold-idle invariants
+    let shell_ctrl = shell_capture_new()
+    if blood_win_shell.active_binding_count(shell_ctrl.hotkeys) != 10u64 {
+        return 15i32
+    }
+    match match_voice_command("clip that") {
+        .Some(id) => if id != ACTION_CLIP_REPLAY { return 16i32 }
+        .None => return 16i32
+    }
+    let _ = shell_toggle_mic_kill_switch(mut shell_ctrl)
+    if !shell_ctrl.mic_kill_switch_active {
+        return 17i32
+    }
+
+    let onnx_ctrl = onnx_translate_new()
+    if !onnx_worker_is_unloaded(onnx_ctrl) {
+        return 18i32
+    }
+    onnx_begin_tts(mut onnx_ctrl)
+    onnx_stop_tts(mut onnx_ctrl)
+    onnx_cooldown_complete(mut onnx_ctrl)
+
+    let media_ctrl = media_clip_new()
+    if !media_is_cold_idle(media_ctrl) {
+        return 19i32
+    }
+    let _ = media_toggle_replay_arm(mut media_ctrl)
+    let _ = media_toggle_replay_arm(mut media_ctrl)
+    if !media_is_cold_idle(media_ctrl) {
+        return 20i32
+    }
+
+    let canvas_ctrl = canvas_theme_controller_new(state.theme)
+    if canvas_ctrl.palette.bg_hex != "#0E131B" && canvas_ctrl.palette.bg_hex != "#F5EFE2" {
+        return 21i32
+    }
+    canvas_sync_theme(mut canvas_ctrl, vitae_doc.ThemeMode.Day)
+    if canvas_ctrl.palette.bg_hex != "#F5EFE2" {
+        return 22i32
+    }
+    let _ = canvas_toggle_ink(mut canvas_ctrl)
+    if !canvas_ctrl.ink_mode {
+        return 23i32
+    }
+
+    // 7. Clean up temp files (best effort)
     let _ = blood_win_storage.delete_file(note_path)
     let _ = blood_win_storage.delete_file(wal_path)
     let _ = blood_win_storage.delete_file(md_path)
