@@ -1,0 +1,256 @@
+/// Registry-based application discovery across HKLM (64-bit & WOW6432Node) and HKCU.
+namespace blood_uninstaller
+
+priv const UNINSTALL_SUBKEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+
+priv fn alloc_u16_buf(len: u64) -> Vec<u16> {
+    let v = Vec.with_capacity<u16>(len)
+    for _ in 0u64..len {
+        v.push(0u16)
+    }
+    v
+}
+
+priv fn alloc_u8_buf(len: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn read_reg_string(hkey: u64, value_name: str) -> str needs { UninstWinApi } {
+    let name_w = to_utf16_z(value_name)
+    let buf = alloc_u8_buf(1024u64)
+    let val_type: u32 = 0u32
+    let data_len: u32 = 1024u32
+    let rc = UninstWinApi.RegQueryValueExW(
+        hkey,
+        name_w.view_of(),
+        0u64,
+        mut val_type,
+        mut buf.view_of_mut(),
+        mut data_len,
+    )
+    if rc == ERROR_MORE_DATA && data_len > 0u32 && data_len <= 131072u32 {
+        let retry_len = data_len + 4u32
+        let big = alloc_u8_buf(retry_len.to_u64())
+        val_type = 0u32
+        data_len = retry_len
+        rc = UninstWinApi.RegQueryValueExW(
+            hkey,
+            name_w.view_of(),
+            0u64,
+            mut val_type,
+            mut big.view_of_mut(),
+            mut data_len,
+        )
+        keep_u16(name_w)
+        if rc != ERROR_SUCCESS {
+            keep_u8(big)
+            return ""
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            keep_u8(big)
+            return ""
+        }
+        let n = if data_len.to_u64() < big.len() { data_len.to_u64() } else { big.len() }
+        let s = utf16le_bytes_to_utf8(big.view_of()[0u64..n])
+        keep_u8(big)
+        return s.trim()
+    }
+    keep_u16(name_w)
+    if rc != ERROR_SUCCESS {
+        keep_u8(buf)
+        return ""
+    }
+    if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+        keep_u8(buf)
+        return ""
+    }
+    let n = if data_len.to_u64() < buf.len() { data_len.to_u64() } else { buf.len() }
+    let s = utf16le_bytes_to_utf8(buf.view_of()[0u64..n])
+    keep_u8(buf)
+    s.trim()
+}
+
+priv fn read_reg_dword(hkey: u64, value_name: str) -> u32 needs { UninstWinApi } {
+    let name_w = to_utf16_z(value_name)
+    let buf = alloc_u8_buf(8u64)
+    let val_type: u32 = 0u32
+    let data_len: u32 = 8u32
+    let rc = UninstWinApi.RegQueryValueExW(
+        hkey,
+        name_w.view_of(),
+        0u64,
+        mut val_type,
+        mut buf.view_of_mut(),
+        mut data_len,
+    )
+    keep_u16(name_w)
+    if rc != ERROR_SUCCESS || val_type != REG_DWORD || data_len < 4u32 {
+        keep_u8(buf)
+        return 0u32
+    }
+    let v: u32 = buf[0].to_u32()
+        | (buf[1].to_u32() << 8u32)
+        | (buf[2].to_u32() << 16u32)
+        | (buf[3].to_u32() << 24u32)
+    keep_u8(buf)
+    v
+}
+
+priv fn looks_like_guid(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    if raw.len() != 38u64 {
+        return false
+    }
+    raw[0] == 123u8 && raw[37] == 125u8
+}
+
+priv fn scan_uninstall_hive(
+    hive: u64,
+    sam_flags: u32,
+    source: AppSource,
+    path_prefix: str,
+    requires_elevation: bool,
+    mut out: Vec<InstalledApp>,
+) needs { UninstWinApi } {
+    let subkey_w = to_utf16_z(UNINSTALL_SUBKEY)
+    let root_hkey: u64 = 0u64
+    let open_rc = UninstWinApi.RegOpenKeyExW(
+        hive,
+        subkey_w.view_of(),
+        0u32,
+        sam_flags,
+        mut root_hkey,
+    )
+    keep_u16(subkey_w)
+    if open_rc != ERROR_SUCCESS || root_hkey == 0u64 {
+        return
+    }
+
+    let name_buf = alloc_u16_buf(512u64)
+    let idx: u32 = 0u32
+    while idx < 20000u32 {
+        let name_len: u32 = 511u32
+        let enum_rc = UninstWinApi.RegEnumKeyExW(
+            root_hkey,
+            idx,
+            mut name_buf.view_of_mut(),
+            mut name_len,
+            0u64,
+            0u64,
+            0u64,
+            0u64,
+        )
+        idx += 1u32
+        if enum_rc == ERROR_NO_MORE_ITEMS {
+            break
+        }
+        if enum_rc != ERROR_SUCCESS {
+            continue
+        }
+        let child_name = utf16_slice_to_utf8(name_buf.view_of(), name_len.to_u64())
+        if child_name.is_empty() {
+            continue
+        }
+
+        let child_w = to_utf16_z(child_name)
+        let child_hkey: u64 = 0u64
+        let c_rc = UninstWinApi.RegOpenKeyExW(
+            root_hkey,
+            child_w.view_of(),
+            0u32,
+            sam_flags,
+            mut child_hkey,
+        )
+        keep_u16(child_w)
+        if c_rc != ERROR_SUCCESS || child_hkey == 0u64 {
+            continue
+        }
+
+        let display_name = read_reg_string(child_hkey, "DisplayName")
+        if !display_name.is_empty() {
+            let display_version = read_reg_string(child_hkey, "DisplayVersion")
+            let publisher = read_reg_string(child_hkey, "Publisher")
+            let install_location = read_reg_string(child_hkey, "InstallLocation")
+            let uninstall_string = read_reg_string(child_hkey, "UninstallString")
+            let quiet_uninstall_string = read_reg_string(child_hkey, "QuietUninstallString")
+            let install_date = read_reg_string(child_hkey, "InstallDate")
+            let estimated_size_kb = read_reg_dword(child_hkey, "EstimatedSize").to_u64()
+            let windows_installer = read_reg_dword(child_hkey, "WindowsInstaller") != 0u32
+            let system_component = read_reg_dword(child_hkey, "SystemComponent") != 0u32
+
+            let full_key_path = "${path_prefix}${child_name}"
+            let product_code = if windows_installer && looks_like_guid(child_name) {
+                child_name.clone()
+            } else {
+                ""
+            }
+            let id = "${app_source_label(source)}:${full_key_path}"
+
+            out.push(InstalledApp {
+                id: move id,
+                display_name: move display_name,
+                display_version: move display_version,
+                publisher: move publisher,
+                install_location: move install_location,
+                uninstall_string: move uninstall_string,
+                quiet_uninstall_string: move quiet_uninstall_string,
+                registry_key_path: move full_key_path,
+                product_code: move product_code,
+                package_full_name: "",
+                install_date: move install_date,
+                estimated_size_kb: estimated_size_kb,
+                windows_installer: windows_installer,
+                system_component: system_component,
+                requires_elevation: requires_elevation,
+                source: source,
+            })
+        }
+
+        let _ = UninstWinApi.RegCloseKey(child_hkey)
+    }
+
+    keep_u16(name_buf)
+    let _ = UninstWinApi.RegCloseKey(root_hkey)
+}
+
+/// Discover installed applications from HKLM (64-bit, WOW6432Node) and HKCU Uninstall keys.
+pub fn discover_registry_apps() -> Vec<InstalledApp> needs { UninstWinApi } {
+    let out = Vec.new<InstalledApp>()
+    scan_uninstall_hive(
+        HKEY_LOCAL_MACHINE_U64,
+        KEY_READ | KEY_WOW64_64KEY,
+        .Reg64,
+        "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        true,
+        mut out,
+    )
+    scan_uninstall_hive(
+        HKEY_LOCAL_MACHINE_U64,
+        KEY_READ | KEY_WOW64_32KEY,
+        .Reg32,
+        "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        true,
+        mut out,
+    )
+    scan_uninstall_hive(
+        HKEY_CURRENT_USER_U64,
+        KEY_READ | KEY_WOW64_64KEY,
+        .Hkcu,
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        false,
+        mut out,
+    )
+    scan_uninstall_hive(
+        HKEY_CURRENT_USER_U64,
+        KEY_READ | KEY_WOW64_32KEY,
+        .Hkcu,
+        "HKCU\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+        false,
+        mut out,
+    )
+    out
+}

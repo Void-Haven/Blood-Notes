@@ -1,0 +1,460 @@
+/// Self-contained WinRT/COM, Recycle Bin, and Win32/DWM/Theme helpers for standalone builds.
+namespace blood_uninstaller
+
+// ---- COM / WinRT Constants & Types ----
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_POINTER: i32 = -2147467261i32
+pub const E_OUTOFMEMORY: i32 = -2147467282i32
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+pub const RO_INIT_MULTITHREADED: i32 = 1i32
+
+@repr(C) @derive(Copy)
+pub struct Guid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+pub fn guid_from_parts(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
+    Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+pub fn com_failed(hr: i32) -> bool {
+    hr < 0i32
+}
+
+pub extern service WinRtApi {
+    fn RoInitialize(init_type: i32) -> i32 = "RoInitialize"
+    fn RoUninitialize() = "RoUninitialize"
+    fn RoGetActivationFactory(class_id: u64, iid: Guid, mut out_factory: u64) -> i32 = "RoGetActivationFactory"
+    fn WindowsCreateString(@ptr src: [u16], len: u32, mut out_hs: u64) -> i32 = "WindowsCreateString"
+    fn WindowsDeleteString(hs: u64) -> i32 = "WindowsDeleteString"
+    fn WindowsGetStringRawBuffer(hs: u64, mut out_len: u32) -> u64 = "WindowsGetStringRawBuffer"
+}
+
+// Dedicated @indirect COM vtable service (strictly separate from @c_fn).
+pub extern service ComVtbl {
+    @indirect fn iunknown_query_interface(fp: u64, this: u64, iid: Guid, mut out_ppv: u64) -> i32
+    @indirect fn iunknown_release(fp: u64, this: u64) -> u32
+}
+
+pub fn vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 {
+        return 0u64
+    }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+pub fn iunknown_query_interface(obj: u64, iid: Guid, mut out_ppv: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    out_ppv = 0u64
+    if obj == 0u64 {
+        return E_POINTER
+    }
+    let fp = vtbl_slot(obj, 0u64)
+    if fp == 0u64 {
+        return E_POINTER
+    }
+    ComVtbl.iunknown_query_interface(fp, obj, iid, mut out_ppv)
+}
+
+pub fn iunknown_release(obj: u64) -> u32 needs { std.Unsafe, ComVtbl } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let fp = vtbl_slot(obj, 2u64)
+    if fp == 0u64 {
+        return 0u32
+    }
+    ComVtbl.iunknown_release(fp, obj)
+}
+
+pub fn ro_init_mta() -> i32 needs { WinRtApi } {
+    WinRtApi.RoInitialize(RO_INIT_MULTITHREADED)
+}
+
+pub fn ro_uninit() needs { WinRtApi } {
+    WinRtApi.RoUninitialize()
+}
+
+pub fn hstring_create(s: str) -> u64 needs { WinRtApi } {
+    let hs: u64 = 0u64
+    if s.is_empty() {
+        let z: Vec<u16> = [0u16]
+        let hr = WinRtApi.WindowsCreateString(z.view_of(), 0u32, mut hs)
+        if hr < 0i32 { return 0u64 }
+        return hs
+    }
+    let units = utf8_to_utf16_vec(s)
+    // units includes trailing NUL; pass len - 1
+    let n = if units.len() > 0u64 { (units.len() - 1u64).to_u32() } else { 0u32 }
+    let hr = WinRtApi.WindowsCreateString(units.view_of(), n, mut hs)
+    keep_u16(units)
+    if hr < 0i32 { return 0u64 }
+    hs
+}
+
+pub fn hstring_delete(hs: u64) -> i32 needs { WinRtApi } {
+    if hs == 0u64 { return S_OK }
+    WinRtApi.WindowsDeleteString(hs)
+}
+
+pub fn hstring_to_str(hs: u64) -> str needs { std.Unsafe, WinRtApi } {
+    if hs == 0u64 { return "" }
+    let len: u32 = 0u32
+    let ptr = WinRtApi.WindowsGetStringRawBuffer(hs, mut len)
+    if ptr == 0u64 || len == 0u32 { return "" }
+    let units = Vec.with_capacity<u16>(len.to_u64())
+    for i in 0u64..len.to_u64() {
+        units.push(std.ffi.Ptr.read<u16>(std.ffi.Ptr.add<u16>(std.ffi.Ptr.from_raw<u16>(ptr), i)))
+    }
+    utf16_slice_to_utf8(units.view_of(), len.to_u64())
+}
+
+pub fn ro_get_activation_factory(class_id: str, iid: Guid, mut out_factory: u64) -> i32 needs { WinRtApi } {
+    out_factory = 0u64
+    let hs = hstring_create(class_id)
+    if hs == 0u64 { return E_OUTOFMEMORY }
+    let hr = WinRtApi.RoGetActivationFactory(hs, iid, mut out_factory)
+    let _ = WinRtApi.WindowsDeleteString(hs)
+    hr
+}
+
+// ---- UTF-8 -> UTF-16LE + Safe Recycle Bin ----
+pub const FO_DELETE: u32          = 0x0003u32
+pub const FOF_SILENT: u16         = 0x0004u16
+pub const FOF_NOCONFIRMATION: u16 = 0x0010u16
+pub const FOF_ALLOWUNDO: u16      = 0x0040u16
+pub const FOF_NOERRORUI: u16      = 0x0400u16
+
+@repr(C) @derive(Copy)
+pub struct SHFILEOPSTRUCTW {
+    pub hwnd: u64
+    pub wFunc: u32
+    pub _pad0: u32
+    pub pFrom: u64
+    pub pTo: u64
+    pub fFlags: u16
+    pub _pad1: u16
+    pub fAnyOperationsAborted: i32
+    pub hNameMappings: u64
+    pub lpszProgressTitle: u64
+}
+
+pub extern service RecycleBinWin {
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn SHFileOperationW(mut op: SHFILEOPSTRUCTW) -> i32 = "SHFileOperationW"
+    fn slice_addr_const(@ptr p: [u8], val: i32, n: u64) -> u64 = "memset"
+}
+
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    let sub = cp - 0x10000u32
+                    out.push((0xD800u32 + (sub >> 10)).to_u16())
+                    out.push((0xDC00u32 + (sub & 0x3FFu32)).to_u16())
+                } else {
+                    out.push(0xFFFDu16)
+                }
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn move_to_recycle_bin(path: str) -> bool needs { RecycleBinWin } {
+    if check_path_deny_list(path) is .Some(_) {
+        return false
+    }
+    let wpath = utf8_to_utf16_vec(path)
+    let attr = RecycleBinWin.GetFileAttributesW(wpath.view_of())
+    keep_u16(wpath)
+    if attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        return false
+    }
+    let w = utf8_to_utf16_vec(path)
+    let pfrom = Vec.with_capacity<u8>(w.len() * 2u64 + 2u64)
+    for i in 0u64..w.len() {
+        let ch = w[i]
+        pfrom.push((ch & 0xFFu16).to_u8())
+        pfrom.push(((ch >> 8) & 0xFFu16).to_u8())
+    }
+    pfrom.push(0u8)
+    pfrom.push(0u8)
+    let op = SHFILEOPSTRUCTW {
+        hwnd: 0u64,
+        wFunc: FO_DELETE,
+        _pad0: 0u32,
+        pFrom: RecycleBinWin.slice_addr_const(pfrom.view_of(), 0i32, 0u64),
+        pTo: 0u64,
+        fFlags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        _pad1: 0u16,
+        fAnyOperationsAborted: 0i32,
+        hNameMappings: 0u64,
+        lpszProgressTitle: 0u64,
+    }
+    let rc = RecycleBinWin.SHFileOperationW(mut op)
+    keep_u8(pfrom)
+    rc == 0i32 && op.fAnyOperationsAborted == 0i32
+}
+
+// ---- Win32 UI / Dark Palette / DWM Helpers ----
+pub const WM_DESTROY: u32    = 0x0002u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_DRAWITEM: u32   = 0x002Bu32
+pub const WM_COMMAND: u32    = 0x0111u32
+
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000u32
+pub const WS_VISIBLE: u32          = 0x10000000u32
+pub const WS_CHILD: u32            = 0x40000000u32
+pub const WS_VSCROLL: u32          = 0x00200000u32
+pub const WS_EX_CLIENTEDGE: u32    = 0x00000200u32
+pub const CS_VREDRAW: u32          = 0x0001u32
+pub const CS_HREDRAW: u32          = 0x0002u32
+pub const BS_OWNERDRAW: u32        = 0x0000000Bu32
+pub const ES_MULTILINE: u32        = 0x0004u32
+pub const ES_AUTOHSCROLL: u32      = 0x0080u32
+pub const ES_READONLY: u32         = 0x0800u32
+pub const ODS_SELECTED: u32        = 0x0001u32
+pub const ODS_DISABLED: u32        = 0x0004u32
+pub const DT_CENTER: u32           = 0x0001u32
+pub const DT_VCENTER: u32          = 0x0004u32
+pub const DT_SINGLELINE: u32       = 0x0020u32
+pub const DT_END_ELLIPSIS: u32     = 0x8000u32
+pub const DT_NOPREFIX: u32         = 0x0800u32
+pub const TRANSPARENT_BK: i32      = 1i32
+pub const PS_SOLID: i32            = 0i32
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: u64 = 0xFFFFFFFFFFFFFFFCu64
+
+pub const COL_BG: u32        = 0x120D0Au32
+pub const COL_PANEL: u32     = 0x1D140Fu32
+pub const COL_SUBPANEL: u32  = 0x241913u32
+pub const COL_BORDER: u32    = 0x3A281Eu32
+pub const COL_BTN: u32       = 0x291D16u32
+pub const COL_TEXT: u32      = 0xFAF4F0u32
+pub const COL_DIM: u32       = 0x725C4Cu32
+pub const COL_DANGER: u32    = 0x4E3BF2u32
+
+@repr(C) @derive(Copy)
+pub struct RECT {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct POINT {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct MSG {
+    pub hwnd: u64
+    pub message: u32
+    pub _pad0: u32
+    pub wParam: u64
+    pub lParam: i64
+    pub time: u32
+    pub pt: POINT
+    pub lPrivate: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct DRAWITEMSTRUCT {
+    pub CtlType: u32
+    pub CtlID: u32
+    pub itemID: u32
+    pub itemAction: u32
+    pub itemState: u32
+    pub _pad0: u32
+    pub hwndItem: u64
+    pub hDC: u64
+    pub rcItem: RECT
+    pub itemData: u64
+}
+
+@repr(C)
+pub struct WNDCLASSEXW {
+    pub cbSize: u32
+    pub style: u32
+    pub lpfnWndProc: u64
+    pub cbClsExtra: i32
+    pub cbWndExtra: i32
+    pub hInstance: u64
+    pub hIcon: u64
+    pub hCursor: u64
+    pub hbrBackground: u64
+    pub lpszMenuName: u64
+    pub lpszClassName: u64
+    pub hIconSm: u64
+}
+
+@derive(Copy)
+pub struct UiPalette {
+    pub bg: u32
+    pub subpanel: u32
+    pub border: u32
+    pub btn_fill: u32
+    pub btn_border: u32
+    pub text: u32
+    pub dim: u32
+}
+
+pub fn default_dark_palette() -> UiPalette {
+    UiPalette {
+        bg: COL_BG,
+        subpanel: COL_SUBPANEL,
+        border: COL_BORDER,
+        btn_fill: COL_BTN,
+        btn_border: COL_BORDER,
+        text: COL_TEXT,
+        dim: COL_DIM,
+    }
+}
+
+pub extern service Win32Ui {
+    fn SetProcessDpiAwarenessContext(ctx: u64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn LoadCursorW(hinst: u64, name: u64) -> u64 = "LoadCursorW"
+    fn RegisterClassExW(wc: WNDCLASSEXW) -> u16 = "RegisterClassExW"
+    fn CreateWindowExW(
+        ex_style: u32,
+        @ptr cls: [u16],
+        @ptr title: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        hinst: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn DefWindowProcW(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW"
+    fn PostQuitMessage(code: i32) = "PostQuitMessage"
+    fn GetMessageW(mut msg: MSG, hwnd: u64, min_f: u32, max_f: u32) -> i32 = "GetMessageW"
+    fn TranslateMessage(msg: MSG) -> i32 = "TranslateMessage"
+    fn DispatchMessageW(msg: MSG) -> i64 = "DispatchMessageW"
+    fn SendMessageW(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageW"
+    fn SetWindowTextW(hwnd: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn GetWindowTextW(hwnd: u64, @ptr mut buf: [u16], max_c: i32) -> i32 = "GetWindowTextW"
+    fn GetClientRect(hwnd: u64, mut rc: RECT) -> i32 = "GetClientRect"
+    fn CreateSolidBrush(col: u32) -> u64 = "CreateSolidBrush"
+    fn CreatePen(style: i32, w: i32, col: u32) -> u64 = "CreatePen"
+    fn SelectObject(hdc: u64, obj: u64) -> u64 = "SelectObject"
+    fn DeleteObject(obj: u64) -> i32 = "DeleteObject"
+    fn FillRect(hdc: u64, rc: RECT, br: u64) -> i32 = "FillRect"
+    fn RoundRect(hdc: u64, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32 = "RoundRect"
+    fn SetBkMode(hdc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn SetTextColor(hdc: u64, col: u32) -> u32 = "SetTextColor"
+    fn DrawTextW(hdc: u64, @ptr txt: [u16], len: i32, mut rc: RECT, fmt: u32) -> i32 = "DrawTextW"
+    fn DwmSetWindowAttribute(hwnd: u64, attr: u32, @ptr data: [u8], cb: u32) -> i32 = "DwmSetWindowAttribute"
+    fn slice_addr_u16(@ptr p: [u16], val: i32, n: u64) -> u64 = "memset"
+}
+
+pub fn enable_dark_titlebar(hwnd: u64) needs { Win32Ui } {
+    if hwnd == 0u64 { return }
+    let dark = Vec.with_capacity<u8>(4u64)
+    dark.push(1u8)
+    dark.push(0u8)
+    dark.push(0u8)
+    dark.push(0u8)
+    let _ = Win32Ui.DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark.view_of(), 4u32)
+    keep_u8(dark)
+}
+
+pub fn draw_solid_button_with_palette(
+    dis: DRAWITEMSTRUCT,
+    fill_in: u32,
+    border_in: u32,
+    text_col: u32,
+    parent_bg: u32,
+    palette: UiPalette,
+) needs { Win32Ui } {
+    let disabled = (dis.itemState & ODS_DISABLED) != 0u32
+    let fill = if disabled { palette.subpanel } else { fill_in }
+    let border = if disabled { palette.border } else { border_in }
+    let fg = if disabled { palette.dim } else { text_col }
+    let bg_br = Win32Ui.CreateSolidBrush(parent_bg)
+    let _ = Win32Ui.FillRect(dis.hDC, dis.rcItem, bg_br)
+    let _ = Win32Ui.DeleteObject(bg_br)
+
+    let br = Win32Ui.CreateSolidBrush(fill)
+    let pen = Win32Ui.CreatePen(PS_SOLID, 1i32, border)
+    let ob = Win32Ui.SelectObject(dis.hDC, br)
+    let op = Win32Ui.SelectObject(dis.hDC, pen)
+    let _ = Win32Ui.RoundRect(dis.hDC, dis.rcItem.left, dis.rcItem.top, dis.rcItem.right, dis.rcItem.bottom, 8i32, 8i32)
+    let _ = Win32Ui.SelectObject(dis.hDC, ob)
+    let _ = Win32Ui.SelectObject(dis.hDC, op)
+    let _ = Win32Ui.DeleteObject(br)
+    let _ = Win32Ui.DeleteObject(pen)
+
+    let txt_buf = Vec.filled<u16>(160u64, 0u16)
+    let _ = Win32Ui.GetWindowTextW(dis.hwndItem, mut txt_buf.items.slice_mut(0u64, 160u64), 160i32)
+    let _ = Win32Ui.SetBkMode(dis.hDC, TRANSPARENT_BK)
+    let _ = Win32Ui.SetTextColor(dis.hDC, fg)
+    let tr = RECT {
+        left: dis.rcItem.left + 8i32,
+        top: dis.rcItem.top,
+        right: dis.rcItem.right - 8i32,
+        bottom: dis.rcItem.bottom,
+    }
+    let _ = Win32Ui.DrawTextW(dis.hDC, txt_buf.view_of(), -1i32, mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+}

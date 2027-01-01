@@ -1,0 +1,245 @@
+/// AppX / MSIX package discovery via native WinRT `Windows.Management.Deployment.PackageManager`.
+/// Zero PowerShell shell-outs: degrades gracefully to an empty Vec on any WinRT/COM failure.
+namespace blood_uninstaller
+
+priv const VTBL_ACTIVATION_FACTORY_ACTIVATE: u64 = 6u64
+priv const VTBL_PKG_MGR_FIND_PACKAGES_FOR_USER: u64 = 12u64
+priv const VTBL_ITERABLE_FIRST: u64 = 6u64
+priv const VTBL_ITERATOR_CURRENT: u64 = 6u64
+priv const VTBL_ITERATOR_HAS_CURRENT: u64 = 7u64
+priv const VTBL_ITERATOR_MOVE_NEXT: u64 = 8u64
+priv const VTBL_PKG_GET_ID: u64 = 6u64
+priv const VTBL_PKG_GET_INSTALLED_LOCATION: u64 = 7u64
+priv const VTBL_PKG_ID_GET_NAME: u64 = 6u64
+priv const VTBL_PKG_ID_GET_PUBLISHER: u64 = 10u64
+priv const VTBL_PKG_ID_GET_FULL_NAME: u64 = 12u64
+priv const VTBL_STORAGE_ITEM_GET_PATH: u64 = 12u64
+
+priv fn iid_iactivation_factory() -> Guid {
+    guid_from_parts(
+        0x00000035u32,
+        0x0000u16,
+        0x0000u16,
+        [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    )
+}
+
+priv fn iid_ipackage_manager() -> Guid {
+    guid_from_parts(
+        0x9A7D4B65u32,
+        0x5E8Fu16,
+        0x4FC7u16,
+        [0xA2u8, 0xE5u8, 0x7Fu8, 0x69u8, 0x25u8, 0xCBu8, 0x8Bu8, 0x53u8],
+    )
+}
+
+priv fn iid_ipackage_id() -> Guid {
+    guid_from_parts(
+        0x1ADB665Eu32,
+        0x37C7u16,
+        0x4790u16,
+        [0x99u8, 0x80u8, 0xDDu8, 0x7Au8, 0xE7u8, 0x4Eu8, 0x8Bu8, 0xB2u8],
+    )
+}
+
+priv fn iid_istorage_item() -> Guid {
+    guid_from_parts(
+        0x4207A996u32,
+        0xCA2Fu16,
+        0x42F7u16,
+        [0xBDu8, 0xE8u8, 0x8Bu8, 0x10u8, 0x45u8, 0x7Au8, 0x7Fu8, 0x30u8],
+    )
+}
+
+priv fn call_get_hstring(obj: u64, slot: u64) -> str needs { std.Unsafe, WinRtApi, AppXWinRtVtbl } {
+    if obj == 0u64 {
+        return ""
+    }
+    let fp = vtbl_slot(obj, slot)
+    if fp == 0u64 {
+        return ""
+    }
+    let hs: u64 = 0u64
+    let hr = AppXWinRtVtbl.vtbl_get_hstring(fp, obj, mut hs)
+    if com_failed(hr) || hs == 0u64 {
+        return ""
+    }
+    let s = hstring_to_str(hs)
+    let _ = hstring_delete(hs)
+    s
+}
+
+priv fn call_get_obj(obj: u64, slot: u64) -> u64 needs { std.Unsafe, AppXWinRtVtbl } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let fp = vtbl_slot(obj, slot)
+    if fp == 0u64 {
+        return 0u64
+    }
+    let out_obj: u64 = 0u64
+    let hr = AppXWinRtVtbl.vtbl_get_obj(fp, obj, mut out_obj)
+    if com_failed(hr) {
+        return 0u64
+    }
+    out_obj
+}
+
+/// Discover AppX / MSIX packages for the current user via WinRT PackageManager.
+pub fn discover_appx_apps() -> Vec<InstalledApp> needs { std.Unsafe, WinRtApi, ComVtbl, AppXWinRtVtbl } {
+    let out = Vec.new<InstalledApp>()
+
+    let init_hr = ro_init_mta()
+    let should_uninit = init_hr == S_OK || init_hr == S_FALSE
+    if com_failed(init_hr) && init_hr != RPC_E_CHANGED_MODE {
+        return out
+    }
+
+    let factory: u64 = 0u64
+    let f_hr = ro_get_activation_factory(
+        "Windows.Management.Deployment.PackageManager",
+        iid_iactivation_factory(),
+        mut factory,
+    )
+    if com_failed(f_hr) || factory == 0u64 {
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+
+    let pm_insp = call_get_obj(factory, VTBL_ACTIVATION_FACTORY_ACTIVATE)
+    let _ = iunknown_release(factory)
+    if pm_insp == 0u64 {
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+
+    let pm: u64 = 0u64
+    let qi_hr = iunknown_query_interface(pm_insp, iid_ipackage_manager(), mut pm)
+    let _ = iunknown_release(pm_insp)
+    if com_failed(qi_hr) || pm == 0u64 {
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+
+    let find_fp = vtbl_slot(pm, VTBL_PKG_MGR_FIND_PACKAGES_FOR_USER)
+    if find_fp == 0u64 {
+        let _ = iunknown_release(pm)
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+
+    let empty_sid_hs = hstring_create("")
+    let iterable: u64 = 0u64
+    let find_hr = AppXWinRtVtbl.vtbl_find_packages_for_user(find_fp, pm, empty_sid_hs, mut iterable)
+    let _ = hstring_delete(empty_sid_hs)
+    let _ = iunknown_release(pm)
+    if com_failed(find_hr) || iterable == 0u64 {
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+
+    let first_fp = vtbl_slot(iterable, VTBL_ITERABLE_FIRST)
+    let iter: u64 = 0u64
+    if first_fp == 0u64 || com_failed(AppXWinRtVtbl.vtbl_first(first_fp, iterable, mut iter)) || iter == 0u64 {
+        let _ = iunknown_release(iterable)
+        if should_uninit {
+            ro_uninit()
+        }
+        return out
+    }
+    let _ = iunknown_release(iterable)
+
+    let has_fp = vtbl_slot(iter, VTBL_ITERATOR_HAS_CURRENT)
+    let cur_fp = vtbl_slot(iter, VTBL_ITERATOR_CURRENT)
+    let next_fp = vtbl_slot(iter, VTBL_ITERATOR_MOVE_NEXT)
+
+    if has_fp != 0u64 && cur_fp != 0u64 && next_fp != 0u64 {
+        let has_cur: u8 = 0u8
+        let h_hr = AppXWinRtVtbl.vtbl_get_has_current(has_fp, iter, mut has_cur)
+        let count: u32 = 0u32
+        while !com_failed(h_hr) && has_cur != 0u8 && count < 5000u32 {
+            count += 1u32
+            let pkg: u64 = 0u64
+            let c_hr = AppXWinRtVtbl.vtbl_get_current(cur_fp, iter, mut pkg)
+            if !com_failed(c_hr) && pkg != 0u64 {
+                let pkg_id_raw = call_get_obj(pkg, VTBL_PKG_GET_ID)
+                let pkg_id: u64 = 0u64
+                if pkg_id_raw != 0u64 {
+                    if com_failed(iunknown_query_interface(pkg_id_raw, iid_ipackage_id(), mut pkg_id)) {
+                        pkg_id = 0u64
+                    }
+                    let _ = iunknown_release(pkg_id_raw)
+                }
+
+                let name = ""
+                let publisher = ""
+                let full_name = ""
+                if pkg_id != 0u64 {
+                    name = call_get_hstring(pkg_id, VTBL_PKG_ID_GET_NAME)
+                    publisher = call_get_hstring(pkg_id, VTBL_PKG_ID_GET_PUBLISHER)
+                    full_name = call_get_hstring(pkg_id, VTBL_PKG_ID_GET_FULL_NAME)
+                    let _ = iunknown_release(pkg_id)
+                }
+
+                let install_location = ""
+                let loc_raw = call_get_obj(pkg, VTBL_PKG_GET_INSTALLED_LOCATION)
+                if loc_raw != 0u64 {
+                    let storage_item: u64 = 0u64
+                    if !com_failed(iunknown_query_interface(loc_raw, iid_istorage_item(), mut storage_item)) && storage_item != 0u64 {
+                        install_location = call_get_hstring(storage_item, VTBL_STORAGE_ITEM_GET_PATH)
+                        let _ = iunknown_release(storage_item)
+                    }
+                    let _ = iunknown_release(loc_raw)
+                }
+
+                let _ = iunknown_release(pkg)
+
+                if !name.is_empty() || !full_name.is_empty() {
+                    let display_name = if !name.is_empty() { name } else { full_name.clone() }
+                    let id = if !full_name.is_empty() {
+                        "appx:${full_name}"
+                    } else {
+                        "appx:${display_name}"
+                    }
+                    out.push(InstalledApp {
+                        id: move id,
+                        display_name: move display_name,
+                        display_version: "",
+                        publisher: move publisher,
+                        install_location: move install_location,
+                        uninstall_string: "",
+                        quiet_uninstall_string: "",
+                        registry_key_path: "",
+                        product_code: "",
+                        package_full_name: move full_name,
+                        install_date: "",
+                        estimated_size_kb: 0u64,
+                        windows_installer: false,
+                        system_component: false,
+                        requires_elevation: false,
+                        source: .AppX,
+                    })
+                }
+            }
+
+            has_cur = 0u8
+            h_hr = AppXWinRtVtbl.vtbl_move_next(next_fp, iter, mut has_cur)
+        }
+    }
+
+    let _ = iunknown_release(iter)
+    if should_uninit {
+        ro_uninit()
+    }
+    out
+}

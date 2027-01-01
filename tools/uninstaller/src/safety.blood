@@ -1,0 +1,241 @@
+/// Hard Safety Deny-List for filesystem paths and Windows registry keys.
+/// Zero exceptions: OS roots, system dirs, shared user/program roots, traversal (`..`),
+/// UNC/device paths, and reparse points/junctions are unconditionally blocked.
+namespace blood_uninstaller
+
+pub fn normalize_win_path_lower(path: str) -> str {
+    let trimmed = path.trim()
+    let raw = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_slash = false
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let ch = if b == 47u8 { 92u8 } else if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if ch == 92u8 {
+            if !prev_slash || i < 2u64 {
+                out.push_byte(92u8)
+            }
+            prev_slash = true
+        } else {
+            out.push_byte(ch)
+            prev_slash = false
+        }
+    }
+    let s = out.to_str() ?? ""
+    // Strip trailing backslashes except drive root "x:\"
+    let end = s.len()
+    let sb = std.bytes.of_str(s)
+    while end > 3u64 && sb[end - 1u64] == 92u8 {
+        end -= 1u64
+    }
+    if end < s.len() {
+        s[0u64..end].clone()
+    } else {
+        s
+    }
+}
+
+pub fn path_has_traversal_or_invalid(path: str) -> bool {
+    let raw = std.bytes.of_str(path)
+    if raw.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b < 32u8 || b == 42u8 || b == 63u8 {
+            return true
+        }
+    }
+    // Block UNC / device paths
+    if raw.len() >= 2u64 {
+        if (raw[0] == 92u8 && raw[1] == 92u8) || (raw[0] == 47u8 && raw[1] == 47u8) {
+            return true
+        }
+    }
+    // Require drive-letter absolute path [A-Za-z]:\
+    if raw.len() <= 3u64 {
+        return true
+    }
+    let d = raw[0]
+    let is_alpha = (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+    if !is_alpha || raw[1] != 58u8 || (raw[2] != 92u8 && raw[2] != 47u8) {
+        return true
+    }
+    // Check for ".." component
+    let seg_start: u64 = 3u64
+    let i: u64 = 3u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 92u8 || raw[i] == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Pure path safety check (without touching disk). Returns `.Some(reason)` if blocked, `.None` if allowed.
+pub fn check_path_deny_list(path: str) -> Option<str> {
+    if path_has_traversal_or_invalid(path) {
+        return .Some("Invalid, relative, UNC, or traversal path")
+    }
+    let norm = normalize_win_path_lower(path)
+    if norm.len() <= 3u64 {
+        return .Some("Drive root is protected")
+    }
+    // Strip drive prefix "x:" to inspect drive-agnostic protected roots
+    let tail = norm[2u64..norm.len()].clone()
+    if tail == "\\windows" || tail.starts_with("\\windows\\") {
+        return .Some("Windows OS directory is protected")
+    }
+    if tail == "\\system32" || tail.starts_with("\\system32\\")
+        || tail == "\\syswow64" || tail.starts_with("\\syswow64\\") {
+        return .Some("System32/SysWOW64 is protected")
+    }
+    if tail == "\\program files"
+        || tail == "\\program files (x86)"
+        || tail == "\\programdata"
+        || tail == "\\users"
+        || tail == "\\recovery"
+        || tail == "\\perflogs"
+        || tail == "\\$$recycle.bin"
+        || tail == "\\system volume information" {
+        return .Some("Shared system root directory is protected")
+    }
+    if tail == "\\program files\\common files"
+        || tail == "\\program files (x86)\\common files"
+        || tail == "\\program files\\windowsapps"
+        || tail == "\\program files\\windows defender"
+        || tail == "\\program files\\windows nt" {
+        return .Some("Protected Windows/Common Files root")
+    }
+    // Protect %USERPROFILE% and %APPDATA% / %LOCALAPPDATA% / %LOCALAPPDATA%\Temp roots
+    if tail.starts_with("\\users\\") {
+        let rest = tail[7u64..tail.len()].clone()
+        // If no further backslash, it's \Users\<user>
+        if !rest.contains("\\") {
+            return .Some("User profile root is protected")
+        }
+        // Check exact \Users\<user>\AppData, \AppData\Local, \AppData\Roaming, \AppData\LocalLow
+        let parts = rest.split("\\")
+        if parts.len() == 2u64 && parts[1] == "appdata" {
+            return .Some("AppData root is protected")
+        }
+        if parts.len() == 3u64 && parts[1] == "appdata" {
+            if parts[2] == "local" || parts[2] == "roaming" || parts[2] == "locallow" {
+                return .Some("AppData\\Local/Roaming/LocalLow root is protected")
+            }
+        }
+        if parts.len() == 4u64 && parts[1] == "appdata" && parts[2] == "local" && parts[3] == "temp" {
+            return .Some("AppData\\Local\\Temp root is protected")
+        }
+    }
+    .None
+}
+
+/// Live filesystem safety check: enforces deny-list AND rejects reparse points / junctions via GetFileAttributesW.
+pub fn check_path_safe_live(path: str) -> Option<str> needs { UninstWinApi } {
+    if check_path_deny_list(path) is .Some(reason) {
+        return .Some(reason)
+    }
+    let wpath = to_utf16_z(path)
+    let attr = UninstWinApi.GetFileAttributesW(wpath.view_of())
+    keep_u16(wpath)
+    if attr == INVALID_FILE_ATTRIBUTES {
+        return .Some("Path does not exist or is inaccessible")
+    }
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32 {
+        return .Some("Reparse point / junction / symlink is blocked")
+    }
+    .None
+}
+
+/// Hard Safety Deny-List for Windows Registry paths (e.g. "HKLM\\SOFTWARE\\...").
+/// Returns `.Some(reason)` if blocked, `.None` if allowed.
+pub fn check_registry_key_deny_list(reg_path: str) -> Option<str> {
+    let norm = normalize_win_path_lower(reg_path)
+    if norm.is_empty() {
+        return .Some("Empty registry path")
+    }
+    if norm.contains("..") {
+        return .Some("Registry path traversal is blocked")
+    }
+    // Root hives alone are unconditionally blocked
+    if norm == "hklm" || norm == "hkey_local_machine"
+        || norm == "hkcu" || norm == "hkey_current_user"
+        || norm == "hkcr" || norm == "hkey_classes_root"
+        || norm == "hku" || norm == "hkey_users"
+        || norm == "hkcc" || norm == "hkey_current_config" {
+        return .Some("Root registry hive is protected")
+    }
+    // Normalize hive prefix to short form
+    let short = if norm.starts_with("hkey_local_machine\\") {
+        "hklm\\${norm[19u64..norm.len()]}"
+    } else if norm.starts_with("hkey_current_user\\") {
+        "hkcu\\${norm[18u64..norm.len()]}"
+    } else if norm.starts_with("hklm\\") || norm.starts_with("hkcu\\") {
+        norm
+    } else {
+        return .Some("Only HKLM and HKCU subkeys are permitted")
+    }
+
+    // Protected HKLM system hives
+    if short == "hklm\\system" || short.starts_with("hklm\\system\\")
+        || short == "hklm\\sam" || short.starts_with("hklm\\sam\\")
+        || short == "hklm\\security" || short.starts_with("hklm\\security\\")
+        || short == "hklm\\hardware" || short.starts_with("hklm\\hardware\\")
+        || short == "hklm\\bcd00000000" || short.starts_with("hklm\\bcd00000000\\") {
+        return .Some("Protected OS system registry hive")
+    }
+
+    // Protected top-level Software roots
+    if short == "hklm\\software"
+        || short == "hkcu\\software"
+        || short == "hklm\\software\\microsoft"
+        || short == "hkcu\\software\\microsoft"
+        || short == "hklm\\software\\wow6432node"
+        || short == "hklm\\software\\wow6432node\\microsoft"
+        || short == "hklm\\software\\classes"
+        || short == "hkcu\\software\\classes" {
+        return .Some("Protected top-level Software registry root")
+    }
+
+    // Protect HKLM\SOFTWARE\Microsoft\Windows (except specific Uninstall\<App> leaf keys)
+    if short == "hklm\\software\\microsoft\\windows"
+        || short == "hklm\\software\\microsoft\\windows\\currentversion"
+        || short == "hklm\\software\\microsoft\\windows\\currentversion\\uninstall"
+        || short == "hklm\\software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall"
+        || short == "hkcu\\software\\microsoft\\windows\\currentversion\\uninstall" {
+        return .Some("Protected Windows/Uninstall parent key")
+    }
+
+    let is_uninstall_leaf = short.starts_with("hklm\\software\\microsoft\\windows\\currentversion\\uninstall\\")
+        || short.starts_with("hklm\\software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\")
+        || short.starts_with("hkcu\\software\\microsoft\\windows\\currentversion\\uninstall\\")
+
+    if !is_uninstall_leaf {
+        if short.starts_with("hklm\\software\\microsoft\\windows\\")
+            || short.starts_with("hklm\\software\\microsoft\\windows nt\\")
+            || short.starts_with("hkcu\\software\\microsoft\\windows\\") {
+            return .Some("Protected Microsoft Windows registry subtree")
+        }
+    }
+
+    .None
+}
+
+pub fn is_protected_system_app(app: InstalledApp) -> bool {
+    if app.system_component {
+        return true
+    }
+    let name = ascii_lower(app.display_name.trim())
+    if name.starts_with("microsoft.windows.")
+        || name.starts_with("windows.")
+        || name == "microsoft edge webview2 runtime" {
+        return true
+    }
+    false
+}

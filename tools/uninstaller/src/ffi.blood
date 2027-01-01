@@ -1,0 +1,211 @@
+/// Win32, Advapi32, MSI, Shell32, Kernel32, and WinRT FFI declarations.
+/// Hazard Guard #2: `@indirect` vtable declarations are strictly isolated in `AppXWinRtVtbl`
+/// and NEVER mixed with `@c_fn` callback definitions or normal extern services.
+namespace blood_uninstaller
+
+// ---- Registry Constants ----
+pub const HKEY_CLASSES_ROOT_U64: u64   = 0xFFFFFFFF80000000u64
+pub const HKEY_CURRENT_USER_U64: u64   = 0xFFFFFFFF80000001u64
+pub const HKEY_LOCAL_MACHINE_U64: u64  = 0xFFFFFFFF80000002u64
+pub const HKEY_USERS_U64: u64          = 0xFFFFFFFF80000003u64
+
+pub const KEY_READ: u32                = 0x00020019u32
+pub const KEY_WRITE: u32               = 0x00020006u32
+pub const KEY_ALL_ACCESS: u32          = 0x000F003Fu32
+pub const KEY_WOW64_64KEY: u32         = 0x00000100u32
+pub const KEY_WOW64_32KEY: u32         = 0x00000200u32
+
+pub const ERROR_SUCCESS: i32           = 0i32
+pub const ERROR_FILE_NOT_FOUND: i32    = 2i32
+pub const ERROR_ACCESS_DENIED: i32     = 5i32
+pub const ERROR_MORE_DATA: i32         = 234i32
+pub const ERROR_NO_MORE_ITEMS: i32     = 259i32
+
+pub const REG_NONE: u32                = 0u32
+pub const REG_SZ: u32                  = 1u32
+pub const REG_EXPAND_SZ: u32           = 2u32
+pub const REG_BINARY: u32              = 3u32
+pub const REG_DWORD: u32               = 4u32
+pub const REG_MULTI_SZ: u32            = 7u32
+pub const REG_QWORD: u32               = 11u32
+
+// ---- MSI Constants ----
+pub const MSIINSTALLCONTEXT_USERMANAGED: u32   = 1u32
+pub const MSIINSTALLCONTEXT_USERUNMANAGED: u32 = 2u32
+pub const MSIINSTALLCONTEXT_MACHINE: u32       = 4u32
+pub const MSIINSTALLCONTEXT_ALL: u32           = 7u32
+pub const INSTALLLEVEL_DEFAULT: i32            = 0i32
+pub const INSTALLSTATE_ABSENT: i32             = 2i32
+
+// ---- File Attribute Constants ----
+pub const INVALID_FILE_ATTRIBUTES: u32         = 0xFFFFFFFFu32
+pub const FILE_ATTRIBUTE_DIRECTORY: u32        = 0x00000010u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32    = 0x00000400u32
+
+// ---- ShellExecute Constants ----
+pub const SW_SHOWNORMAL: i32                   = 1i32
+
+// ---- Advapi32 / Kernel32 / Shell32 Non-@indirect Extern Service ----
+pub extern service UninstWinApi {
+    fn RegOpenKeyExW(
+        hkey: u64,
+        @ptr subkey: [u16],
+        options: u32,
+        sam: u32,
+        mut out_hkey: u64,
+    ) -> i32 = "RegOpenKeyExW"
+
+    fn RegCloseKey(hkey: u64) -> i32 = "RegCloseKey"
+
+    fn RegEnumKeyExW(
+        hkey: u64,
+        index: u32,
+        @ptr mut name: [u16],
+        mut name_len: u32,
+        reserved: u64,
+        class_buf: u64,
+        class_len: u64,
+        last_write: u64,
+    ) -> i32 = "RegEnumKeyExW"
+
+    fn RegEnumValueW(
+        hkey: u64,
+        index: u32,
+        @ptr mut name: [u16],
+        mut name_len: u32,
+        reserved: u64,
+        mut val_type: u32,
+        @ptr mut data: [u8],
+        mut data_len: u32,
+    ) -> i32 = "RegEnumValueW"
+
+    fn RegQueryValueExW(
+        hkey: u64,
+        @ptr name: [u16],
+        reserved: u64,
+        mut val_type: u32,
+        @ptr mut data: [u8],
+        mut data_len: u32,
+    ) -> i32 = "RegQueryValueExW"
+
+    fn RegDeleteTreeW(hkey: u64, @ptr subkey: [u16]) -> i32 = "RegDeleteTreeW"
+
+    fn RegDeleteKeyW(hkey: u64, @ptr subkey: [u16]) -> i32 = "RegDeleteKeyW"
+
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+
+    fn ShellExecuteW(
+        hwnd: u64,
+        @ptr verb: [u16],
+        @ptr file: [u16],
+        @ptr params: [u16],
+        @ptr dir: [u16],
+        show_cmd: i32,
+    ) -> u64 = "ShellExecuteW"
+}
+
+// ---- MSI Extern Service ----
+pub extern service UninstMsiApi {
+    fn MsiEnumProductsExW(
+        product_code_filter: u64,
+        user_sid: u64,
+        context: u32,
+        index: u32,
+        @ptr mut installed_product_code: [u16],
+        mut installed_context: u32,
+        sid_buf: u64,
+        sid_len: u64,
+    ) -> u32 = "MsiEnumProductsExW"
+
+    fn MsiGetProductInfoExW(
+        @ptr product_code: [u16],
+        user_sid: u64,
+        context: u32,
+        @ptr property: [u16],
+        @ptr mut value_buf: [u16],
+        mut value_len: u32,
+    ) -> u32 = "MsiGetProductInfoExW"
+
+    fn MsiConfigureProductExW(
+        @ptr product_code: [u16],
+        install_level: i32,
+        install_state: i32,
+        @ptr cmd_line: [u16],
+    ) -> u32 = "MsiConfigureProductExW"
+}
+
+// ---- Dedicated @indirect WinRT Vtable Service (strictly separate from @c_fn!) ----
+pub extern service AppXWinRtVtbl {
+    @indirect fn vtbl_find_packages_for_user(fp: u64, this: u64, user_sid_hs: u64, mut out_iter: u64) -> i32
+    @indirect fn vtbl_first(fp: u64, this: u64, mut out_it: u64) -> i32
+    @indirect fn vtbl_get_has_current(fp: u64, this: u64, mut out_has: u8) -> i32
+    @indirect fn vtbl_get_current(fp: u64, this: u64, mut out_pkg: u64) -> i32
+    @indirect fn vtbl_move_next(fp: u64, this: u64, mut out_has: u8) -> i32
+    @indirect fn vtbl_get_obj(fp: u64, this: u64, mut out_obj: u64) -> i32
+    @indirect fn vtbl_get_hstring(fp: u64, this: u64, mut out_hs: u64) -> i32
+}
+
+// ---- UTF-8 / UTF-16 Conversion Helpers ----
+pub fn to_utf16_z(s: str) -> Vec<u16> {
+    utf8_to_utf16_vec(s)
+}
+
+pub fn utf16_slice_to_utf8(units: [u16], max_len: u64) -> str {
+    let n = if max_len < units.len() { max_len } else { units.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i]
+        if u == 0u16 {
+            break
+        }
+        if u < 0x80u16 {
+            out.push_byte(u.to_u8())
+            i += 1u64
+        } else if u < 0x800u16 {
+            out.push_byte((0xC0u16 | (u >> 6)).to_u8())
+            out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+            i += 1u64
+        } else if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < n {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10) + (lo.to_u32() - 0xDC00u32)
+                out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                i += 2u64
+            } else {
+                out.push_str("\u{FFFD}")
+                i += 1u64
+            }
+        } else {
+            out.push_byte((0xE0u16 | (u >> 12)).to_u8())
+            out.push_byte((0x80u16 | ((u >> 6) & 0x3Fu16)).to_u8())
+            out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn utf16le_bytes_to_utf8(raw: [u8]) -> str {
+    let count = raw.len() / 2u64
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0u64..count {
+        let lo = raw[i * 2u64].to_u16()
+        let hi = raw[i * 2u64 + 1u64].to_u16()
+        units.push(lo | (hi << 8))
+    }
+    utf16_slice_to_utf8(units.view_of(), count)
+}
+
+pub fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+pub fn keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
