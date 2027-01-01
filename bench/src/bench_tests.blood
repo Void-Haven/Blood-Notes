@@ -84,6 +84,8 @@ test "parse_cli_args defaults and flags" {
     assert !d.use_self
     assert d.samples == 5u32
     assert d.interval_ms == 500u32
+    assert d.soak_minutes == 0u32
+    assert d.soak_interval_ms == 5000u32
     assert !d.json_output
 
     let full: Vec<str> = [
@@ -92,6 +94,8 @@ test "parse_cli_args defaults and flags" {
         "--self",
         "--samples", "10",
         "--interval-ms", "250",
+        "--soak-minutes", "15",
+        "--soak-interval-ms", "2000",
         "--json"
     ]
     let full_res = blood_bench.format.parse_cli_args(full.view_of())
@@ -102,6 +106,8 @@ test "parse_cli_args defaults and flags" {
     assert f.use_self
     assert f.samples == 10u32
     assert f.interval_ms == 250u32
+    assert f.soak_minutes == 15u32
+    assert f.soak_interval_ms == 2000u32
     assert f.json_output
 }
 
@@ -126,6 +132,92 @@ test "parse_cli_args invalid inputs" {
 
     let missing_interval: Vec<str> = ["--interval-ms"]
     assert blood_bench.format.parse_cli_args(missing_interval.view_of()).is_err()
+
+    let missing_soak: Vec<str> = ["--soak-minutes"]
+    assert blood_bench.format.parse_cli_args(missing_soak.view_of()).is_err()
+
+    let zero_soak: Vec<str> = ["--soak-minutes", "0"]
+    assert blood_bench.format.parse_cli_args(zero_soak.view_of()).is_err()
+
+    let missing_soak_interval: Vec<str> = ["--soak-interval-ms"]
+    assert blood_bench.format.parse_cli_args(missing_soak_interval.view_of()).is_err()
+}
+
+// ---- 3b. Soak slope, delta, and formatting ----
+
+test "soak slope and delta formatting" {
+    let mb = 1024u64 * 1024u64
+    // +10 MB over 2 minutes (120000 ms) => +5.00 MB/min
+    let (neg_pos, slope_pos) = blood_bench.format.calc_ram_slope_mb_per_min_x100(50u64 * mb, 60u64 * mb, 120000u64)
+    assert !neg_pos
+    assert slope_pos == 500u64
+    assert blood_bench.format.format_ram_slope_mb_per_min(50u64 * mb, 60u64 * mb, 120000u64) == "+5.00"
+
+    // -6 MB over 2 minutes => -3.00 MB/min
+    let (neg_neg, slope_neg) = blood_bench.format.calc_ram_slope_mb_per_min_x100(56u64 * mb, 50u64 * mb, 120000u64)
+    assert neg_neg
+    assert slope_neg == 300u64
+    assert blood_bench.format.format_ram_slope_mb_per_min(56u64 * mb, 50u64 * mb, 120000u64) == "-3.00"
+
+    // Zero elapsed => +0.00
+    assert blood_bench.format.format_ram_slope_mb_per_min(50u64 * mb, 60u64 * mb, 0u64) == "+0.00"
+
+    assert blood_bench.format.format_signed_delta_u32(100u32, 105u32) == "+5"
+    assert blood_bench.format.format_signed_delta_u32(105u32, 100u32) == "-5"
+    assert blood_bench.format.format_signed_delta_u32(100u32, 100u32) == "+0"
+
+    assert blood_bench.format.format_signed_fixed2(1000u64, 1250u64) == "+2.50"
+    assert blood_bench.format.format_signed_fixed2(1250u64, 1000u64) == "-2.50"
+}
+
+test "format_soak_markdown and format_soak_json" {
+    let mb = 1024u64 * 1024u64
+    let r = blood_bench.format.SoakReport {
+        pid: 4242u32,
+        process_name: "notes.exe",
+        elapsed_ms: 120000u64,
+        samples_taken: 25u32,
+        logical_cores: 8u32,
+        start_private_bytes: 50u64 * mb,
+        end_private_bytes: 60u64 * mb,
+        peak_private_bytes: 64u64 * mb,
+        start_ws_bytes: 70u64 * mb,
+        end_ws_bytes: 75u64 * mb,
+        start_handles: 200u32,
+        end_handles: 204u32,
+        start_gdi: 10u32,
+        end_gdi: 10u32,
+        start_user: 8u32,
+        end_user: 9u32,
+        start_threads: 6u32,
+        end_threads: 5u32,
+        start_vram_dedicated_bytes: 100u64 * mb,
+        end_vram_dedicated_bytes: 112u64 * mb,
+        start_vram_shared_bytes: 8u64 * mb,
+        end_vram_shared_bytes: 8u64 * mb,
+        avg_cpu_total_pct_x100: 125u64,
+        peak_cpu_total_pct_x100: 450u64,
+        gpu_available: true,
+        gpu_name: "Test GPU",
+    }
+
+    let md = blood_bench.format.format_soak_markdown(r)
+    assert str_contains(md, "Blood Bench Soak")
+    assert str_contains(md, "120.00 / 2.00")
+    assert str_contains(md, "50.00 / 60.00 / 64.00")
+    assert str_contains(md, "+5.00")
+    assert str_contains(md, "(+4)")
+    assert str_contains(md, "(-1)")
+    assert str_contains(md, "(+12.00)")
+    assert str_contains(md, "1.25% / 4.50%")
+
+    let js = blood_bench.format.format_soak_json(r)
+    assert str_contains(js, "\"pid\":4242")
+    assert str_contains(js, "\"elapsed_ms\":120000")
+    assert str_contains(js, "\"ram_slope_mb_per_min\":\"+5.00\"")
+    assert str_contains(js, "\"peak_private_bytes\":")
+    assert str_contains(js, "\"avg_cpu_total_pct_x100\":125")
+    assert str_contains(js, "\"peak_cpu_total_pct_x100\":450")
 }
 
 // ---- 4. format_markdown & format_json ----

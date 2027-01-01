@@ -36,13 +36,34 @@ pub fn main() -> u8 {
                     }
                 }
 
-                match blood_bench.win32_proc.measure_process(pid, target_name, cfg.samples, cfg.interval_ms) {
-                    .Ok(sample) => {
-                        let out = if cfg.json_output {
-                            blood_bench.format.format_json(sample)
-                        } else {
-                            blood_bench.format.format_markdown(sample)
+                let out_res: Result<str, str> = if cfg.soak_minutes > 0u32 {
+                    match blood_bench.win32_proc.soak_process(pid, target_name, cfg.soak_minutes, cfg.soak_interval_ms) {
+                        .Ok(report) => {
+                            let s = if cfg.json_output {
+                                blood_bench.format.format_soak_json(report)
+                            } else {
+                                blood_bench.format.format_soak_markdown(report)
+                            }
+                            .Ok(s)
                         }
+                        .Err(msg) => .Err(msg)
+                    }
+                } else {
+                    match blood_bench.win32_proc.measure_process(pid, target_name, cfg.samples, cfg.interval_ms) {
+                        .Ok(sample) => {
+                            let s = if cfg.json_output {
+                                blood_bench.format.format_json(sample)
+                            } else {
+                                blood_bench.format.format_markdown(sample)
+                            }
+                            .Ok(s)
+                        }
+                        .Err(msg) => .Err(msg)
+                    }
+                }
+
+                match out_res {
+                    .Ok(out) => {
                         let line = "$out\n"
                         let ok = try {
                             std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?

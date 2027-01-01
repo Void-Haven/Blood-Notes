@@ -10,7 +10,38 @@ pub struct CliArgs {
     pub use_self: bool
     pub samples: u32
     pub interval_ms: u32
+    pub soak_minutes: u32
+    pub soak_interval_ms: u32
     pub json_output: bool
+}
+
+pub struct SoakReport {
+    pub pid: u32
+    pub process_name: str
+    pub elapsed_ms: u64
+    pub samples_taken: u32
+    pub logical_cores: u32
+    pub start_private_bytes: u64
+    pub end_private_bytes: u64
+    pub peak_private_bytes: u64
+    pub start_ws_bytes: u64
+    pub end_ws_bytes: u64
+    pub start_handles: u32
+    pub end_handles: u32
+    pub start_gdi: u32
+    pub end_gdi: u32
+    pub start_user: u32
+    pub end_user: u32
+    pub start_threads: u32
+    pub end_threads: u32
+    pub start_vram_dedicated_bytes: u64
+    pub end_vram_dedicated_bytes: u64
+    pub start_vram_shared_bytes: u64
+    pub end_vram_shared_bytes: u64
+    pub avg_cpu_total_pct_x100: u64
+    pub peak_cpu_total_pct_x100: u64
+    pub gpu_available: bool
+    pub gpu_name: str
 }
 
 pub struct ProcSample {
@@ -156,6 +187,55 @@ pub fn calc_cpu_pct_x100(delta_proc_100ns: u64, delta_wall_ms: u64, logical_core
     (total, one_core)
 }
 
+pub fn format_signed_fixed2(start_x100: u64, end_x100: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    let mag: u64 = if end_x100 >= start_x100 {
+        out.push_byte('+')
+        end_x100 - start_x100
+    } else {
+        out.push_byte('-')
+        start_x100 - end_x100
+    }
+    push_str_bytes(mut out, format_fixed2(mag))
+    out.to_str() catch { std.Malformed { .. } => "0.00" }
+}
+
+pub fn format_signed_delta_u32(start_val: u32, end_val: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let mag: u32 = if end_val >= start_val {
+        out.push_byte('+')
+        end_val - start_val
+    } else {
+        out.push_byte('-')
+        start_val - end_val
+    }
+    push_u32_dec(mut out, mag)
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+pub fn calc_ram_slope_mb_per_min_x100(start_bytes: u64, end_bytes: u64, elapsed_ms: u64) -> (bool, u64) {
+    if elapsed_ms == 0u64 {
+        return (false, 0u64)
+    }
+    let is_neg = end_bytes < start_bytes
+    let diff_bytes = if is_neg { start_bytes - end_bytes } else { end_bytes - start_bytes }
+    let diff_mb_x100 = bytes_to_mb_x100(diff_bytes)
+    let slope_x100 = (diff_mb_x100 * 60000u64) / elapsed_ms
+    (is_neg, slope_x100)
+}
+
+pub fn format_ram_slope_mb_per_min(start_bytes: u64, end_bytes: u64, elapsed_ms: u64) -> str {
+    let (is_neg, slope_x100) = calc_ram_slope_mb_per_min_x100(start_bytes, end_bytes, elapsed_ms)
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if is_neg {
+        out.push_byte('-')
+    } else {
+        out.push_byte('+')
+    }
+    push_str_bytes(mut out, format_fixed2(slope_x100))
+    out.to_str() catch { std.Malformed { .. } => "0.00" }
+}
+
 // ---- CLI Argument Parsing ----
 
 pub fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
@@ -164,6 +244,8 @@ pub fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
     let use_self: bool = false
     let samples: u32 = 5u32
     let interval_ms: u32 = 500u32
+    let soak_minutes: u32 = 0u32
+    let soak_interval_ms: u32 = 5000u32
     let json_output: bool = false
 
     let i: u64 = 0u64
@@ -220,6 +302,31 @@ pub fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
                 .Ok(v) => { interval_ms = v }
                 .Err(e) => { return .Err(e) }
             }
+        } else if a == "--soak-minutes" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --soak-minutes")
+            }
+            i += 1u64
+            let parsed = parse_u32_strict(args[i])
+            match parsed {
+                .Ok(v) => {
+                    if v == 0u32 {
+                        return .Err("--soak-minutes must be at least 1")
+                    }
+                    soak_minutes = v
+                }
+                .Err(e) => { return .Err(e) }
+            }
+        } else if a == "--soak-interval-ms" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --soak-interval-ms")
+            }
+            i += 1u64
+            let parsed = parse_u32_strict(args[i])
+            match parsed {
+                .Ok(v) => { soak_interval_ms = v }
+                .Err(e) => { return .Err(e) }
+            }
         } else if a == "--json" {
             json_output = true
         } else {
@@ -234,6 +341,8 @@ pub fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
         use_self: use_self,
         samples: samples,
         interval_ms: interval_ms,
+        soak_minutes: soak_minutes,
+        soak_interval_ms: soak_interval_ms,
         json_output: json_output,
     })
 }
@@ -379,6 +488,211 @@ pub fn format_json(s: ProcSample) -> str {
 
     push_str_bytes(mut out, ",\"samples_taken\":")
     push_u32_dec(mut out, s.samples_taken)
+
+    push_str_bytes(mut out, "}\n")
+
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---- Soak Formatters ----
+
+pub fn format_soak_markdown(r: SoakReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+
+    push_str_bytes(mut out, "# Blood Bench Soak — ")
+    push_str_bytes(mut out, r.process_name)
+    push_str_bytes(mut out, " (PID ")
+    push_u32_dec(mut out, r.pid)
+    push_str_bytes(mut out, ")\n\n")
+
+    let elapsed_sec_x100 = (r.elapsed_ms * 100u64) / 1000u64
+    let elapsed_min_x100 = (r.elapsed_ms * 100u64) / 60000u64
+
+    push_str_bytes(mut out, "| Metric | Value |\n")
+    push_str_bytes(mut out, "| :--- | ---: |\n")
+
+    push_str_bytes(mut out, "| Elapsed (s / min) | ")
+    push_str_bytes(mut out, format_fixed2(elapsed_sec_x100))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(elapsed_min_x100))
+    push_str_bytes(mut out, " |\n")
+
+    push_str_bytes(mut out, "| Samples | ")
+    push_u32_dec(mut out, r.samples_taken)
+    push_str_bytes(mut out, " |\n")
+
+    push_str_bytes(mut out, "| PrivateUsage Start / End / Peak (MB) | ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.start_private_bytes)))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.end_private_bytes)))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.peak_private_bytes)))
+    push_str_bytes(mut out, " |\n")
+
+    push_str_bytes(mut out, "| RAM Slope (MB/min) | ")
+    push_str_bytes(mut out, format_ram_slope_mb_per_min(r.start_private_bytes, r.end_private_bytes, r.elapsed_ms))
+    push_str_bytes(mut out, " |\n")
+
+    push_str_bytes(mut out, "| WorkingSetSize Start / End (MB) | ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.start_ws_bytes)))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.end_ws_bytes)))
+    push_str_bytes(mut out, " |\n")
+
+    push_str_bytes(mut out, "| Handles Start / End (Delta) | ")
+    push_u32_dec(mut out, r.start_handles)
+    push_str_bytes(mut out, " / ")
+    push_u32_dec(mut out, r.end_handles)
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_delta_u32(r.start_handles, r.end_handles))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| GDI Objects Start / End (Delta) | ")
+    push_u32_dec(mut out, r.start_gdi)
+    push_str_bytes(mut out, " / ")
+    push_u32_dec(mut out, r.end_gdi)
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_delta_u32(r.start_gdi, r.end_gdi))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| USER Objects Start / End (Delta) | ")
+    push_u32_dec(mut out, r.start_user)
+    push_str_bytes(mut out, " / ")
+    push_u32_dec(mut out, r.end_user)
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_delta_u32(r.start_user, r.end_user))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| Threads Start / End (Delta) | ")
+    push_u32_dec(mut out, r.start_threads)
+    push_str_bytes(mut out, " / ")
+    push_u32_dec(mut out, r.end_threads)
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_delta_u32(r.start_threads, r.end_threads))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| Dedicated VRAM Start / End (Delta MB) | ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.start_vram_dedicated_bytes)))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.end_vram_dedicated_bytes)))
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_fixed2(bytes_to_mb_x100(r.start_vram_dedicated_bytes), bytes_to_mb_x100(r.end_vram_dedicated_bytes)))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| Shared VRAM Start / End (Delta MB) | ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.start_vram_shared_bytes)))
+    push_str_bytes(mut out, " / ")
+    push_str_bytes(mut out, format_fixed2(bytes_to_mb_x100(r.end_vram_shared_bytes)))
+    push_str_bytes(mut out, " (")
+    push_str_bytes(mut out, format_signed_fixed2(bytes_to_mb_x100(r.start_vram_shared_bytes), bytes_to_mb_x100(r.end_vram_shared_bytes)))
+    push_str_bytes(mut out, ") |\n")
+
+    push_str_bytes(mut out, "| CPU % Avg / Peak (Total) | ")
+    push_str_bytes(mut out, format_fixed2(r.avg_cpu_total_pct_x100))
+    push_str_bytes(mut out, "% / ")
+    push_str_bytes(mut out, format_fixed2(r.peak_cpu_total_pct_x100))
+    push_str_bytes(mut out, "% |\n")
+
+    push_str_bytes(mut out, "| Logical Cores | ")
+    push_u32_dec(mut out, r.logical_cores)
+    push_str_bytes(mut out, " |\n")
+
+    if r.gpu_available {
+        push_str_bytes(mut out, "\n- **Adapter:** ")
+        push_str_bytes(mut out, r.gpu_name)
+        push_str_bytes(mut out, "\n")
+    }
+
+    out.to_str() catch { std.Malformed { .. } => "(utf8 error)" }
+}
+
+pub fn format_soak_json(r: SoakReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+
+    push_str_bytes(mut out, "{\"pid\":")
+    push_u32_dec(mut out, r.pid)
+
+    push_str_bytes(mut out, ",\"process_name\":")
+    push_json_escaped(mut out, r.process_name)
+
+    push_str_bytes(mut out, ",\"elapsed_ms\":")
+    push_u64_dec(mut out, r.elapsed_ms)
+
+    push_str_bytes(mut out, ",\"samples_taken\":")
+    push_u32_dec(mut out, r.samples_taken)
+
+    push_str_bytes(mut out, ",\"logical_cores\":")
+    push_u32_dec(mut out, r.logical_cores)
+
+    push_str_bytes(mut out, ",\"start_private_bytes\":")
+    push_u64_dec(mut out, r.start_private_bytes)
+
+    push_str_bytes(mut out, ",\"end_private_bytes\":")
+    push_u64_dec(mut out, r.end_private_bytes)
+
+    push_str_bytes(mut out, ",\"peak_private_bytes\":")
+    push_u64_dec(mut out, r.peak_private_bytes)
+
+    push_str_bytes(mut out, ",\"ram_slope_mb_per_min\":")
+    push_json_escaped(mut out, format_ram_slope_mb_per_min(r.start_private_bytes, r.end_private_bytes, r.elapsed_ms))
+
+    push_str_bytes(mut out, ",\"start_ws_bytes\":")
+    push_u64_dec(mut out, r.start_ws_bytes)
+
+    push_str_bytes(mut out, ",\"end_ws_bytes\":")
+    push_u64_dec(mut out, r.end_ws_bytes)
+
+    push_str_bytes(mut out, ",\"start_handles\":")
+    push_u32_dec(mut out, r.start_handles)
+
+    push_str_bytes(mut out, ",\"end_handles\":")
+    push_u32_dec(mut out, r.end_handles)
+
+    push_str_bytes(mut out, ",\"start_gdi\":")
+    push_u32_dec(mut out, r.start_gdi)
+
+    push_str_bytes(mut out, ",\"end_gdi\":")
+    push_u32_dec(mut out, r.end_gdi)
+
+    push_str_bytes(mut out, ",\"start_user\":")
+    push_u32_dec(mut out, r.start_user)
+
+    push_str_bytes(mut out, ",\"end_user\":")
+    push_u32_dec(mut out, r.end_user)
+
+    push_str_bytes(mut out, ",\"start_threads\":")
+    push_u32_dec(mut out, r.start_threads)
+
+    push_str_bytes(mut out, ",\"end_threads\":")
+    push_u32_dec(mut out, r.end_threads)
+
+    push_str_bytes(mut out, ",\"start_vram_dedicated_bytes\":")
+    push_u64_dec(mut out, r.start_vram_dedicated_bytes)
+
+    push_str_bytes(mut out, ",\"end_vram_dedicated_bytes\":")
+    push_u64_dec(mut out, r.end_vram_dedicated_bytes)
+
+    push_str_bytes(mut out, ",\"start_vram_shared_bytes\":")
+    push_u64_dec(mut out, r.start_vram_shared_bytes)
+
+    push_str_bytes(mut out, ",\"end_vram_shared_bytes\":")
+    push_u64_dec(mut out, r.end_vram_shared_bytes)
+
+    push_str_bytes(mut out, ",\"avg_cpu_total_pct_x100\":")
+    push_u64_dec(mut out, r.avg_cpu_total_pct_x100)
+
+    push_str_bytes(mut out, ",\"peak_cpu_total_pct_x100\":")
+    push_u64_dec(mut out, r.peak_cpu_total_pct_x100)
+
+    push_str_bytes(mut out, ",\"gpu_available\":")
+    if r.gpu_available {
+        push_str_bytes(mut out, "true")
+    } else {
+        push_str_bytes(mut out, "false")
+    }
+
+    push_str_bytes(mut out, ",\"gpu_name\":")
+    push_json_escaped(mut out, r.gpu_name)
 
     push_str_bytes(mut out, "}\n")
 

@@ -12,12 +12,31 @@ pub fn cli_has_e2e_self_test(args: [str]) -> bool {
     false
 }
 
-pub fn main() -> u8 needs { std.sys.Env } {
+// Checks whether the process command line contains `--e2e-full`.
+pub fn cli_has_e2e_full(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--e2e-full" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     // CLI fast-path: run deterministic E2E self-test without opening a GUI window.
     let args = std.os.args()
     if cli_has_e2e_self_test(args.view_of()) {
         let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
             run_e2e_self_test()
+        }
+        return rc.to_u8()
+    }
+    // CLI fast-path: run all 9 live acceptance flows + micro-timing receipts.
+    if cli_has_e2e_full(args.view_of()) {
+        let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+            run_e2e_full()
         }
         return rc.to_u8()
     }
