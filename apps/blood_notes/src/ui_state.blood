@@ -46,6 +46,13 @@ pub const EDITOR_CHAR_WIDTH: i32    = 9i32
 pub const EDITOR_PAD_X: i32         = 16i32
 pub const EDITOR_PAD_Y: i32         = 14i32
 
+// ---- Click-Anywhere Transparent Note Metrics (World-Space at 100%) ----
+pub const NOTE_GUTTER_WIDTH: i32    = 34i32
+pub const NOTE_PAD_X: i32           = 8i32
+pub const NOTE_PAD_Y: i32           = 6i32
+pub const NOTE_DEFAULT_W: f64       = 420.0
+pub const NOTE_MIN_H: f64           = 52.0
+
 // ---- Navigation Virtual Keys ----
 pub const BN_VK_BACK: u64           = 0x08u64
 pub const BN_VK_RETURN: u64         = 0x0Du64
@@ -97,6 +104,7 @@ pub struct RuntimeUiState {
     pub client_h: i32
     pub tab_rects: Vec<TabHitRect>
     pub new_tab_rect: ChromeRect
+    pub new_doc_tab_rect: ChromeRect
     pub sidebar_new_rect: ChromeRect
     pub sidebar_item_rects: Vec<SidebarHitRect>
     pub find_input_rect: ChromeRect
@@ -174,9 +182,15 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
     let (line0, col0) = vitae_doc.pt_byte_to_line_col(app.tabs[0u64].doc.active_text, end_byte)
     app.tabs[0u64].doc.caret_byte = end_byte
 
-    // Keep canvas_board clean of redundant welcome TextCard boxes so the user
-    // immediately sees the borderless Notepad++-style 1 2 3 ... live lines.
+    // Initial welcome note lives directly on the infinite 2D canvas as a
+    // transparent numbered TextCard so the user can immediately type or dictate on launch.
     let init_board = vitae_doc.canvas_board_new()
+    let welcome_id = vitae_doc.canvas_add_text_card_at(mut init_board, 48.0, 36.0, welcome.clone())
+    if init_board.cards.len() > 0u64 {
+        init_board.cards[0u64].w = 640.0
+        init_board.cards[0u64].h = 260.0
+        ui_card_auto_grow_height(mut init_board.cards[0u64])
+    }
 
     RuntimeUiState {
         app: app,
@@ -208,6 +222,7 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         client_h: 800i32,
         tab_rects: Vec.new<TabHitRect>(),
         new_tab_rect: empty_rect(),
+        new_doc_tab_rect: empty_rect(),
         sidebar_new_rect: empty_rect(),
         sidebar_item_rects: Vec.new<SidebarHitRect>(),
         find_input_rect: empty_rect(),
@@ -232,7 +247,7 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         world_ink_dragging: false,
         selected_card_id: "",
         selected_conn_id: "",
-        editing_card_id: "",
+        editing_card_id: welcome_id,
         dragging_card_id: "",
         resizing_card_id: "",
         drag_offset_wx: 0.0,
@@ -250,8 +265,8 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         active_video_frame_seq: 0u64,
         fullscreen_card_id: "",
         rec_ctx: 0u64,
-        editing_caret_byte: 0u64,
-        editing_sel_anchor: 0u64,
+        editing_caret_byte: end_byte,
+        editing_sel_anchor: end_byte,
         armed_click_active: false,
         armed_world_x: 0.0,
         armed_world_y: 0.0,
@@ -505,25 +520,45 @@ pub fn ui_canvas_lbuttondblclk(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
 pub fn ui_active_text_card_caret_screen(ui: RuntimeUiState) -> (i32, i32, bool) {
     let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
     let vp = ui_canvas_viewport_rect(layout, ui)
-    if ui.editing_card_id == "" {
-        if ui_has_active_tab(ui) {
-            let cx = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + (ui.caret_col.to_i32() * EDITOR_CHAR_WIDTH)
-            let cy = vp.y + EDITOR_PAD_Y - ui.scroll_y + (ui.caret_line.to_i32() * EDITOR_LINE_HEIGHT)
-            return (cx, cy, true)
+    if ui_active_tab_is_canvas(ui) {
+        if ui.editing_card_id != "" {
+            match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+                .Some(ci) => {
+                    let card = ui.canvas_board.cards[ci]
+                    let z = ui.canvas_board.camera.zoom
+                    let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
+                    let is_txt = ui_card_is_text_body(card.kind)
+                    if is_txt {
+                        let (ln, col_b) = ui_byte_to_line_col_str(card.body, ui.editing_caret_byte)
+                        let gutter_px = (NOTE_GUTTER_WIDTH.to_f64() * z).to_i32()
+                        let pad_x = (NOTE_PAD_X.to_f64() * z).to_i32()
+                        let pad_y = (NOTE_PAD_Y.to_f64() * z).to_i32()
+                        let lh = (EDITOR_LINE_HEIGHT.to_f64() * z).to_i32()
+                        let cw = (EDITOR_CHAR_WIDTH.to_f64() * z).to_i32()
+                        let cx = x0.to_i32() + gutter_px + pad_x + (col_b.to_i32() * (if cw > 1i32 { cw } else { 1i32 }))
+                        let cy = y0.to_i32() + pad_y + (ln.to_i32() * (if lh > 1i32 { lh } else { 1i32 }))
+                        return (cx, cy, true)
+                    }
+                    let c_pos = ui.editing_caret_byte.to_i32()
+                    let cx = x0.to_i32() + 12i32 + c_pos * 7i32
+                    let cy = y0.to_i32() + 10i32
+                    return (cx, cy, true)
+                }
+                .None => {}
+            }
+        }
+        if ui.armed_click_active {
+            let (ax, ay) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.armed_world_x, ui.armed_world_y, vp.x.to_f64(), vp.y.to_f64())
+            return (ax.to_i32(), ay.to_i32(), true)
         }
         return (0i32, 0i32, false)
     }
-    match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
-        .Some(ci) => {
-            let card = ui.canvas_board.cards[ci]
-            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
-            let c_pos = ui.editing_caret_byte.to_i32()
-            let cx = x0.to_i32() + 12i32 + (c_pos % 28i32) * 7i32
-            let cy = y0.to_i32() + 10i32 + (c_pos / 28i32) * 18i32
-            (cx, cy, true)
-        }
-        .None => (0i32, 0i32, false)
+    if ui_has_active_tab(ui) {
+        let cx = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + (ui.caret_col.to_i32() * EDITOR_CHAR_WIDTH)
+        let cy = vp.y + EDITOR_PAD_Y - ui.scroll_y + (ui.caret_line.to_i32() * EDITOR_LINE_HEIGHT)
+        return (cx, cy, true)
     }
+    (0i32, 0i32, false)
 }
 
 pub fn ui_select_all(mut ui: RuntimeUiState) {
@@ -760,6 +795,132 @@ priv fn ui_canvas_find_card_idx(board: vitae_doc.CanvasBoard, card_id: str) -> O
     .None
 }
 
+priv fn ui_count_text_lines(s: str) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let lines: u64 = 1u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            lines += 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+pub fn ui_byte_to_line_col_str(s: str, byte_pos: u64) -> (u64, u64) {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let limit = if byte_pos > n { n } else { byte_pos }
+    let line: u64 = 0u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if b[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line, limit - line_start)
+}
+
+pub fn ui_line_col_to_byte_str(s: str, target_line: u64, target_col_bytes: u64) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let cur_line: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && cur_line < target_line {
+        if b[i] == 10u8 {
+            cur_line += 1u64
+        }
+        i += 1u64
+    }
+    let line_start = i
+    let line_end = i
+    while line_end < n && b[line_end] != 10u8 {
+        line_end += 1u64
+    }
+    let max_col = line_end - line_start
+    let col = if target_col_bytes > max_col { max_col } else { target_col_bytes }
+    let pos = line_start + col
+    while pos > line_start && pos < n && (b[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1u64
+    }
+    pos
+}
+
+pub fn ui_card_auto_grow_height(mut card: vitae_doc.CanvasCard) {
+    let lines = ui_count_text_lines(card.body)
+    let needed = (lines.to_i32() * EDITOR_LINE_HEIGHT + NOTE_PAD_Y * 2i32 + 12i32).to_f64()
+    let eff = if needed < NOTE_MIN_H { NOTE_MIN_H } else { needed }
+    if card.h < eff {
+        card.h = eff
+    }
+}
+
+pub fn ui_active_tab_is_canvas(ui: RuntimeUiState) -> bool {
+    ui_has_active_tab(ui) && ui.app.tabs[ui.app.active_tab].is_vitae
+}
+
+pub fn ui_new_plain_doc_tab(mut ui: RuntimeUiState) -> u64 {
+    let n = ui.app.next_tab_id
+    ui.app.next_tab_id = n + 1u64
+    let title = "Doc ${n}.txt"
+    let doc = vitae_doc.Document {
+        mode: vitae_doc.DocMode.Plain,
+        line_ending: vitae_doc.LineEnding.Lf,
+        has_utf8_bom: false,
+        title: title.clone(),
+        theme: ui.app.theme,
+        active_text: vitae_doc.piece_table_from_str(""),
+        blocks: Vec.new<vitae_doc.Block>(),
+        caret_byte: 0u64,
+        scroll_y: 0.0,
+    }
+    ui.app.tabs.push(TabEntry {
+        id: n,
+        path: "",
+        title: title.clone(),
+        doc: doc,
+        dirty: false,
+        is_vitae: false,
+        encoding: "UTF-8",
+        line_ending_label: "LF",
+    })
+    ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+    ui.app.status_message = "New doc: ${title}"
+    n
+}
+
+priv fn ui_spawn_note_at_armed(mut ui: RuntimeUiState) -> bool {
+    if !ui.armed_click_active {
+        return false
+    }
+    vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+    let new_id = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, ui.armed_world_x, ui.armed_world_y, "")
+    match ui_canvas_find_card_idx(ui.canvas_board, new_id) {
+        .Some(ci) => {
+            ui.canvas_board.cards[ci].w = NOTE_DEFAULT_W
+            ui.canvas_board.cards[ci].h = NOTE_MIN_H
+        }
+        .None => {}
+    }
+    ui.armed_click_active = false
+    ui.selected_card_id = ""
+    ui.editing_card_id = new_id
+    ui.editing_caret_byte = 0u64
+    ui.editing_sel_anchor = 0u64
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    if ui_has_active_tab(ui) {
+        ui.app.tabs[ui.app.active_tab].dirty = true
+    }
+    true
+}
+
 priv fn ui_card_is_text_body(kind: vitae_doc.CanvasCardKind) -> bool {
     match kind {
         .TextCard => true
@@ -783,6 +944,34 @@ priv fn ui_splice_utf8(s: str, start_b: u64, end_b: u64, insert: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+priv fn ui_sync_text_cards_to_active_doc(mut ui: RuntimeUiState) {
+    if !ui_active_tab_is_canvas(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let combined = std.bytes.Bytes.new()
+    let first_t = true
+    let ci: u64 = 0u64
+    while ci < ui.canvas_board.cards.len() {
+        if ui.canvas_board.cards[ci].kind == vitae_doc.CanvasCardKind.TextCard {
+            if !first_t {
+                combined.push_byte(10u8)
+                combined.push_byte(10u8)
+            }
+            let tb = std.bytes.of_str(ui.canvas_board.cards[ci].body)
+            if tb.len() > 0u64 {
+                combined.push_bytes(tb.view_of())
+            }
+            first_t = false
+        }
+        ci += 1u64
+    }
+    if !first_t {
+        let merged_str = try { combined.to_str()? } catch { std.Malformed { .. } => "" }
+        ui.app.tabs[idx].doc.active_text = vitae_doc.piece_table_from_str(merged_str)
+    }
+}
+
 priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> bool {
     let target = if ui.editing_card_id != "" { ui.editing_card_id.clone() } else { ui.selected_card_id.clone() }
     if target == "" {
@@ -804,6 +993,7 @@ priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> 
             let new_caret = lo + std.bytes.of_str(text).len()
             if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
                 ui.canvas_board.cards[ci].body = updated
+                ui_card_auto_grow_height(mut ui.canvas_board.cards[ci])
             } else {
                 ui.canvas_board.cards[ci].title = updated
             }
@@ -811,6 +1001,9 @@ priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> 
             ui.editing_caret_byte = new_caret
             ui.editing_sel_anchor = new_caret
             ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui_sync_text_cards_to_active_doc(mut ui)
+            }
             if ui_has_active_tab(ui) {
                 ui.app.tabs[ui.app.active_tab].dirty = true
             }
@@ -863,6 +1056,9 @@ priv fn ui_canvas_backspace_selected_card(mut ui: RuntimeUiState) -> bool {
                 ui.editing_sel_anchor = prev
             }
             ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui_sync_text_cards_to_active_doc(mut ui)
+            }
             if ui_has_active_tab(ui) {
                 ui.app.tabs[ui.app.active_tab].dirty = true
             }
@@ -1084,6 +1280,12 @@ pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_
             k += 1u64
         }
     }
+    // Plain Wheel: Canvas tab pans infinitely; Plain Doc tab scrolls vertically
+    if ui_active_tab_is_canvas(ui) {
+        let step_y = (delta.to_f64() / 120.0) * 64.0
+        ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
+        return
+    }
     ui_scroll_wheel(mut ui, delta)
 }
 
@@ -1200,9 +1402,14 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
         ui.app.find.replacement = "${ui.app.find.replacement}${text}"
         return
     }
-    if ui.editing_card_id != "" || ui.selected_card_id != "" {
-        if ui_canvas_append_to_selected_card(mut ui, text) {
-            return
+    if ui_active_tab_is_canvas(ui) {
+        if ui.armed_click_active {
+            let _ = ui_spawn_note_at_armed(mut ui)
+        }
+        if ui.editing_card_id != "" || ui.selected_card_id != "" {
+            if ui_canvas_append_to_selected_card(mut ui, text) {
+                return
+            }
         }
     }
     ui.armed_click_active = false
@@ -1260,7 +1467,7 @@ pub fn ui_handle_enter(mut ui: RuntimeUiState) {
         ui.app.status_message = if lbl == "" { "Connector label cleared" } else { "Connector label: ${lbl}" }
         return
     }
-    if ui.selected_card_id != "" {
+    if ui_active_tab_is_canvas(ui) && (ui.editing_card_id != "" || ui.selected_card_id != "") {
         let _ = ui_canvas_append_to_selected_card(mut ui, "\n")
         return
     }
@@ -1291,7 +1498,7 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
         ui.app.find.replacement = pop_last_utf8_char(ui.app.find.replacement)
         return
     }
-    if ui.selected_card_id != "" {
+    if ui_active_tab_is_canvas(ui) && (ui.editing_card_id != "" || ui.selected_card_id != "") {
         if ui_canvas_backspace_selected_card(mut ui) {
             return
         }
@@ -1447,13 +1654,22 @@ pub fn ui_move_caret_ex(mut ui: RuntimeUiState, vk: u64, shift_held: bool) {
                         while p < n && (b[p] & 0xC0u8) == 0x80u8 { p = p + 1u64 }
                     }
                 } else if vk == BN_VK_HOME {
-                    p = 0u64
+                    let (ln, _) = ui_byte_to_line_col_str(cur, p)
+                    p = ui_line_col_to_byte_str(cur, ln, 0u64)
                 } else if vk == BN_VK_END {
-                    p = n
+                    let (ln, _) = ui_byte_to_line_col_str(cur, p)
+                    p = ui_line_col_to_byte_str(cur, ln, 1000000u64)
                 } else if vk == BN_VK_UP {
-                    p = if p > 28u64 { p - 28u64 } else { 0u64 }
+                    let (ln, col_b) = ui_byte_to_line_col_str(cur, p)
+                    if ln > 0u64 {
+                        p = ui_line_col_to_byte_str(cur, ln - 1u64, col_b)
+                    }
                 } else if vk == BN_VK_DOWN {
-                    p = if p + 28u64 < n { p + 28u64 } else { n }
+                    let (ln, col_b) = ui_byte_to_line_col_str(cur, p)
+                    let total_ln = ui_count_text_lines(cur)
+                    if ln + 1u64 < total_ln {
+                        p = ui_line_col_to_byte_str(cur, ln + 1u64, col_b)
+                    }
                 }
                 ui.editing_caret_byte = p
                 if !shift_held {
@@ -1826,6 +2042,10 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
             ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
             return .Handled
         }
+        if rect_hit(ui.new_doc_tab_rect, x, y) {
+            let _ = ui_new_plain_doc_tab(mut ui)
+            return .Handled
+        }
         for ti in 0u64..ui.tab_rects.len() {
             let tr = ui.tab_rects[ti]
             if rect_hit(tr.close_rect, x, y) {
@@ -1973,8 +2193,8 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
             }
         }
 
-        // 6a. Infinite 2D Canvas Mode
-        {
+        // 6a. Infinite 2D Canvas Mode (Vitae / Canvas tabs)
+        if ui_active_tab_is_canvas(ui) {
             let vp = ui_canvas_viewport_rect(layout, ui)
             if ui.space_held {
                 ui_canvas_pan_begin(mut ui, x, y)
@@ -2059,11 +2279,17 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                                 return .Handled
                             }
                             if is_txt {
-                                let rel_x = if x > cr.x + 12i32 { x - (cr.x + 12i32) } else { 0i32 }
-                                let rel_y = if y > cr.y + 10i32 { y - (cr.y + 10i32) } else { 0i32 }
-                                let approx = ((rel_y / 18i32) * 28i32 + (rel_x / 7i32)).to_u64()
-                                let body_len = std.bytes.of_str(c.body).len()
-                                let clamped = if approx > body_len { body_len } else { approx }
+                                let z = ui.canvas_board.camera.zoom
+                                let gutter_px = (NOTE_GUTTER_WIDTH.to_f64() * z).to_i32()
+                                let pad_x = (NOTE_PAD_X.to_f64() * z).to_i32()
+                                let pad_y = (NOTE_PAD_Y.to_f64() * z).to_i32()
+                                let lh = if (EDITOR_LINE_HEIGHT.to_f64() * z).to_i32() > 1i32 { (EDITOR_LINE_HEIGHT.to_f64() * z).to_i32() } else { 1i32 }
+                                let cw = if (EDITOR_CHAR_WIDTH.to_f64() * z).to_i32() > 1i32 { (EDITOR_CHAR_WIDTH.to_f64() * z).to_i32() } else { 1i32 }
+                                let rel_x = if x > cr.x + gutter_px + pad_x { x - (cr.x + gutter_px + pad_x) } else { 0i32 }
+                                let rel_y = if y > cr.y + pad_y { y - (cr.y + pad_y) } else { 0i32 }
+                                let line_idx = (rel_y / lh).to_u64()
+                                let col_idx = ((rel_x + cw / 2i32) / cw).to_u64()
+                                let clamped = ui_line_col_to_byte_str(c.body, line_idx, col_idx)
                                 ui.editing_caret_byte = clamped
                                 ui.editing_sel_anchor = clamped
                             } else {
@@ -2118,43 +2344,16 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                             return .Handled
                         }
                         .None => {
-                            // Never spawn a clunky TextCard box on empty canvas click!
-                            // Immediately place the borderless Notepad++ numbered-line caret.
+                            // Arm click-anywhere spot on the infinite 2D canvas!
+                            // Typing (WM_CHAR) or dictation spawns a transparent numbered TextCard right at (wx, wy).
                             ui.selected_card_id = ""
                             ui.editing_card_id = ""
                             ui.editing_caret_byte = 0u64
                             ui.editing_sel_anchor = 0u64
-                            ui.armed_click_active = false
-                            if ui_has_active_tab(ui) {
-                                let idx = ui.app.active_tab
-                                let text_x = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X
-                                let text_y = vp.y + EDITOR_PAD_Y - ui.scroll_y
-                                let rel_y = y - text_y
-                                let line_idx: u64 = if rel_y > 0i32 { (rel_y / EDITOR_LINE_HEIGHT).to_u64() } else { 0u64 }
-                                let rel_x = x - text_x
-                                let col_idx: u64 = if rel_x > 0i32 { ((rel_x + EDITOR_CHAR_WIDTH / 2i32) / EDITOR_CHAR_WIDTH).to_u64() } else { 0u64 }
-                                let total_lines = vitae_doc.pt_line_count(ui.app.tabs[idx].doc.active_text)
-                                if line_idx >= total_lines && line_idx < total_lines + 40u64 {
-                                    let add_count = (line_idx + 1u64) - total_lines
-                                    let nl_buf = std.bytes.Bytes.new()
-                                    let ni: u64 = 0u64
-                                    while ni < add_count {
-                                        nl_buf.push_byte(10u8)
-                                        ni += 1u64
-                                    }
-                                    let nl_str = try { nl_buf.to_str()? } catch { std.Malformed { .. } => "\n" }
-                                    let end_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
-                                    let after_b = end_b + std.bytes.of_str(nl_str).len()
-                                    vitae_doc.pt_insert_tx(mut ui.app.tabs[idx].doc.active_text, end_b, nl_str, end_b, after_b, true)
-                                    ui.app.tabs[idx].dirty = true
-                                }
-                                let pt = ui.app.tabs[idx].doc.active_text
-                                ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, line_idx, col_idx)
-                                ui.sel_anchor_byte = ui.caret_byte
-                                ui.last_edit_kind = LAST_EDIT_TEXT
-                                ui_sync_caret(mut ui)
-                                ui.app.status_message = "Ln ${ui.caret_line + 1u64}, Col ${ui.caret_col + 1u64}"
-                            }
+                            ui.armed_click_active = true
+                            ui.armed_world_x = wx
+                            ui.armed_world_y = wy
+                            ui.app.status_message = "Click armed — start typing or dictating"
                             return .Handled
                         }
                     }

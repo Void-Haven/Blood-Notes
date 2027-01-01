@@ -502,7 +502,32 @@ pub fn action_save_active_tab(mut ui: RuntimeUiState) needs { blood_win_storage.
     if ui.app.tabs[idx].is_vitae && target.ends_with(".vitae") {
         let note = vitae_doc.doc_to_note_json(ui.app.tabs[idx].doc)
         let synced_note = if ui.canvas_board.cards.len() > 0u64 {
-            vitae_doc.canvas_sync_to_note_json(ui.canvas_board, note)
+            let sn = vitae_doc.canvas_sync_to_note_json(ui.canvas_board, note)
+            let synced_doc = vitae_doc.doc_from_note_json(sn)
+            // Keep active_text synced with the canvas TextCards for lossless plain/markdown export.
+            let combined = std.bytes.Bytes.new()
+            let first_t = true
+            let ci: u64 = 0u64
+            while ci < ui.canvas_board.cards.len() {
+                if ui.canvas_board.cards[ci].kind == vitae_doc.CanvasCardKind.TextCard {
+                    if !first_t {
+                        combined.push_byte(10u8)
+                        combined.push_byte(10u8)
+                    }
+                    let tb = std.bytes.of_str(ui.canvas_board.cards[ci].body)
+                    if tb.len() > 0u64 {
+                        combined.push_bytes(tb.view_of())
+                    }
+                    first_t = false
+                }
+                ci += 1u64
+            }
+            if !first_t {
+                let merged_str = try { combined.to_str()? } catch { std.Malformed { .. } => "" }
+                synced_doc.active_text = vitae_doc.piece_table_from_str(merged_str)
+            }
+            ui.app.tabs[idx].doc = synced_doc
+            sn
         } else {
             note
         }
