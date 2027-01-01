@@ -1,0 +1,415 @@
+namespace blood_win_sapi
+
+// ============================================================================
+// Pure-Blood 0.0.26 Windows SAPI5 Text-to-Speech (ISpVoice)
+//
+// Zero C/C++ shims, zero external dependencies, COM vtable slots verified
+// against Windows SDK 10.0.26100.0 sapi.h (ISpVoiceVtbl).
+// ============================================================================
+
+// ---- COM Constants ----
+pub const COINIT_MULTITHREADED: u32 = 0x0u32
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const CLSCTX_ALL: u32 = 23u32
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+pub const INFINITE_TIMEOUT_MS: u32 = 0xFFFFFFFFu32
+
+// ---- SAPI5 Rate & Volume Bounds ----
+pub const RATE_MIN: i32 = -10i32
+pub const RATE_MAX: i32 = 10i32
+pub const VOLUME_MIN: u16 = 0u16
+pub const VOLUME_MAX: u16 = 100u16
+
+// ---- SAPI5 SPEAKFLAGS (verified against Windows SDK sapi.h) ----
+pub const SPF_DEFAULT: u32 = 0u32
+pub const SPF_ASYNC: u32 = 1u32
+pub const SPF_PURGEBEFORESPEAK: u32 = 2u32
+pub const SPF_IS_FILENAME: u32 = 4u32
+pub const SPF_IS_XML: u32 = 8u32
+pub const SPF_IS_NOT_XML: u32 = 16u32
+pub const SPF_PERSIST_XML: u32 = 32u32
+pub const SPF_NLP_SPEAK_PUNC: u32 = 64u32
+pub const SPF_PARSE_SAPI: u32 = 128u32
+pub const SPF_PARSE_SSML: u32 = 256u32
+pub const SPF_PARSE_AUTODETECT: u32 = 0u32
+pub const SPF_NLP_MASK: u32 = 64u32
+pub const SPF_PARSE_MASK: u32 = 384u32
+pub const SPF_VOICE_MASK: u32 = 511u32
+pub const SPF_UNUSED_FLAGS: u32 = 0xFFFFFE00u32
+
+// ---- ISpVoice COM Vtable Slot Indices (Windows SDK sapi.h ISpVoiceVtbl) ----
+priv const VTBL_RELEASE: u64 = 2u64
+priv const VTBL_PAUSE: u64 = 16u64
+priv const VTBL_RESUME: u64 = 17u64
+priv const VTBL_SPEAK: u64 = 20u64
+priv const VTBL_SET_RATE: u64 = 28u64
+priv const VTBL_GET_RATE: u64 = 29u64
+priv const VTBL_SET_VOLUME: u64 = 30u64
+priv const VTBL_GET_VOLUME: u64 = 31u64
+priv const VTBL_WAIT_UNTIL_DONE: u64 = 32u64
+
+// ---- Win32 GUID Layout ----
+@repr(C) @derive(Copy)
+pub struct Guid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+// CLSID_SpVoice: {96749377-3391-11D2-9EE3-00C04F797396}
+pub fn clsid_sp_voice() -> Guid {
+    Guid {
+        data1: 0x96749377u32,
+        data2: 0x3391u16,
+        data3: 0x11D2u16,
+        data4: [0x9Eu8, 0xE3u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0x73u8, 0x96u8],
+    }
+}
+
+// IID_ISpVoice: {6C44DF74-72B9-4992-A1EC-EF996E0422D4}
+pub fn iid_isp_voice() -> Guid {
+    Guid {
+        data1: 0x6C44DF74u32,
+        data2: 0x72B9u16,
+        data3: 0x4992u16,
+        data4: [0xA1u8, 0xECu8, 0xEFu8, 0x99u8, 0x6Eu8, 0x04u8, 0x22u8, 0xD4u8],
+    }
+}
+
+pub fn guid_eq(a: Guid, b: Guid) -> bool {
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 {
+        return false
+    }
+    for i in 0..8 {
+        if a.data4[i] != b.data4[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Error Type ----
+@derive(Copy, Eq)
+pub enum SapiError {
+    CoInitFailed { hr: i32 }
+    CoCreateFailed { hr: i32 }
+    ComFailed { hr: i32 }
+    Closed
+}
+
+// ---- Pure Helpers ----
+
+/// Clamp a SAPI5 speaking rate into the valid [-10, 10] range.
+pub fn clamp_rate(rate: i32) -> i32 {
+    if rate < RATE_MIN {
+        return RATE_MIN
+    }
+    if rate > RATE_MAX {
+        return RATE_MAX
+    }
+    rate
+}
+
+/// Clamp a SAPI5 volume level into the valid [0, 100] range.
+pub fn clamp_volume(vol: u16) -> u16 {
+    if vol > VOLUME_MAX {
+        return VOLUME_MAX
+    }
+    vol
+}
+
+/// Classify a CoInitializeEx HRESULT:
+/// - Returns .Some(true) on S_OK / S_FALSE (caller must call CoUninitialize)
+/// - Returns .Some(false) on RPC_E_CHANGED_MODE (COM already initialized; do NOT uninitialize)
+/// - Returns .None on any other failure HRESULT
+pub fn coinit_needs_uninit(hr: i32) -> Option<bool> {
+    if hr == S_OK || hr == S_FALSE {
+        return .Some(true)
+    }
+    if hr == RPC_E_CHANGED_MODE {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Convert a UTF-8 Blood string into a NUL-terminated UTF-16LE buffer.
+/// Handles BMP code points and supplementary-plane surrogate pairs.
+/// Strips embedded NUL code points (U+0000) so callers cannot truncate
+/// wide strings prior to the trailing terminator.
+pub fn utf8_to_utf16_z(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(text.len() + 1u64)
+    for cp in text.chars() {
+        if cp == 0u32 {
+            continue
+        }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+// ---- External FFI Services (Blood 0.0.26 rule: @indirect methods isolated) ----
+
+pub extern service SapiOle32 {
+    fn CoInitializeEx(pv_reserved: u64, dw_co_init: u32) -> i32 = "CoInitializeEx";
+    fn CoCreateInstance(rclsid: Guid, p_unk_outer: u64, dw_cls_context: u32, riid: Guid, mut ppv: u64) -> i32 = "CoCreateInstance";
+    fn CoUninitialize() = "CoUninitialize";
+}
+
+pub extern service SapiComVtbl {
+    @indirect fn release(fp: u64, this: u64) -> u32;
+    @indirect fn call0_hr(fp: u64, this: u64) -> i32;
+    @indirect fn speak_null(fp: u64, this: u64, pwcs: u64, dw_flags: u32, pul_stream_number: u64) -> i32;
+    @indirect fn speak_w(fp: u64, this: u64, @ptr pwcs: [u16], dw_flags: u32, pul_stream_number: u64) -> i32;
+    @indirect fn set_rate(fp: u64, this: u64, rate: i32) -> i32;
+    @indirect fn get_rate(fp: u64, this: u64, mut rate: i32) -> i32;
+    @indirect fn set_volume(fp: u64, this: u64, vol: u16) -> i32;
+    @indirect fn get_volume(fp: u64, this: u64, mut vol: u16) -> i32;
+    @indirect fn wait_until_done(fp: u64, this: u64, ms_timeout: u32) -> i32;
+}
+
+priv fn vtbl_slot(obj_addr: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl_addr = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj_addr))
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl_addr), slot))
+}
+
+// ---- SpVoice Handle ----
+
+pub struct SpVoice {
+    priv ptr: u64
+    priv did_co: bool
+}
+
+/// Instantiate a live SAPI5 ISpVoice COM object.
+/// Initializes COM with COINIT_APARTMENTTHREADED and handles RPC_E_CHANGED_MODE safely.
+pub fn SpVoice.create() -> SpVoice needs { SapiOle32, std.Unsafe } fails { SapiError } {
+    let init_hr = SapiOle32.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED)
+    let .Some(did_co) = coinit_needs_uninit(init_hr) else {
+        fail .CoInitFailed { hr: init_hr }
+    }
+
+    let voice: u64 = 0u64
+    let hr = SapiOle32.CoCreateInstance(
+        clsid_sp_voice(),
+        0u64,
+        CLSCTX_ALL,
+        iid_isp_voice(),
+        mut voice,
+    )
+    if hr < 0i32 || voice == 0u64 {
+        if did_co {
+            SapiOle32.CoUninitialize()
+        }
+        fail .CoCreateFailed { hr: hr }
+    }
+
+    SpVoice { ptr: voice, did_co: did_co }
+}
+
+/// Construct an already-closed SpVoice handle (useful for sentinel / unit testing).
+pub fn SpVoice.closed() -> SpVoice {
+    SpVoice { ptr: 0u64, did_co: false }
+}
+
+/// Returns true if the underlying ISpVoice COM pointer is active.
+pub fn SpVoice.is_open(v: SpVoice) -> bool {
+    v.ptr != 0u64
+}
+
+/// Returns the raw ISpVoice COM pointer address (0 when closed).
+pub fn SpVoice.raw_ptr(v: SpVoice) -> u64 {
+    v.ptr
+}
+
+/// Speak UTF-8 text with explicit SAPI5 SPF_* flags.
+pub fn SpVoice.speak(v: SpVoice, text: str, flags: u32) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let wtext = utf8_to_utf16_z(text)
+    let hr = SapiComVtbl.speak_w(
+        vtbl_slot(v.ptr, VTBL_SPEAK),
+        v.ptr,
+        wtext.view_of(),
+        flags,
+        0u64,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Speak UTF-8 text synchronously (blocks until speech completes).
+pub fn SpVoice.speak_sync(v: SpVoice, text: str) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    v.speak(text, SPF_DEFAULT | SPF_IS_NOT_XML)?
+}
+
+/// Speak UTF-8 text asynchronously, purging any queued utterance first.
+pub fn SpVoice.speak_async(v: SpVoice, text: str) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    v.speak(text, SPF_ASYNC | SPF_PURGEBEFORESPEAK | SPF_IS_NOT_XML)?
+}
+
+/// Immediately stop active speech and purge any pending utterances.
+pub fn SpVoice.stop(v: SpVoice) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let hr = SapiComVtbl.speak_null(
+        vtbl_slot(v.ptr, VTBL_SPEAK),
+        v.ptr,
+        0u64,
+        SPF_ASYNC | SPF_PURGEBEFORESPEAK,
+        0u64,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Set speaking rate (clamped to -10..=10).
+pub fn SpVoice.set_rate(v: SpVoice, rate: i32) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let clamped = clamp_rate(rate)
+    let hr = SapiComVtbl.set_rate(
+        vtbl_slot(v.ptr, VTBL_SET_RATE),
+        v.ptr,
+        clamped,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Query the current speaking rate (-10..=10).
+pub fn SpVoice.get_rate(v: SpVoice) -> i32 needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let rate: i32 = 0i32
+    let hr = SapiComVtbl.get_rate(
+        vtbl_slot(v.ptr, VTBL_GET_RATE),
+        v.ptr,
+        mut rate,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+    rate
+}
+
+/// Set output volume (clamped to 0..=100).
+pub fn SpVoice.set_volume(v: SpVoice, vol: u16) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let clamped = clamp_volume(vol)
+    let hr = SapiComVtbl.set_volume(
+        vtbl_slot(v.ptr, VTBL_SET_VOLUME),
+        v.ptr,
+        clamped,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Query the current output volume (0..=100).
+pub fn SpVoice.get_volume(v: SpVoice) -> u16 needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let vol: u16 = 0u16
+    let hr = SapiComVtbl.get_volume(
+        vtbl_slot(v.ptr, VTBL_GET_VOLUME),
+        v.ptr,
+        mut vol,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+    vol
+}
+
+/// Pause speech output.
+pub fn SpVoice.pause(v: SpVoice) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let hr = SapiComVtbl.call0_hr(
+        vtbl_slot(v.ptr, VTBL_PAUSE),
+        v.ptr,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Resume paused speech output.
+pub fn SpVoice.resume(v: SpVoice) needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let hr = SapiComVtbl.call0_hr(
+        vtbl_slot(v.ptr, VTBL_RESUME),
+        v.ptr,
+    )
+    if hr < 0i32 {
+        fail .ComFailed { hr: hr }
+    }
+}
+
+/// Wait up to `timeout_ms` milliseconds for asynchronous speech to complete.
+/// Returns true on S_OK (completed), false on S_FALSE (timed out).
+pub fn SpVoice.wait_until_done(v: SpVoice, timeout_ms: u32) -> bool needs { SapiComVtbl, std.Unsafe } fails { SapiError } {
+    if v.ptr == 0u64 {
+        fail .Closed
+    }
+    let hr = SapiComVtbl.wait_until_done(
+        vtbl_slot(v.ptr, VTBL_WAIT_UNTIL_DONE),
+        v.ptr,
+        timeout_ms,
+    )
+    if hr == S_OK {
+        return true
+    }
+    if hr == S_FALSE {
+        return false
+    }
+    fail .ComFailed { hr: hr }
+}
+
+/// Release the ISpVoice COM object and uninitialize COM if owned.
+/// Safe to call more than once (idempotent).
+pub fn SpVoice.close(mut v: SpVoice) needs { SapiOle32, SapiComVtbl, std.Unsafe } {
+    if v.ptr != 0u64 {
+        let _ = SapiComVtbl.release(vtbl_slot(v.ptr, VTBL_RELEASE), v.ptr)
+        v.ptr = 0u64
+    }
+    if v.did_co {
+        SapiOle32.CoUninitialize()
+        v.did_co = false
+    }
+}
+
+/// Probe whether SAPI5 ISpVoice can be instantiated and cleanly released.
+pub fn probe() -> bool needs { SapiOle32, SapiComVtbl, std.Unsafe } {
+    let voice = try SpVoice.create()
+    match voice {
+        .Ok(v) => {
+            v.close()
+            true
+        }
+        .Err(_) => false,
+    }
+}

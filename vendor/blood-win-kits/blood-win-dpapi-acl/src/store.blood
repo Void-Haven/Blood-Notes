@@ -1,0 +1,325 @@
+namespace blood_win_dpapi_acl
+
+// ---- Envelope & SDDL Constants ----
+pub const ENVELOPE_MAGIC: u32 = 0x4C434144 // 'DACL' LE
+pub const ENVELOPE_VERSION: u32 = 1
+pub const ENVELOPE_HEADER_BYTES: u64 = 24
+pub const OWNER_ONLY_SDDL: str = "D:P(A;;FA;;;OW)"
+
+// ---- Internal Byte / Wrapping Arithmetic Helpers ----
+priv fn wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    let mask32: u64 = 0xFFFFFFFFu64
+    let a_lo = a & mask32
+    let a_hi = a >> 32
+    let b_lo = b & mask32
+    let b_hi = b >> 32
+    let p0 = a_lo * b_lo
+    let p1 = (a_lo * b_hi) & mask32
+    let p2 = (a_hi * b_lo) & mask32
+    let hi = ((p0 >> 32) + p1 + p2) & mask32
+    (hi << 32) | (p0 & mask32)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    let x = v.to_u64()
+    out.push((x & 0xFFu64).to_u8())
+    out.push(((x >> 8) & 0xFFu64).to_u8())
+    out.push(((x >> 16) & 0xFFu64).to_u8())
+    out.push(((x >> 24) & 0xFFu64).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8) & 0xFFu64).to_u8())
+    out.push(((v >> 16) & 0xFFu64).to_u8())
+    out.push(((v >> 24) & 0xFFu64).to_u8())
+    out.push(((v >> 32) & 0xFFu64).to_u8())
+    out.push(((v >> 40) & 0xFFu64).to_u8())
+    out.push(((v >> 48) & 0xFFu64).to_u8())
+    out.push(((v >> 56) & 0xFFu64).to_u8())
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u64()
+    let b1 = data[off + 1u64].to_u64()
+    let b2 = data[off + 2u64].to_u64()
+    let b3 = data[off + 3u64].to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let b0 = data[off].to_u64()
+    let b1 = data[off + 1u64].to_u64()
+    let b2 = data[off + 2u64].to_u64()
+    let b3 = data[off + 3u64].to_u64()
+    let b4 = data[off + 4u64].to_u64()
+    let b5 = data[off + 5u64].to_u64()
+    let b6 = data[off + 6u64].to_u64()
+    let b7 = data[off + 7u64].to_u64()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) |
+        (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+}
+
+// ---- FNV-1a 64-Bit Integrity Hash & Binary Envelope ----
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0u64..data.len() {
+        h = wrapping_mul_u64(h ^ data[i].to_u64(), prime)
+    }
+    h
+}
+
+pub fn encode_envelope(payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(ENVELOPE_HEADER_BYTES + payload.len())
+    let checksum = fnv1a_64(payload)
+    push_u32_le(mut out, ENVELOPE_MAGIC)
+    push_u32_le(mut out, ENVELOPE_VERSION)
+    push_u64_le(mut out, payload.len())
+    push_u64_le(mut out, checksum)
+    for i in 0u64..payload.len() {
+        out.push(payload[i])
+    }
+    out
+}
+
+pub fn decode_envelope(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < ENVELOPE_HEADER_BYTES {
+        return .None
+    }
+    let magic = read_u32_le(data, 0u64)
+    let version = read_u32_le(data, 4u64)
+    let payload_len = read_u64_le(data, 8u64)
+    let expected_hash = read_u64_le(data, 16u64)
+    if magic != ENVELOPE_MAGIC || version != ENVELOPE_VERSION {
+        return .None
+    }
+    if ENVELOPE_HEADER_BYTES + payload_len != data.len() {
+        return .None
+    }
+    let payload_slice = data[ENVELOPE_HEADER_BYTES..data.len()]
+    if fnv1a_64(payload_slice) != expected_hash {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(payload_len)
+    for i in 0u64..payload_len {
+        out.push(payload_slice[i])
+    }
+    .Some(move out)
+}
+
+// ---- Memory Wiping Helpers ----
+pub fn wipe_bytes(mut buf: [u8]) needs { DpapiCMem } {
+    secure_zero_slice(mut buf)
+}
+
+pub fn wipe_u8_vec(mut buf: Vec<u8>) needs { DpapiCMem } {
+    let n = buf.len()
+    if n > 0u64 {
+        secure_zero_slice(mut buf.items.slice_mut(0u64, n))
+    }
+    buf.clear()
+}
+
+pub fn wipe_u16_vec(mut buf: Vec<u16>) needs { DpapiCMem } {
+    let n = buf.len()
+    if n > 0u64 {
+        secure_zero_u16_slice(mut buf.items.slice_mut(0u64, n))
+    }
+    buf.clear()
+}
+
+// ---- Owner-Only SDDL Security Descriptor ----
+pub fn create_owner_only_sd() -> Option<u64> needs { DpapiWin } {
+    let sddl_w = utf8_to_utf16_vec(OWNER_ONLY_SDDL)
+    let sd: u64 = 0u64
+    let ok = DpapiWin.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl_w.view_of(),
+        SDDL_REVISION_1,
+        mut sd,
+        0u64
+    )
+    keep_u16(sddl_w)
+    if ok == 0i32 || sd == 0u64 {
+        if sd != 0u64 {
+            let _ = DpapiWin.LocalFree(sd)
+        }
+        return .None
+    }
+    .Some(sd)
+}
+
+pub fn free_sd(sd: u64) needs { DpapiWin } {
+    if sd != 0u64 {
+        let _ = DpapiWin.LocalFree(sd)
+    }
+}
+
+// ---- Atomic Owner-Only File Persistence ----
+priv fn write_bytes_to_handle(h: u64, data: [u8]) -> bool needs { DpapiWin } {
+    let total = data.len()
+    let written_total: u64 = 0u64
+    while written_total < total {
+        let rem = total - written_total
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let wrote: u32 = 0u32
+        let slice = data[written_total..(written_total + chunk.to_u64())]
+        if DpapiWin.WriteFile(h, slice, chunk, mut wrote, 0u64) == 0i32 || wrote == 0u32 {
+            return false
+        }
+        written_total += wrote.to_u64()
+    }
+    DpapiWin.FlushFileBuffers(h) != 0i32
+}
+
+priv fn open_owner_only_write_w(wpath: [u16]) -> u64 needs { DpapiWin, DpapiCMem } {
+    let sd_opt = create_owner_only_sd()
+    let sd: u64 = match sd_opt {
+        .Some(v) => v,
+        .None => return INVALID_HANDLE_VALUE,
+    }
+    let sa_buf = Vec.filled<u8>(24u64, 0u8)
+    let sb = sa_buf.items.slice_mut(0u64, 24u64)
+    sb[0] = 24u8
+    for k in 0u64..8u64 {
+        sb[8u64 + k] = ((sd >> (k * 8u64)) & 0xFFu64).to_u8()
+    }
+    let sec_ptr = ptr_u64(sa_buf.view_of())
+
+    let h = DpapiWin.CreateFileW(
+        wpath,
+        GENERIC_WRITE,
+        0u32,
+        sec_ptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    keep_u8(sa_buf)
+    free_sd(sd)
+    h
+}
+
+pub fn write_file_atomic_owner_only(path: str, data: [u8]) -> bool needs { DpapiWin, DpapiCMem } {
+    if path.is_empty() {
+        return false
+    }
+    let pid = DpapiWin.GetCurrentProcessId()
+    let tick = DpapiWin.GetTickCount64()
+    let tmp_path = "${path}.${pid}.${tick}.tmp"
+    let wtmp = utf8_to_utf16_vec(tmp_path)
+    let h = open_owner_only_write_w(wtmp.view_of())
+    if h == INVALID_HANDLE_VALUE || h == 0u64 {
+        keep_u16(wtmp)
+        return false
+    }
+
+    let ok = write_bytes_to_handle(h, data)
+    let _ = DpapiWin.CloseHandle(h)
+    if !ok {
+        let _ = DpapiWin.DeleteFileW(wtmp.view_of())
+        keep_u16(wtmp)
+        return false
+    }
+
+    let wpath = utf8_to_utf16_vec(path)
+    let moved = for attempt in 0u64..5u64 {
+        let rc = DpapiWin.MoveFileExW(
+            wtmp.view_of(),
+            wpath.view_of(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        )
+        if rc != 0i32 {
+            break true
+        }
+        if attempt < 4u64 {
+            DpapiWin.Sleep(15u32)
+        }
+    } else {
+        false
+    }
+    if !moved {
+        let _ = DpapiWin.DeleteFileW(wtmp.view_of())
+    }
+    keep_u16(wtmp)
+    keep_u16(wpath)
+    moved
+}
+
+pub fn read_file_bytes(path: str) -> Option<Vec<u8>> needs { DpapiWin } {
+    if path.is_empty() {
+        return .None
+    }
+    let wpath = utf8_to_utf16_vec(path)
+    let h = DpapiWin.CreateFileW(
+        wpath.view_of(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        0u64,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    keep_u16(wpath)
+    if h == INVALID_HANDLE_VALUE || h == 0u64 {
+        return .None
+    }
+
+    let fsize: i64 = 0i64
+    if DpapiWin.GetFileSizeEx(h, mut fsize) == 0i32 || fsize < 0i64 {
+        let _ = DpapiWin.CloseHandle(h)
+        return .None
+    }
+    let total = fsize.to_u64()
+    let buf = Vec.filled<u8>(total, 0u8)
+    let read_total: u64 = 0u64
+    let ok = true
+    while read_total < total {
+        let rem = total - read_total
+        let chunk: u32 = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let got: u32 = 0u32
+        if DpapiWin.ReadFile(h, mut buf.items.slice_mut(read_total, read_total + chunk.to_u64()), chunk, mut got, 0u64) == 0i32 {
+            ok = false
+            break
+        }
+        if got == 0u32 {
+            break
+        }
+        read_total += got.to_u64()
+    }
+    let _ = DpapiWin.CloseHandle(h)
+    if !ok || read_total != total {
+        return .None
+    }
+    .Some(move buf)
+}
+
+pub fn write_encrypted_file_atomic(path: str, plain: [u8], entropy: [u8]) -> bool needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    let enc_opt = dpapi_protect_with_entropy(plain, entropy)
+    let enc = match enc_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let env = encode_envelope(enc.view_of())
+    let ok = write_file_atomic_owner_only(path, env.view_of())
+    keep_u8(enc)
+    keep_u8(env)
+    ok
+}
+
+pub fn read_encrypted_file(path: str, entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    let raw_opt = read_file_bytes(path)
+    let raw = match raw_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let enc_opt = decode_envelope(raw.view_of())
+    keep_u8(raw)
+    let enc = match enc_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let plain = dpapi_unprotect_with_entropy(enc.view_of(), entropy)
+    keep_u8(enc)
+    plain
+}

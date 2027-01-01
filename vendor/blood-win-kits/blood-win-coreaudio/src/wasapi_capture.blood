@@ -1,0 +1,523 @@
+namespace blood_win_coreaudio
+
+// Standalone Pure-Blood 0.0.26 WASAPI loopback & microphone capture.
+// Decoupled from Clip/SAPI/WIC; reuses GUID, CoreAudioVtbl, OleAudio,
+// vtbl_slot, and com_release from src/coreaudio_com.blood.
+
+// ---- Structs & Constants ----
+
+@repr(C) @derive(Copy)
+pub struct WAVEFORMATEX {
+    pub format_tag: u16,
+    pub channels: u16,
+    pub samples_per_sec: u32,
+    pub avg_bytes_per_sec: u32,
+    pub block_align: u16,
+    pub bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+@repr(C) @derive(Copy)
+pub struct WasapiCtx {
+    pub did_co: i32,
+    pub format_kind: u32,
+    pub en: u64,
+    pub dev: u64,
+    pub client: u64,
+    pub cap: u64,
+    pub wfx: u64,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub valid_bits: u32,
+    pub block_align: u32,
+    pub sample_rate: u32,
+    pub pad0: u32,
+}
+
+// Format kinds for WasapiCtx.format_kind
+pub const WASAPI_FMT_UNKNOWN: u32      = 0u32
+pub const WASAPI_FMT_IEEE_F32: u32     = 1u32
+pub const WASAPI_FMT_PCM_I16: u32      = 2u32
+pub const WASAPI_FMT_PCM_I24_PACK: u32 = 3u32
+pub const WASAPI_FMT_PCM_I32: u32      = 4u32
+pub const WASAPI_FMT_PCM_I24_IN32: u32 = 5u32
+
+// WASAPI read error codes
+pub const WASAPI_ERR_INVALID: i32   = -1i32
+pub const WASAPI_ERR_OVERSIZED: i32 = -2i32
+pub const WASAPI_ERR_FORMAT: i32    = -3i32
+
+// WAVEFORMATEX / WASAPI constants
+pub const WAVE_FORMAT_PCM: u16            = 1u16
+pub const WAVE_FORMAT_IEEE_FLOAT: u16     = 3u16
+pub const WAVE_FORMAT_EXTENSIBLE: u16     = 0xFFFEu16
+pub const AUDCLNT_SHAREMODE_SHARED: u32   = 0u32
+pub const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x00020000u32
+pub const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2u32
+
+priv const HEAP_ZERO_MEMORY: u32 = 0x00000008u32
+
+// ---- WASAPI COM GUID Constructors ----
+
+pub fn guid_iid_iaudio_client() -> GUID {
+    GUID {
+        data1: 0x1CB9AD4Cu32,
+        data2: 0xDBFAu16,
+        data3: 0x4C32u16,
+        data4: [0xB1u8, 0x78u8, 0xC2u8, 0xF5u8, 0x68u8, 0xA7u8, 0x03u8, 0xB2u8],
+    }
+}
+
+pub fn guid_iid_iaudio_capture_client() -> GUID {
+    GUID {
+        data1: 0xC8ADBD64u32,
+        data2: 0xE71Eu16,
+        data3: 0x48A0u16,
+        data4: [0xA4u8, 0xDEu8, 0x18u8, 0x5Cu8, 0x39u8, 0x5Cu8, 0xD3u8, 0x17u8],
+    }
+}
+
+pub fn guid_ks_subtype_pcm() -> GUID {
+    GUID {
+        data1: 0x00000001u32,
+        data2: 0x0000u16,
+        data3: 0x0010u16,
+        data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8],
+    }
+}
+
+pub fn guid_ks_subtype_ieee_float() -> GUID {
+    GUID {
+        data1: 0x00000003u32,
+        data2: 0x0000u16,
+        data3: 0x0010u16,
+        data4: [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8],
+    }
+}
+
+// ---- Extern Services (isolated @indirect table per Blood 0.0.26 rule) ----
+
+pub extern service WasapiWinApi {
+    fn GetProcessHeap() -> u64 = "GetProcessHeap";
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+}
+
+pub extern service WasapiVtbl {
+    @indirect fn vtbl_call0_hr(fp: u64, self_ptr: u64) -> i32;
+    // IAudioClient[3] Initialize
+    @indirect fn ac_initialize(fp: u64, self_ptr: u64, share_mode: u32, stream_flags: u32, hns_buf_dur: i64, hns_periodicity: i64, p_fmt: u64, session_guid: u64) -> i32;
+    // IAudioClient[8] GetMixFormat
+    @indirect fn ac_get_mix_format(fp: u64, self_ptr: u64, mut pp_fmt: u64) -> i32;
+    // IAudioClient[14] GetService
+    @indirect fn ac_get_service(fp: u64, self_ptr: u64, riid: GUID, mut ppv: u64) -> i32;
+    // IAudioCaptureClient[3] GetBuffer
+    @indirect fn acc_get_buffer(fp: u64, self_ptr: u64, mut pp_data: u64, mut p_frames: u32, mut p_flags: u32, dev_pos: u64, qpc_pos: u64) -> i32;
+    // IAudioCaptureClient[4] ReleaseBuffer
+    @indirect fn acc_release_buffer(fp: u64, self_ptr: u64, num_frames_read: u32) -> i32;
+    // IAudioCaptureClient[5] GetNextPacketSize
+    @indirect fn acc_get_next_packet_size(fp: u64, self_ptr: u64, mut p_frames: u32) -> i32;
+}
+
+// ---- Raw Memory Readers ----
+
+priv fn wasapi_read_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+priv fn wasapi_read_u16(addr: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u16>(std.ffi.Ptr.from_raw<u16>(addr))
+}
+
+priv fn wasapi_read_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(addr))
+}
+
+priv fn wasapi_read_guid_raw(addr: u64) -> GUID needs { std.Unsafe } {
+    let d1 = wasapi_read_u32(addr)
+    let d2 = wasapi_read_u16(addr + 4u64)
+    let d3 = wasapi_read_u16(addr + 6u64)
+    let d4: [u8; 8] = [
+        wasapi_read_u8(addr + 8u64),
+        wasapi_read_u8(addr + 9u64),
+        wasapi_read_u8(addr + 10u64),
+        wasapi_read_u8(addr + 11u64),
+        wasapi_read_u8(addr + 12u64),
+        wasapi_read_u8(addr + 13u64),
+        wasapi_read_u8(addr + 14u64),
+        wasapi_read_u8(addr + 15u64),
+    ]
+    GUID { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+// ---- Format Classification & PCM-to-F32 Stereo Conversion ----
+
+pub fn wasapi_classify_wfx(tag: u16, bits: u16, valid_bits: u16, has_subformat: bool, subformat: GUID) -> u32 {
+    if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32u16 {
+        return WASAPI_FMT_IEEE_F32
+    }
+    if tag == WAVE_FORMAT_PCM {
+        if bits == 16u16 { return WASAPI_FMT_PCM_I16 }
+        if bits == 24u16 { return WASAPI_FMT_PCM_I24_PACK }
+        if bits == 32u16 {
+            if valid_bits == 24u16 { return WASAPI_FMT_PCM_I24_IN32 }
+            return WASAPI_FMT_PCM_I32
+        }
+        return WASAPI_FMT_UNKNOWN
+    }
+    if tag == WAVE_FORMAT_EXTENSIBLE && has_subformat {
+        if guid_eq(subformat, guid_ks_subtype_ieee_float()) && bits == 32u16 {
+            return WASAPI_FMT_IEEE_F32
+        }
+        if guid_eq(subformat, guid_ks_subtype_pcm()) {
+            if bits == 16u16 { return WASAPI_FMT_PCM_I16 }
+            if bits == 24u16 { return WASAPI_FMT_PCM_I24_PACK }
+            if bits == 32u16 {
+                if valid_bits == 24u16 { return WASAPI_FMT_PCM_I24_IN32 }
+                return WASAPI_FMT_PCM_I32
+            }
+        }
+    }
+    WASAPI_FMT_UNKNOWN
+}
+
+priv fn wasapi_le_i16(b: [u8], off: u64) -> i16 {
+    let u = b[off].to_u16() | (b[off + 1].to_u16() << 8)
+    u.to_i16()
+}
+
+priv fn wasapi_le_i24_sign_ext(b: [u8], off: u64) -> i32 {
+    let raw = b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16)
+    if (raw & 0x00800000u32) != 0u32 {
+        (raw | 0xFF000000u32).to_i32()
+    } else {
+        raw.to_i32()
+    }
+}
+
+priv fn wasapi_le_i32(b: [u8], off: u64) -> i32 {
+    let u = b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+    u.to_i32()
+}
+
+priv fn wasapi_le_f32(b: [u8], off: u64) -> f32 {
+    let bits = b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+    std.f32.from_bits(bits)
+}
+
+priv fn wasapi_clamp_f32(v: f32) -> f32 {
+    if v > 1.0f32 { 1.0f32 } else if v < -1.0f32 { -1.0f32 } else { v }
+}
+
+// Converts interleaved PCM or IEEE float32 input frames into stereo f32 samples
+// in [-1.0, 1.0]. Returns samples written (frames * 2), or negative error code:
+//   WASAPI_ERR_INVALID (-1)   on invalid geometry / short input
+//   WASAPI_ERR_OVERSIZED (-2) if frames * 2 > out_samples.len()
+//   WASAPI_ERR_FORMAT (-3)    on unsupported format_kind
+pub fn wasapi_convert_pcm_to_f32_stereo(
+    src: [u8],
+    frames: u32,
+    channels: u32,
+    block_align: u32,
+    format_kind: u32,
+    mut out_samples: [f32]
+) -> i32 {
+    if channels == 0u32 { return WASAPI_ERR_INVALID }
+    let needed_out = frames.to_u64() * 2u64
+    if needed_out > out_samples.len() {
+        return WASAPI_ERR_OVERSIZED
+    }
+    if frames == 0u32 {
+        return 0i32
+    }
+
+    let bps: u64 = if format_kind == WASAPI_FMT_IEEE_F32 || format_kind == WASAPI_FMT_PCM_I32 || format_kind == WASAPI_FMT_PCM_I24_IN32 {
+        4u64
+    } else if format_kind == WASAPI_FMT_PCM_I16 {
+        2u64
+    } else if format_kind == WASAPI_FMT_PCM_I24_PACK {
+        3u64
+    } else {
+        return WASAPI_ERR_FORMAT
+    }
+
+    let min_stride = channels.to_u64() * bps
+    let stride = if block_align.to_u64() >= min_stride { block_align.to_u64() } else { min_stride }
+    let needed_in = frames.to_u64() * stride
+    if needed_in > src.len() {
+        return WASAPI_ERR_INVALID
+    }
+
+    let has_right = channels >= 2u32
+    for i in 0..frames.to_u64() {
+        let base = i * stride
+        let l: f32 = 0.0f32
+        let r: f32 = 0.0f32
+
+        if format_kind == WASAPI_FMT_IEEE_F32 {
+            l = wasapi_clamp_f32(wasapi_le_f32(src, base))
+            r = if has_right { wasapi_clamp_f32(wasapi_le_f32(src, base + 4u64)) } else { l }
+        } else if format_kind == WASAPI_FMT_PCM_I16 {
+            l = wasapi_clamp_f32(wasapi_le_i16(src, base).to_f32() / 32768.0f32)
+            r = if has_right { wasapi_clamp_f32(wasapi_le_i16(src, base + 2u64).to_f32() / 32768.0f32) } else { l }
+        } else if format_kind == WASAPI_FMT_PCM_I24_PACK {
+            l = wasapi_clamp_f32(wasapi_le_i24_sign_ext(src, base).to_f32() / 8388608.0f32)
+            r = if has_right { wasapi_clamp_f32(wasapi_le_i24_sign_ext(src, base + 3u64).to_f32() / 8388608.0f32) } else { l }
+        } else if format_kind == WASAPI_FMT_PCM_I24_IN32 {
+            let sl = wasapi_le_i32(src, base) >> 8
+            let sr = if has_right { wasapi_le_i32(src, base + 4u64) >> 8 } else { sl }
+            l = wasapi_clamp_f32(sl.to_f32() / 8388608.0f32)
+            r = wasapi_clamp_f32(sr.to_f32() / 8388608.0f32)
+        } else {
+            l = wasapi_clamp_f32(wasapi_le_i32(src, base).to_f32() / 2147483648.0f32)
+            r = if has_right { wasapi_clamp_f32(wasapi_le_i32(src, base + 4u64).to_f32() / 2147483648.0f32) } else { l }
+        }
+
+        out_samples[i * 2u64] = l
+        out_samples[i * 2u64 + 1u64] = r
+    }
+    needed_out.to_i32()
+}
+
+// ---- WASAPI Lifecycle (Loopback & Microphone) ----
+
+priv fn wasapi_cleanup_ctx(ctx_ptr: u64) needs { OleAudio, CoreAudioVtbl, WasapiWinApi, std.Unsafe } {
+    if ctx_ptr == 0u64 { return }
+    let ctx = std.ffi.Ptr.read<WasapiCtx>(std.ffi.Ptr.from_raw<WasapiCtx>(ctx_ptr))
+    if ctx.cap != 0u64 { com_release(ctx.cap) }
+    if ctx.wfx != 0u64 { OleAudio.CoTaskMemFree(ctx.wfx) }
+    if ctx.client != 0u64 { com_release(ctx.client) }
+    if ctx.dev != 0u64 { com_release(ctx.dev) }
+    if ctx.en != 0u64 { com_release(ctx.en) }
+    if ctx.did_co != 0i32 { OleAudio.CoUninitialize() }
+    let heap = WasapiWinApi.GetProcessHeap()
+    if heap != 0u64 {
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+    }
+}
+
+priv fn wasapi_open_internal(data_flow: u32, stream_flags: u32) -> u64 needs { OleAudio, CoreAudioVtbl, WasapiWinApi, WasapiVtbl, std.Unsafe } {
+    let heap = WasapiWinApi.GetProcessHeap()
+    if heap == 0u64 { return 0u64 }
+    let ctx_ptr = WasapiWinApi.HeapAlloc(heap, HEAP_ZERO_MEMORY, std.mem.size_of<WasapiCtx>())
+    if ctx_ptr == 0u64 { return 0u64 }
+
+    let hr_co = OleAudio.CoInitializeEx(0u64, COINIT_MULTITHREADED)
+    let did_co = if hr_co == S_OK || hr_co == S_FALSE { 1i32 } else { 0i32 }
+
+    let en: u64 = 0u64
+    let dev: u64 = 0u64
+    let client: u64 = 0u64
+    let cap: u64 = 0u64
+    let wfx: u64 = 0u64
+
+    let hr = OleAudio.CoCreateInstance(
+        guid_clsid_mm_device_enumerator(),
+        0u64,
+        CLSCTX_ALL,
+        guid_iid_imm_device_enumerator(),
+        mut en,
+    )
+    if hr < 0i32 || en == 0u64 {
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_ep = CoreAudioVtbl.get_default_endpoint(
+        vtbl_slot(en, 4u64), en, data_flow, E_CONSOLE, mut dev
+    )
+    if hr_ep < 0i32 || dev == 0u64 {
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_act = CoreAudioVtbl.dev_activate(
+        vtbl_slot(dev, 3u64), dev, guid_iid_iaudio_client(), CLSCTX_ALL, 0u64, mut client
+    )
+    if hr_act < 0i32 || client == 0u64 {
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_mf = WasapiVtbl.ac_get_mix_format(
+        vtbl_slot(client, 8u64), client, mut wfx
+    )
+    if hr_mf < 0i32 || wfx == 0u64 {
+        com_release(client)
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let tag = wasapi_read_u16(wfx)
+    let ch = wasapi_read_u16(wfx + 2u64)
+    let sr = wasapi_read_u32(wfx + 4u64)
+    let block_align = wasapi_read_u16(wfx + 12u64)
+    let bits = wasapi_read_u16(wfx + 14u64)
+    let cb_size = wasapi_read_u16(wfx + 16u64)
+    let valid_bits: u16 = bits
+    let has_sub = false
+    let sub_guid = guid_ks_subtype_ieee_float()
+    if tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22u16 {
+        valid_bits = wasapi_read_u16(wfx + 18u64)
+        sub_guid = wasapi_read_guid_raw(wfx + 24u64)
+        has_sub = true
+    }
+    let fmt_kind = wasapi_classify_wfx(tag, bits, valid_bits, has_sub, sub_guid)
+    if fmt_kind == WASAPI_FMT_UNKNOWN || ch == 0u16 {
+        OleAudio.CoTaskMemFree(wfx)
+        com_release(client)
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_init = WasapiVtbl.ac_initialize(
+        vtbl_slot(client, 3u64), client,
+        AUDCLNT_SHAREMODE_SHARED, stream_flags,
+        2000000i64, 0i64, wfx, 0u64
+    )
+    if hr_init < 0i32 {
+        OleAudio.CoTaskMemFree(wfx)
+        com_release(client)
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_svc = WasapiVtbl.ac_get_service(
+        vtbl_slot(client, 14u64), client, guid_iid_iaudio_capture_client(), mut cap
+    )
+    if hr_svc < 0i32 || cap == 0u64 {
+        OleAudio.CoTaskMemFree(wfx)
+        com_release(client)
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let hr_start = WasapiVtbl.vtbl_call0_hr(vtbl_slot(client, 10u64), client)
+    if hr_start < 0i32 {
+        com_release(cap)
+        OleAudio.CoTaskMemFree(wfx)
+        com_release(client)
+        com_release(dev)
+        com_release(en)
+        if did_co != 0i32 { OleAudio.CoUninitialize() }
+        let _ = WasapiWinApi.HeapFree(heap, 0u32, ctx_ptr)
+        return 0u64
+    }
+
+    let ctx = WasapiCtx {
+        did_co: did_co,
+        format_kind: fmt_kind,
+        en: en,
+        dev: dev,
+        client: client,
+        cap: cap,
+        wfx: wfx,
+        channels: ch.to_u32(),
+        bits_per_sample: bits.to_u32(),
+        valid_bits: valid_bits.to_u32(),
+        block_align: block_align.to_u32(),
+        sample_rate: sr,
+        pad0: 0u32,
+    }
+    std.ffi.MutPtr.write<WasapiCtx>(std.ffi.MutPtr.from_raw<WasapiCtx>(ctx_ptr), ctx)
+    ctx_ptr
+}
+
+pub fn wasapi_open_loopback() -> u64 needs { OleAudio, CoreAudioVtbl, WasapiWinApi, WasapiVtbl, std.Unsafe } {
+    wasapi_open_internal(E_RENDER, AUDCLNT_STREAMFLAGS_LOOPBACK)
+}
+
+pub fn wasapi_open_mic() -> u64 needs { OleAudio, CoreAudioVtbl, WasapiWinApi, WasapiVtbl, std.Unsafe } {
+    wasapi_open_internal(E_CAPTURE, 0u32)
+}
+
+pub fn wasapi_read_f32(handle: u64, mut out_samples: [f32], max_samples: u32) -> i32 needs { WasapiWinApi, WasapiVtbl, std.Unsafe } {
+    if handle == 0u64 || max_samples < 2u32 || max_samples.to_u64() > out_samples.len() {
+        return WASAPI_ERR_INVALID
+    }
+    let ctx = std.ffi.Ptr.read<WasapiCtx>(std.ffi.Ptr.from_raw<WasapiCtx>(handle))
+    if ctx.cap == 0u64 || ctx.wfx == 0u64 { return WASAPI_ERR_INVALID }
+
+    let pkt: u32 = 0u32
+    let hr_pkt = WasapiVtbl.acc_get_next_packet_size(
+        vtbl_slot(ctx.cap, 5u64), ctx.cap, mut pkt
+    )
+    if hr_pkt < 0i32 { return WASAPI_ERR_INVALID }
+    if pkt == 0u32 { return 0i32 }
+
+    let data_ptr: u64 = 0u64
+    let nframes: u32 = 0u32
+    let flags: u32 = 0u32
+    let hr_buf = WasapiVtbl.acc_get_buffer(
+        vtbl_slot(ctx.cap, 3u64), ctx.cap,
+        mut data_ptr, mut nframes, mut flags, 0u64, 0u64
+    )
+    if hr_buf < 0i32 { return WASAPI_ERR_INVALID }
+
+    let max_frames = max_samples / 2u32
+    let result: i32 = 0i32
+
+    if nframes > max_frames {
+        let _ = WasapiVtbl.acc_release_buffer(
+            vtbl_slot(ctx.cap, 4u64), ctx.cap, nframes
+        )
+        return WASAPI_ERR_OVERSIZED
+    }
+
+    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u32 {
+        let total = nframes.to_u64() * 2u64
+        for i in 0..total {
+            out_samples[i] = 0.0f32
+        }
+        result = total.to_i32()
+    } else if data_ptr != 0u64 && nframes > 0u32 {
+        let stride = ctx.block_align.to_u64()
+        let byte_len = nframes.to_u64() * stride
+        let raw = Vec.with_capacity<u8>(byte_len)
+        for i in 0..byte_len {
+            raw.push(wasapi_read_u8(data_ptr + i))
+        }
+        result = wasapi_convert_pcm_to_f32_stereo(
+            raw.view_of(), nframes, ctx.channels, ctx.block_align,
+            ctx.format_kind, mut out_samples
+        )
+    }
+
+    let _ = WasapiVtbl.acc_release_buffer(
+        vtbl_slot(ctx.cap, 4u64), ctx.cap, nframes
+    )
+    result
+}
+
+pub fn wasapi_close(handle: u64) needs { OleAudio, CoreAudioVtbl, WasapiWinApi, WasapiVtbl, std.Unsafe } {
+    if handle == 0u64 { return }
+    let ctx = std.ffi.Ptr.read<WasapiCtx>(std.ffi.Ptr.from_raw<WasapiCtx>(handle))
+    if ctx.client != 0u64 {
+        let _ = WasapiVtbl.vtbl_call0_hr(vtbl_slot(ctx.client, 11u64), ctx.client)
+    }
+    wasapi_cleanup_ctx(handle)
+}

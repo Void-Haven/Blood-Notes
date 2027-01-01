@@ -1,0 +1,14 @@
+Package {
+    name: "blood_png",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: ["*", "@indirect"],
+        windows: Link {
+            libs: [
+                "ole32",
+                "windowscodecs",
+                "kernel32",
+            ],
+        },
+    },
+}

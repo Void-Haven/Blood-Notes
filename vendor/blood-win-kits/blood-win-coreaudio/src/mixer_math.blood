@@ -1,0 +1,325 @@
+namespace blood_win_coreaudio
+
+// ---- Domain Types (Pure, Zero Win32/COM/FFI) ----
+pub struct AudioDeviceInfo {
+    pub id_utf8: str
+    pub name: str
+    pub is_default: bool
+}
+
+pub struct AudioSessionInfo {
+    pub pid: u32
+    pub name: str
+    pub session_id: str
+    pub volume: f32
+    pub muted: bool
+    pub peak: f32
+    pub smooth_peak: f32
+    pub is_system: bool
+    pub is_active: bool
+    pub p_vol: u64
+    pub p_meter: u64
+}
+
+// ---- Explicit Clone Helpers ----
+pub fn clone_device(d: AudioDeviceInfo) -> AudioDeviceInfo {
+    AudioDeviceInfo {
+        id_utf8: d.id_utf8.clone(),
+        name: d.name.clone(),
+        is_default: d.is_default,
+    }
+}
+
+pub fn clone_session(s: AudioSessionInfo) -> AudioSessionInfo {
+    AudioSessionInfo {
+        pid: s.pid,
+        name: s.name.clone(),
+        session_id: s.session_id.clone(),
+        volume: s.volume,
+        muted: s.muted,
+        peak: s.peak,
+        smooth_peak: s.smooth_peak,
+        is_system: s.is_system,
+        is_active: s.is_active,
+        p_vol: s.p_vol,
+        p_meter: s.p_meter,
+    }
+}
+
+// ---- Internal ASCII Byte Helpers ----
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    if raw.is_empty() { return false }
+    for i in 0..raw.len() {
+        if !is_ascii_digit(raw[i]) { return false }
+    }
+    true
+}
+
+// ---- ASCII Case-Insensitive Matching ----
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ba.len() != bb.len() { return false }
+    for i in 0..ba.len() {
+        if ascii_lower_byte(ba[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    let bh = std.bytes.of_str(haystack)
+    let bn = std.bytes.of_str(needle)
+    if bn.is_empty() { return true }
+    if bn.len() > bh.len() { return false }
+    let lim = bh.len() - bn.len() + 1
+    for i in 0..lim {
+        let matched = true
+        for j in 0..bn.len() {
+            if ascii_lower_byte(bh[i + j]) != ascii_lower_byte(bn[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+// ---- Volume & Peak Meter Math ----
+pub fn clamp_scalar(val: f32) -> f32 {
+    if !(val > 0.0f32) { 0.0f32 }
+    else if val > 1.0f32 { 1.0f32 }
+    else { val }
+}
+
+pub fn clamp_unit(v: f32) -> f32 {
+    clamp_scalar(v)
+}
+
+pub fn volume_to_pct(v: f32) -> i32 {
+    let cv = clamp_unit(v)
+    let p = (cv * 100.0f32 + 0.5f32).to_i32()
+    if p < 0i32 { 0i32 }
+    else if p > 100i32 { 100i32 }
+    else { p }
+}
+
+pub fn pct_to_volume(pct: i32) -> f32 {
+    let p = if pct < 0i32 { 0i32 }
+        else if pct > 100i32 { 100i32 }
+        else { pct }
+    p.to_f32() / 100.0f32
+}
+
+pub fn apply_volume_delta(cur_vol: f32, cur_muted: bool, delta: f32) -> (f32, bool) {
+    if !(delta == delta) {
+        return (clamp_unit(cur_vol), cur_muted)
+    }
+    let nv = clamp_unit(clamp_unit(cur_vol) + delta)
+    let next_muted = if cur_muted && delta > 0.0f32 { false } else { cur_muted }
+    (nv, next_muted)
+}
+
+pub fn smooth_peak_value(prev: f32, raw: f32) -> f32 {
+    let c_prev = clamp_unit(prev)
+    let c_raw = clamp_unit(raw)
+    if c_raw >= c_prev {
+        return c_raw
+    }
+    let d = c_prev * 0.72f32 + c_raw * 0.28f32
+    if d < 0.005f32 { 0.0f32 } else { clamp_unit(d) }
+}
+
+// ---- Path & Session Name Resolution ----
+pub fn path_basename(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    if raw.is_empty() { return "" }
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '\\' || b == '/' {
+            start = i + 1
+        }
+    }
+    if start >= raw.len() { return "" }
+    path[start..path.len()].clone()
+}
+
+pub fn extract_exe_from_session_id(sid: str) -> str {
+    let raw = std.bytes.of_str(sid)
+    if raw.len() < 4 { return "" }
+    let lim = raw.len() - 3
+    let found = false
+    let last_end: u64 = 0
+    for i in 0..lim {
+        if raw[i] == '.' &&
+           ascii_lower_byte(raw[i + 1]) == 'e' &&
+           ascii_lower_byte(raw[i + 2]) == 'x' &&
+           ascii_lower_byte(raw[i + 3]) == 'e' {
+            found = true
+            last_end = i + 4
+        }
+    }
+    if !found { return "" }
+    path_basename(sid[0..last_end])
+}
+
+pub fn resolve_session_name(pid: u32, is_sys: bool, exe_path: str, disp_name: str, session_id: str) -> str {
+    if is_sys || pid == 0u32 {
+        return "System Sounds"
+    }
+    if !exe_path.is_empty() {
+        let base = path_basename(exe_path)
+        if !base.is_empty() {
+            return base
+        }
+    }
+    if !disp_name.is_empty() && !disp_name.starts_with("@") {
+        return disp_name.clone()
+    }
+    let from_sid = extract_exe_from_session_id(session_id)
+    if !from_sid.is_empty() {
+        return from_sid
+    }
+    "Process #${pid}"
+}
+
+// ---- Session Ordering & Sorting ----
+pub fn ascii_lower_cmp_lt(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    for i in 0..n {
+        let ca = ascii_lower_byte(ba[i])
+        let cb = ascii_lower_byte(bb[i])
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    ba.len() < bb.len()
+}
+
+priv fn str_byte_lt(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    for i in 0..n {
+        if ba[i] < bb[i] { return true }
+        if ba[i] > bb[i] { return false }
+    }
+    ba.len() < bb.len()
+}
+
+pub fn session_sort_lt(a: AudioSessionInfo, b: AudioSessionInfo) -> bool {
+    if a.is_active != b.is_active {
+        return a.is_active
+    }
+    if a.is_system != b.is_system {
+        return !a.is_system
+    }
+    if ascii_lower_cmp_lt(a.name, b.name) {
+        return true
+    }
+    if ascii_lower_cmp_lt(b.name, a.name) {
+        return false
+    }
+    if a.pid != b.pid {
+        return a.pid < b.pid
+    }
+    str_byte_lt(a.session_id, b.session_id)
+}
+
+pub fn sorted_sessions(list: [AudioSessionInfo]) -> Vec<AudioSessionInfo> {
+    let n = list.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    for i in 1..n {
+        let key_idx = order[i]
+        let j = i
+        while j > 0 {
+            let prev_idx = order[j - 1]
+            if session_sort_lt(list[key_idx], list[prev_idx]) {
+                order[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key_idx
+    }
+    let out = Vec.with_capacity<AudioSessionInfo>(n)
+    for i in 0..n {
+        out.push(clone_session(list[order[i]]))
+    }
+    out
+}
+
+// ---- Device Lookup ----
+pub fn find_default_device_idx(devs: [AudioDeviceInfo]) -> i32 {
+    for i in 0..devs.len() {
+        if devs[i].is_default {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn parse_i32_ascii(s: str) -> Option<i32> {
+    let trimmed = s.trim()
+    let raw = std.bytes.of_str(trimmed)
+    if raw.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = false
+    if raw[0] == '-' {
+        neg = true
+        i = 1
+    } else if raw[0] == '+' {
+        i = 1
+    }
+    if i >= raw.len() { return .None }
+    let acc: i64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+        if !neg && acc > 2147483647i64 { return .None }
+        if neg && acc > 2147483648i64 { return .None }
+        i += 1
+    }
+    if neg { .Some((0i64 - acc).to_i32()) } else { .Some(acc.to_i32()) }
+}
+
+pub fn match_device_idx(devs: [AudioDeviceInfo], query: str) -> i32 {
+    let q = query.trim()
+    if q.is_empty() { return -1i32 }
+    if is_all_ascii_digits(q) {
+        if parse_i32_ascii(q) is .Some(idx) {
+            if idx >= 0i32 && idx.to_u64() < devs.len() {
+                return idx
+            }
+        }
+    }
+    for i in 0..devs.len() {
+        if eq_ignore_ascii_case(devs[i].name, q) {
+            return i.to_i32()
+        }
+    }
+    for i in 0..devs.len() {
+        if contains_ignore_ascii_case(devs[i].name, q) {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}

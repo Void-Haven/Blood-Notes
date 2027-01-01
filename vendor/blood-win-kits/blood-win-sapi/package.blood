@@ -1,0 +1,16 @@
+Package {
+    name: "blood_win_sapi",
+    version: "0.1.0",
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "ole32",
+                "kernel32",
+            ],
+        },
+    },
+}

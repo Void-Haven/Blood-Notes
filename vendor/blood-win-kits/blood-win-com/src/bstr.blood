@@ -1,0 +1,153 @@
+/// Self-contained surrogate-safe UTF-8 <-> UTF-16LE codec and oleaut32 BSTR helpers.
+namespace blood_win_com
+
+/// Encode a UTF-8 Blood `str` into UTF-16LE code units (without trailing NUL).
+pub fn utf8_to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len())
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out
+}
+
+/// Encode a UTF-8 Blood `str` into NUL-terminated UTF-16LE code units.
+pub fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out = utf8_to_utf16(s)
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decode a UTF-16LE slice into a UTF-8 Blood `str`. Unpaired surrogates map to U+FFFD.
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let lo = units[i + 1u64]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let hi_bits = (u - 0xD800u16).to_u32()
+                    let lo_bits = (lo - 0xDC00u16).to_u32()
+                    let cp = 0x10000u32 + (hi_bits << 10u32) + lo_bits
+                    push_utf8_scalar(mut out, cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            push_utf8_scalar(mut out, 0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_utf8_scalar(mut out, u.to_u32())
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Read `len` UTF-16LE code units from raw pointer `ptr` and decode to UTF-8.
+pub fn utf16_ptr_len_to_utf8(ptr: u64, len: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 || len == 0u64 {
+        return ""
+    }
+    let units: Vec<u16> = Vec.with_capacity<u16>(len)
+    let p = std.ffi.Ptr.from_raw<u16>(ptr)
+    let i: u64 = 0u64
+    while i < len {
+        units.push(std.ffi.Ptr.read<u16>(std.ffi.Ptr.add<u16>(p, i)))
+        i += 1u64
+    }
+    utf16_to_utf8(units.view_of())
+}
+
+/// Read a NUL-terminated UTF-16LE string from raw pointer `ptr` and decode to UTF-8.
+pub fn utf16_ptr_to_utf8(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let units: Vec<u16> = []
+    let p = std.ffi.Ptr.from_raw<u16>(ptr)
+    let i: u64 = 0u64
+    while true {
+        let u = std.ffi.Ptr.read<u16>(std.ffi.Ptr.add<u16>(p, i))
+        if u == 0u16 {
+            break
+        }
+        units.push(u)
+        i += 1u64
+    }
+    utf16_to_utf8(units.view_of())
+}
+
+extern service BstrApi {
+    fn SysAllocString(@ptr psz: [u16]) -> u64 = "SysAllocString"
+    fn SysAllocStringLen(@ptr str_in: Option<[u16]>, ui: u32) -> u64 = "SysAllocStringLen"
+    fn SysFreeString(bstr: u64) = "SysFreeString"
+    fn SysStringLen(bstr: u64) -> u32 = "SysStringLen"
+}
+
+pub fn bstr_alloc(s: str) -> u64 needs { BstrApi } {
+    let units = utf8_to_utf16(s)
+    if units.is_empty() {
+        return BstrApi.SysAllocStringLen(.None, 0u32)
+    }
+    BstrApi.SysAllocStringLen(.Some(units.view_of()), units.len().to_u32())
+}
+
+pub fn bstr_alloc_z(units: [u16]) -> u64 needs { BstrApi } {
+    if units.is_empty() {
+        return 0u64
+    }
+    BstrApi.SysAllocString(units)
+}
+
+pub fn bstr_len(bstr: u64) -> u32 needs { BstrApi } {
+    if bstr == 0u64 {
+        return 0u32
+    }
+    BstrApi.SysStringLen(bstr)
+}
+
+pub fn bstr_to_str(bstr: u64) -> str needs { std.Unsafe, BstrApi } {
+    if bstr == 0u64 {
+        return ""
+    }
+    let len = BstrApi.SysStringLen(bstr)
+    utf16_ptr_len_to_utf8(bstr, len.to_u64())
+}
+
+pub fn bstr_free(bstr: u64) needs { BstrApi } {
+    if bstr != 0u64 {
+        BstrApi.SysFreeString(bstr)
+    }
+}

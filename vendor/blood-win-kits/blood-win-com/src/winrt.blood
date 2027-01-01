@@ -1,0 +1,78 @@
+/// WinRT apartment initialization, HSTRING lifecycle, and RoGetActivationFactory helpers.
+namespace blood_win_com
+
+pub const RO_INIT_SINGLETHREADED: i32 = 0i32
+pub const RO_INIT_MULTITHREADED: i32 = 1i32
+
+extern service WinRtApi {
+    fn RoInitialize(init_type: i32) -> i32 = "RoInitialize"
+    fn RoUninitialize() = "RoUninitialize"
+    fn RoGetActivationFactory(class_id: u64, iid: Guid, mut out_factory: u64) -> i32 = "RoGetActivationFactory"
+    fn WindowsCreateString(@ptr src: [u16], len: u32, mut out_hs: u64) -> i32 = "WindowsCreateString"
+    fn WindowsDeleteString(hs: u64) -> i32 = "WindowsDeleteString"
+    fn WindowsGetStringRawBuffer(hs: u64, mut out_len: u32) -> u64 = "WindowsGetStringRawBuffer"
+}
+
+pub fn ro_init(init_type: i32) -> i32 needs { WinRtApi } {
+    WinRtApi.RoInitialize(init_type)
+}
+
+pub fn ro_init_mta() -> i32 needs { WinRtApi } {
+    WinRtApi.RoInitialize(RO_INIT_MULTITHREADED)
+}
+
+pub fn ro_init_sta() -> i32 needs { WinRtApi } {
+    WinRtApi.RoInitialize(RO_INIT_SINGLETHREADED)
+}
+
+pub fn ro_uninit() needs { WinRtApi } {
+    WinRtApi.RoUninitialize()
+}
+
+pub fn hstring_create(s: str) -> u64 needs { WinRtApi } {
+    let hs: u64 = 0u64
+    if s.is_empty() {
+        let z: Vec<u16> = [0u16]
+        let hr = WinRtApi.WindowsCreateString(z.view_of(), 0u32, mut hs)
+        if hr < 0i32 {
+            return 0u64
+        }
+        return hs
+    }
+    let units = utf8_to_utf16(s)
+    let hr = WinRtApi.WindowsCreateString(units.view_of(), units.len().to_u32(), mut hs)
+    if hr < 0i32 {
+        return 0u64
+    }
+    hs
+}
+
+pub fn hstring_delete(hs: u64) -> i32 needs { WinRtApi } {
+    if hs == 0u64 {
+        return S_OK
+    }
+    WinRtApi.WindowsDeleteString(hs)
+}
+
+pub fn hstring_to_str(hs: u64) -> str needs { std.Unsafe, WinRtApi } {
+    if hs == 0u64 {
+        return ""
+    }
+    let len: u32 = 0u32
+    let ptr = WinRtApi.WindowsGetStringRawBuffer(hs, mut len)
+    if ptr == 0u64 || len == 0u32 {
+        return ""
+    }
+    utf16_ptr_len_to_utf8(ptr, len.to_u64())
+}
+
+pub fn ro_get_activation_factory(class_id: str, iid: Guid, mut out_factory: u64) -> i32 needs { WinRtApi } {
+    out_factory = 0u64
+    let hs = hstring_create(class_id)
+    if hs == 0u64 {
+        return E_OUTOFMEMORY
+    }
+    let hr = WinRtApi.RoGetActivationFactory(hs, iid, mut out_factory)
+    let _ = WinRtApi.WindowsDeleteString(hs)
+    hr
+}

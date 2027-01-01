@@ -1,0 +1,178 @@
+namespace blood_win_dpapi_acl
+
+// ---- Live DPAPI, SDDL, Atomic Persistence, Wipe & Clipboard Exclusion Tests ----
+
+test "dpapi roundtrip without entropy" {
+    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+        let plain = std.bytes.of_str("blood-win-dpapi-acl no-entropy secret 2026")
+        let enc_opt = dpapi_protect(plain.view_of())
+        assert enc_opt is .Some(_)
+        let .Some(enc) = enc_opt else { return }
+        assert enc.len() > 0u64
+
+        let dec_opt = dpapi_unprotect(enc.view_of())
+        assert dec_opt is .Some(_)
+        let .Some(dec) = dec_opt else { return }
+        assert dec.len() == plain.len()
+        for i in 0u64..plain.len() {
+            assert dec[i] == plain[i]
+        }
+    }
+}
+
+test "dpapi roundtrip with entropy and wrong-entropy rejection" {
+    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+        let plain = std.bytes.of_str("blood-win-dpapi-acl entropy-bound secret")
+        let ent_a = std.bytes.of_str("Entropy.Alpha.v1")
+        let ent_b = std.bytes.of_str("Entropy.Beta.v1")
+
+        let enc_opt = dpapi_protect_with_entropy(plain.view_of(), ent_a.view_of())
+        assert enc_opt is .Some(_)
+        let .Some(enc) = enc_opt else { return }
+
+        // Decrypt with matching entropy succeeds
+        let dec_opt = dpapi_unprotect_with_entropy(enc.view_of(), ent_a.view_of())
+        assert dec_opt is .Some(_)
+        let .Some(dec) = dec_opt else { return }
+        assert dec.len() == plain.len()
+        for i in 0u64..plain.len() {
+            assert dec[i] == plain[i]
+        }
+
+        // Decrypt with wrong entropy fails cleanly
+        assert dpapi_unprotect_with_entropy(enc.view_of(), ent_b.view_of()) is .None
+
+        // Decrypt without entropy fails cleanly
+        assert dpapi_unprotect(enc.view_of()) is .None
+    }
+}
+
+test "dpapi tamper detection rejects modified ciphertext" {
+    provide { DpapiWin, DpapiCMem, std.Unsafe } {
+        let plain = std.bytes.of_str("tamper-proof payload")
+        let enc_opt = dpapi_protect(plain.view_of())
+        assert enc_opt is .Some(_)
+        let .Some(enc) = enc_opt else { return }
+
+        let mid = enc.len() / 2u64
+        let ts = enc.items.slice_mut(0u64, enc.len())
+        ts[mid] = ts[mid] ^ 0xA5u8
+        assert dpapi_unprotect(enc.view_of()) is .None
+    }
+}
+
+test "wipe_bytes and wipe_u16_vec zero memory" {
+    provide { DpapiCMem } {
+        let buf = std.bytes.of_str("super-secret-token-12345")
+        assert buf.len() > 0u64
+        wipe_bytes(mut buf.items.slice_mut(0u64, buf.len()))
+        for i in 0u64..buf.len() {
+            assert buf[i] == 0u8
+        }
+
+        let wbuf = utf8_to_utf16_vec("secret-utf16")
+        assert wbuf.len() > 0u64
+        wipe_u16_vec(mut wbuf)
+        assert wbuf.len() == 0u64
+    }
+}
+
+test "fnv1a integrity hash and envelope tamper rejection" {
+    let empty: [u8; 0] = []
+    assert fnv1a_64(empty) == 14695981039346656037u64
+    let hello = std.bytes.of_str("hello")
+    assert fnv1a_64(hello.view_of()) == 0xA430D84680AABD0Bu64
+
+    let payload = std.bytes.of_str("envelope-protected-data")
+    let env = encode_envelope(payload.view_of())
+    assert env.len() == ENVELOPE_HEADER_BYTES + payload.len()
+
+    let dec_opt = decode_envelope(env.view_of())
+    assert dec_opt is .Some(_)
+    let .Some(dec) = dec_opt else { return }
+    assert dec.len() == payload.len()
+    for i in 0u64..payload.len() {
+        assert dec[i] == payload[i]
+    }
+
+    // Flip a payload byte -> checksum mismatch -> None
+    let es = env.items.slice_mut(0u64, env.len())
+    es[ENVELOPE_HEADER_BYTES] = es[ENVELOPE_HEADER_BYTES] ^ 0x01u8
+    assert decode_envelope(env.view_of()) is .None
+
+    // Truncated envelope -> None
+    assert decode_envelope(env.view_of()[0u64..12u64]) is .None
+}
+
+test "sddl owner-only security descriptor conversion and free" {
+    provide { DpapiWin } {
+        let sd_opt = create_owner_only_sd()
+        assert sd_opt is .Some(_)
+        let .Some(sd) = sd_opt else { return }
+        assert sd != 0u64
+        free_sd(sd)
+    }
+}
+
+test "atomic encrypted file write read tamper and cleanup in temp dir" {
+    provide { std.sys.Host } {
+        provide { DpapiWin, DpapiCMem, std.Unsafe } {
+            let temp_base = std.sys.Env.var("TEMP") ?? "."
+            let pid = DpapiWin.GetCurrentProcessId()
+            let tick = DpapiWin.GetTickCount64()
+            let dir = "${temp_base}\\blood_win_dpapi_acl_test_${pid}_${tick}"
+            let wdir = utf8_to_utf16_vec(dir)
+            let mk_ok = DpapiWin.CreateDirectoryW(wdir.view_of(), 0u64) != 0i32
+            assert mk_ok
+
+            let file_path = "${dir}\\secret.bin"
+            let plain = std.bytes.of_str("atomic-owner-only-encrypted-content")
+            let ent = std.bytes.of_str("FileStore.Entropy.v1")
+
+            let wrote = write_encrypted_file_atomic(file_path, plain.view_of(), ent.view_of())
+            assert wrote
+
+            let loaded_opt = read_encrypted_file(file_path, ent.view_of())
+            assert loaded_opt is .Some(_)
+            let .Some(loaded) = loaded_opt else { return }
+            assert loaded.len() == plain.len()
+            for i in 0u64..plain.len() {
+                assert loaded[i] == plain[i]
+            }
+
+            // Tamper with on-disk file -> read_encrypted_file must fail cleanly
+            let raw_opt = read_file_bytes(file_path)
+            assert raw_opt is .Some(_)
+            let .Some(raw) = raw_opt else { return }
+            let last = raw.len() - 1u64
+            let rs = raw.items.slice_mut(0u64, raw.len())
+            rs[last] = rs[last] ^ 0xFFu8
+            assert write_file_atomic_owner_only(file_path, raw.view_of())
+            assert read_encrypted_file(file_path, ent.view_of()) is .None
+
+            // Clean up temp file and temp directory
+            let wfile = utf8_to_utf16_vec(file_path)
+            let _ = DpapiWin.DeleteFileW(wfile.view_of())
+            let _ = DpapiWin.RemoveDirectoryW(wdir.view_of())
+            keep_u16(wfile)
+            keep_u16(wdir)
+        }
+    }
+}
+
+test "clipboard exclusion format registration and detection logic" {
+    provide { DpapiWin } {
+        let (fmt_ex, fmt_can, fmt_ign) = register_exclusion_formats()
+        assert fmt_ex != 0u32
+        assert fmt_can != 0u32
+        assert fmt_ign != 0u32
+
+        assert !should_exclude_clipboard(false, false, 0u32, false)
+        assert should_exclude_clipboard(true, false, 0u32, false)
+        assert should_exclude_clipboard(false, false, 0u32, true)
+        assert should_exclude_clipboard(false, true, 0u32, false)
+        assert !should_exclude_clipboard(false, true, 1u32, false)
+        assert should_exclude_clipboard(true, true, 1u32, false)
+        assert should_exclude_clipboard(false, true, 1u32, true)
+    }
+}

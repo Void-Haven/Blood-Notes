@@ -1,0 +1,159 @@
+namespace blood_win_dpapi_acl
+
+// ---- User-Scoped DPAPI Encryption (CryptProtectData / CryptUnprotectData) ----
+
+pub fn dpapi_protect(plain: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    if plain.len() == 0u64 {
+        return .None
+    }
+    let in_blob = DataBlob {
+        cb_data: plain.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(plain),
+    }
+    let out_blob = DataBlob {
+        cb_data: 0u32,
+        _pad: 0u32,
+        pb_data: 0u64,
+    }
+    let ok = DpapiWin.CryptProtectDataNoEntropy(
+        in_blob,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        mut out_blob
+    )
+    if ok == 0i32 || out_blob.pb_data == 0u64 || out_blob.cb_data == 0u32 {
+        if out_blob.pb_data != 0u64 {
+            let _ = DpapiWin.LocalFree(out_blob.pb_data)
+        }
+        return .None
+    }
+    let out = read_bytes_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    let _ = DpapiWin.LocalFree(out_blob.pb_data)
+    .Some(move out)
+}
+
+pub fn dpapi_unprotect(cipher: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    if cipher.len() == 0u64 {
+        return .None
+    }
+    let in_blob = DataBlob {
+        cb_data: cipher.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(cipher),
+    }
+    let out_blob = DataBlob {
+        cb_data: 0u32,
+        _pad: 0u32,
+        pb_data: 0u64,
+    }
+    let ok = DpapiWin.CryptUnprotectDataNoEntropy(
+        in_blob,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        mut out_blob
+    )
+    if ok == 0i32 || out_blob.pb_data == 0u64 {
+        if out_blob.pb_data != 0u64 {
+            secure_zero_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+            let _ = DpapiWin.LocalFree(out_blob.pb_data)
+        }
+        return .None
+    }
+    let out = read_bytes_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    secure_zero_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    let _ = DpapiWin.LocalFree(out_blob.pb_data)
+    .Some(move out)
+}
+
+pub fn dpapi_protect_with_entropy(plain: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    if entropy.len() == 0u64 {
+        return dpapi_protect(plain)
+    }
+    if plain.len() == 0u64 {
+        return .None
+    }
+    let in_blob = DataBlob {
+        cb_data: plain.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(plain),
+    }
+    let ent_blob = DataBlob {
+        cb_data: entropy.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(entropy),
+    }
+    let out_blob = DataBlob {
+        cb_data: 0u32,
+        _pad: 0u32,
+        pb_data: 0u64,
+    }
+    let ok = DpapiWin.CryptProtectData(
+        in_blob,
+        0u64,
+        ent_blob,
+        0u64,
+        0u64,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        mut out_blob
+    )
+    if ok == 0i32 || out_blob.pb_data == 0u64 || out_blob.cb_data == 0u32 {
+        if out_blob.pb_data != 0u64 {
+            let _ = DpapiWin.LocalFree(out_blob.pb_data)
+        }
+        return .None
+    }
+    let out = read_bytes_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    let _ = DpapiWin.LocalFree(out_blob.pb_data)
+    .Some(move out)
+}
+
+pub fn dpapi_unprotect_with_entropy(cipher: [u8], entropy: [u8]) -> Option<Vec<u8>> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    if entropy.len() == 0u64 {
+        return dpapi_unprotect(cipher)
+    }
+    if cipher.len() == 0u64 {
+        return .None
+    }
+    let in_blob = DataBlob {
+        cb_data: cipher.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(cipher),
+    }
+    let ent_blob = DataBlob {
+        cb_data: entropy.len().to_u32(),
+        _pad: 0u32,
+        pb_data: ptr_u64(entropy),
+    }
+    let out_blob = DataBlob {
+        cb_data: 0u32,
+        _pad: 0u32,
+        pb_data: 0u64,
+    }
+    let ok = DpapiWin.CryptUnprotectData(
+        in_blob,
+        0u64,
+        ent_blob,
+        0u64,
+        0u64,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        mut out_blob
+    )
+    if ok == 0i32 || out_blob.pb_data == 0u64 {
+        if out_blob.pb_data != 0u64 {
+            secure_zero_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+            let _ = DpapiWin.LocalFree(out_blob.pb_data)
+        }
+        return .None
+    }
+    let out = read_bytes_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    secure_zero_raw(out_blob.pb_data, out_blob.cb_data.to_u64())
+    let _ = DpapiWin.LocalFree(out_blob.pb_data)
+    .Some(move out)
+}

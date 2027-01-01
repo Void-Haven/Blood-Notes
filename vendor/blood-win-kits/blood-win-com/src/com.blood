@@ -1,0 +1,150 @@
+/// Core COM HRESULT constants, apartment lifecycle, CoCreateInstance, and IUnknown vtable helpers.
+namespace blood_win_com
+
+// Standard HRESULT constants (signed 32-bit two's-complement representation).
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_NOTIMPL: i32 = -2147467263i32
+pub const E_NOINTERFACE: i32 = -2147467262i32
+pub const E_POINTER: i32 = -2147467261i32
+pub const E_ABORT: i32 = -2147467260i32
+pub const E_FAIL: i32 = -2147467259i32
+pub const E_UNEXPECTED: i32 = -2147418113i32
+pub const E_ACCESSDENIED: i32 = -2147024891i32
+pub const E_OUTOFMEMORY: i32 = -2147024882i32
+pub const E_INVALIDARG: i32 = -2147024809i32
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+pub const CO_E_NOTINITIALIZED: i32 = -2147221008i32
+
+// COINIT flags for CoInitializeEx.
+pub const COINIT_MULTITHREADED: u32 = 0x0u32
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+pub const COINIT_SPEED_OVER_MEMORY: u32 = 0x8u32
+
+// CLSCTX flags for CoCreateInstance.
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const CLSCTX_INPROC_HANDLER: u32 = 0x2u32
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4u32
+pub const CLSCTX_REMOTE_SERVER: u32 = 0x10u32
+pub const CLSCTX_ALL: u32 = 0x17u32
+
+// IUnknown vtable slot indices.
+pub const VTBL_IUNKNOWN_QUERY_INTERFACE: u64 = 0u64
+pub const VTBL_IUNKNOWN_ADD_REF: u64 = 1u64
+pub const VTBL_IUNKNOWN_RELEASE: u64 = 2u64
+
+pub fn succeeded(hr: i32) -> bool {
+    hr >= 0i32
+}
+
+pub fn failed(hr: i32) -> bool {
+    hr < 0i32
+}
+
+pub fn hr_facility(hr: i32) -> u32 {
+    (hr.to_u32() >> 16u32) & 0x1FFFu32
+}
+
+pub fn hr_code(hr: i32) -> u32 {
+    hr.to_u32() & 0xFFFFu32
+}
+
+// Non-@indirect COM runtime imports (safe to compose alongside callbacks).
+extern service ComApi {
+    fn CoInitializeEx(reserved: u64, coinit: u32) -> i32 = "CoInitializeEx"
+    fn CoUninitialize() = "CoUninitialize"
+    fn CoCreateInstance(clsid: Guid, outer: u64, clsctx: u32, iid: Guid, mut out_ppv: u64) -> i32 = "CoCreateInstance"
+    fn CoTaskMemAlloc(cb: u64) -> u64 = "CoTaskMemAlloc"
+    fn CoTaskMemFree(pv: u64) = "CoTaskMemFree"
+}
+
+// Dedicated @indirect service for COM vtable calls.
+// Blood 0.0.26 rule: @c_fn callbacks cannot depend on an extern service that declares @indirect methods.
+extern service ComVtbl {
+    @indirect fn iunknown_query_interface(fp: u64, this: u64, iid: Guid, mut out_ppv: u64) -> i32
+    @indirect fn iunknown_add_ref(fp: u64, this: u64) -> u32
+    @indirect fn iunknown_release(fp: u64, this: u64) -> u32
+}
+
+/// Read the function pointer at `slot` from a COM object's vtable.
+pub fn vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    if vtbl == 0u64 {
+        return 0u64
+    }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+pub fn iunknown_query_interface(obj: u64, iid: Guid, mut out_ppv: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    out_ppv = 0u64
+    if obj == 0u64 {
+        return E_POINTER
+    }
+    let fp = vtbl_slot(obj, VTBL_IUNKNOWN_QUERY_INTERFACE)
+    if fp == 0u64 {
+        return E_POINTER
+    }
+    ComVtbl.iunknown_query_interface(fp, obj, iid, mut out_ppv)
+}
+
+pub fn iunknown_add_ref(obj: u64) -> u32 needs { std.Unsafe, ComVtbl } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let fp = vtbl_slot(obj, VTBL_IUNKNOWN_ADD_REF)
+    if fp == 0u64 {
+        return 0u32
+    }
+    ComVtbl.iunknown_add_ref(fp, obj)
+}
+
+pub fn iunknown_release(obj: u64) -> u32 needs { std.Unsafe, ComVtbl } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let fp = vtbl_slot(obj, VTBL_IUNKNOWN_RELEASE)
+    if fp == 0u64 {
+        return 0u32
+    }
+    ComVtbl.iunknown_release(fp, obj)
+}
+
+pub fn safe_release(mut obj: u64) -> u32 needs { std.Unsafe, ComVtbl } {
+    if obj == 0u64 {
+        return 0u32
+    }
+    let ptr = obj
+    obj = 0u64
+    iunknown_release(ptr)
+}
+
+pub fn com_init(coinit: u32) -> i32 needs { ComApi } {
+    ComApi.CoInitializeEx(0u64, coinit)
+}
+
+pub fn com_init_mta() -> i32 needs { ComApi } {
+    ComApi.CoInitializeEx(0u64, COINIT_MULTITHREADED)
+}
+
+pub fn com_init_sta() -> i32 needs { ComApi } {
+    ComApi.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED)
+}
+
+pub fn com_uninit() needs { ComApi } {
+    ComApi.CoUninitialize()
+}
+
+pub fn com_create_instance(clsid: Guid, clsctx: u32, iid: Guid, mut out_ppv: u64) -> i32 needs { ComApi } {
+    out_ppv = 0u64
+    ComApi.CoCreateInstance(clsid, 0u64, clsctx, iid, mut out_ppv)
+}
+
+pub fn com_task_mem_free(pv: u64) needs { ComApi } {
+    if pv != 0u64 {
+        ComApi.CoTaskMemFree(pv)
+    }
+}

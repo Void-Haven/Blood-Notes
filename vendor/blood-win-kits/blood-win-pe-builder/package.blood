@@ -1,0 +1,26 @@
+Package {
+    name: "blood_win_pe_builder",
+    version: "0.1.0",
+    entry: "blood_win_pe_builder.main",
+    ffi: Ffi {
+        symbols: [
+            "BeginUpdateResourceW",
+            "UpdateResourceW",
+            "EndUpdateResourceW",
+            "LoadLibraryExW",
+            "FindResourceW",
+            "LoadResource",
+            "LockResource",
+            "SizeofResource",
+            "FreeLibrary",
+            "GetLastError",
+            "GetFullPathNameW",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "CheckSumMappedFile",
+        ],
+        windows: Link {
+            libs: ["kernel32", "imagehlp"],
+        },
+    },
+}

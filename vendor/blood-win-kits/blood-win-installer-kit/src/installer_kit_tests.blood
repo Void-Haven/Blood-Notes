@@ -1,0 +1,496 @@
+namespace blood_win_installer_kit
+
+priv struct TestZipSpec {
+    name: str
+    data: Vec<u8>
+    method: u16
+    corrupt_crc: bool
+}
+
+priv struct TestCdMeta {
+    name: str
+    method: u16
+    crc: u32
+    comp_sz: u32
+    uncomp_sz: u32
+    local_off: u32
+}
+
+priv fn wr16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn wr32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_test_zip(specs: [TestZipSpec]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let metas = Vec.with_capacity<TestCdMeta>(specs.len())
+
+    for i in 0..specs.len() {
+        let local_off = out.len().to_u32()
+        let raw_crc = crc32_ieee(specs[i].data.view_of())
+        let crc: u32 = if specs[i].corrupt_crc { raw_crc ^ 1u32 } else { raw_crc }
+        let uncomp_sz = specs[i].data.len().to_u32()
+        let payload: Vec<u8> = if specs[i].method == 8u16 {
+            std.compress.deflate.deflate(specs[i].data.view_of())
+        } else {
+            specs[i].data.clone()
+        }
+        let comp_sz = payload.len().to_u32()
+        let name_bytes = std.bytes.of_str(specs[i].name)
+        let name_len = name_bytes.len().to_u16()
+
+        // Local File Header (0x04034b50)
+        wr32(mut out, 0x04034b50u32)
+        wr16(mut out, 20u16)
+        wr16(mut out, 0u16)
+        wr16(mut out, specs[i].method)
+        wr16(mut out, 0u16)
+        wr16(mut out, 0u16)
+        wr32(mut out, crc)
+        wr32(mut out, comp_sz)
+        wr32(mut out, uncomp_sz)
+        wr16(mut out, name_len)
+        wr16(mut out, 0u16)
+        push_bytes(mut out, name_bytes.view_of())
+        push_bytes(mut out, payload.view_of())
+
+        metas.push(TestCdMeta {
+            name: specs[i].name.clone(),
+            method: specs[i].method,
+            crc: crc,
+            comp_sz: comp_sz,
+            uncomp_sz: uncomp_sz,
+            local_off: local_off,
+        })
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..metas.len() {
+        let name_bytes = std.bytes.of_str(metas[i].name)
+        let name_len = name_bytes.len().to_u16()
+
+        // Central Directory File Header (0x02014b50)
+        wr32(mut out, 0x02014b50u32)
+        wr16(mut out, 20u16)
+        wr16(mut out, 20u16)
+        wr16(mut out, 0u16)
+        wr16(mut out, metas[i].method)
+        wr16(mut out, 0u16)
+        wr16(mut out, 0u16)
+        wr32(mut out, metas[i].crc)
+        wr32(mut out, metas[i].comp_sz)
+        wr32(mut out, metas[i].uncomp_sz)
+        wr16(mut out, name_len)
+        wr16(mut out, 0u16)
+        wr16(mut out, 0u16)
+        wr16(mut out, 0u16)
+        wr16(mut out, 0u16)
+        wr32(mut out, 0u32)
+        wr32(mut out, metas[i].local_off)
+        push_bytes(mut out, name_bytes.view_of())
+    }
+
+    let cd_size = out.len().to_u32() - cd_start
+    let count = specs.len().to_u16()
+
+    // End of Central Directory Record (0x06054b50)
+    wr32(mut out, 0x06054b50u32)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, count)
+    wr16(mut out, count)
+    wr32(mut out, cd_size)
+    wr32(mut out, cd_start)
+    wr16(mut out, 0u16)
+
+    out
+}
+
+priv fn build_eocd_with_count(entry_count: u16) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    wr32(mut out, 0x02014b50u32)
+    wr16(mut out, 20u16)
+    wr16(mut out, 20u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr32(mut out, 0u32)
+    wr32(mut out, 0u32)
+    wr32(mut out, 0u32)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr32(mut out, 0u32)
+    wr32(mut out, 0u32)
+
+    let cd_size = out.len().to_u32()
+    wr32(mut out, 0x06054b50u32)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, entry_count)
+    wr16(mut out, entry_count)
+    wr32(mut out, cd_size)
+    wr32(mut out, 0u32)
+    wr16(mut out, 0u16)
+    out
+}
+
+priv fn build_single_entry_claiming_uncomp_size(name: str, claimed_uncomp_sz: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let name_bytes = std.bytes.of_str(name)
+    let name_len = name_bytes.len().to_u16()
+
+    let local_off = out.len().to_u32()
+    wr32(mut out, 0x04034b50u32)
+    wr16(mut out, 20u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr32(mut out, 0u32)
+    wr32(mut out, 0u32)
+    wr32(mut out, claimed_uncomp_sz)
+    wr16(mut out, name_len)
+    wr16(mut out, 0u16)
+    push_bytes(mut out, name_bytes.view_of())
+
+    let cd_start = out.len().to_u32()
+    wr32(mut out, 0x02014b50u32)
+    wr16(mut out, 20u16)
+    wr16(mut out, 20u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr32(mut out, 0u32)
+    wr32(mut out, 0u32)
+    wr32(mut out, claimed_uncomp_sz)
+    wr16(mut out, name_len)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr32(mut out, 0u32)
+    wr32(mut out, local_off)
+    push_bytes(mut out, name_bytes.view_of())
+
+    let cd_size = out.len().to_u32() - cd_start
+    wr32(mut out, 0x06054b50u32)
+    wr16(mut out, 0u16)
+    wr16(mut out, 0u16)
+    wr16(mut out, 1u16)
+    wr16(mut out, 1u16)
+    wr32(mut out, cd_size)
+    wr32(mut out, cd_start)
+    wr16(mut out, 0u16)
+    out
+}
+
+priv fn assert_path_rejected(raw: str) {
+    let val_rejected: bool = try {
+        validate_zip_path_safe(raw)?
+        false
+    } catch {
+        ZipError.PathTraversal => true,
+        _ => false,
+    }
+    assert val_rejected
+
+    let san_rejected: bool = try {
+        let _ = sanitize_zip_rel_path(raw)?
+        false
+    } catch {
+        ZipError.PathTraversal => true,
+        _ => false,
+    }
+    assert san_rejected
+}
+
+priv fn make_str_with_byte(prefix: u8, mid: u8, suffix: u8) -> str {
+    let v = Vec.new<u8>()
+    v.push(prefix)
+    v.push(mid)
+    v.push(suffix)
+    try { std.text.from_utf8_slice(v.view_of())? } catch { _ => "" }
+}
+
+test "adversarial zip-slip, unc, nul, and control chars rejected" {
+    assert_path_rejected("../evil")
+    assert_path_rejected("a/../../b")
+    assert_path_rejected("/abs")
+    assert_path_rejected("\\abs")
+    assert_path_rejected("C:\\evil")
+    assert_path_rejected("C:evil.txt")
+    assert_path_rejected("\\\\unc\\share")
+    assert_path_rejected(".")
+    assert_path_rejected("a/./b")
+
+    let nul_str = make_str_with_byte(0x61u8, 0x00u8, 0x62u8)
+    assert nul_str.len() == 3
+    assert_path_rejected(nul_str)
+
+    let ctrl_01 = make_str_with_byte(0x61u8, 0x01u8, 0x62u8)
+    assert_path_rejected(ctrl_01)
+
+    let ctrl_1f = make_str_with_byte(0x61u8, 0x1Fu8, 0x62u8)
+    assert_path_rejected(ctrl_1f)
+}
+
+test "reserved dos device names and trailing dot or space rejected" {
+    assert_path_rejected("CON")
+    assert_path_rejected("nul.txt")
+    assert_path_rejected("COM1")
+    assert_path_rejected("LPT9.dll")
+    assert_path_rejected("dir/aux.")
+    assert_path_rejected("foo ")
+    assert_path_rejected("bar.")
+    assert_path_rejected("sub/PRN.log")
+    assert_path_rejected("com9")
+    assert_path_rejected("dir./file.txt")
+    assert_path_rejected("dir /file.txt")
+
+    // Safe lookalikes remain allowed
+    let ok_console = try { sanitize_zip_rel_path("console.exe")? } catch { _ => "" }
+    assert ok_console == "console.exe"
+    let ok_aux = try { sanitize_zip_rel_path("sub/aux_helper.dll")? } catch { _ => "" }
+    assert ok_aux == "sub\\aux_helper.dll"
+}
+
+test "zip-bomb limits reject excessive entries and uncompressed bytes with LimitExceeded" {
+    let too_many = build_eocd_with_count(4097u16)
+    let entry_limited: bool = try {
+        let _ = parse_and_unpack_zip(too_many.view_of())?
+        false
+    } catch {
+        ZipError.LimitExceeded => true,
+        _ => false,
+    }
+    assert entry_limited
+
+    let too_big = build_single_entry_claiming_uncomp_size("bomb.bin", 536870913u32)
+    let size_limited: bool = try {
+        let _ = parse_and_unpack_zip(too_big.view_of())?
+        false
+    } catch {
+        ZipError.LimitExceeded => true,
+        _ => false,
+    }
+    assert size_limited
+
+    // Custom tight limits
+    let custom_limits = ZipLimits { max_entries: 1u64, max_total_bytes: 16u64 }
+    let specs = Vec.new<TestZipSpec>()
+    specs.push(TestZipSpec {
+        name: "a.txt",
+        data: str_to_vec("0123456789ABCDEF0"),
+        method: 0u16,
+        corrupt_crc: false,
+    })
+    let zip = build_test_zip(specs.view_of())
+    let custom_limited: bool = try {
+        let _ = parse_and_unpack_zip_with_limits(zip.view_of(), custom_limits)?
+        false
+    } catch {
+        ZipError.LimitExceeded => true,
+        _ => false,
+    }
+    assert custom_limited
+}
+
+test "valid zip extract stored and deflated with atomic staging and rollback" {
+    let bin_bytes = str_to_vec("SAMPLE-APP-BINARY-0123456789")
+    let cfg_line = "key=value\r\n"
+    let cfg_bytes = str_to_vec("${cfg_line}${cfg_line}${cfg_line}${cfg_line}")
+    let expected_total = bin_bytes.len() + cfg_bytes.len()
+
+    let specs = Vec.new<TestZipSpec>()
+    specs.push(TestZipSpec {
+        name: "app.exe",
+        data: bin_bytes.clone(),
+        method: 0u16,
+        corrupt_crc: false,
+    })
+    specs.push(TestZipSpec {
+        name: "config/settings.ini",
+        data: cfg_bytes.clone(),
+        method: 8u16,
+        corrupt_crc: false,
+    })
+    let zip = build_test_zip(specs.view_of())
+
+    provide { std.sys.Host } {
+        let base_tmp = std.sys.Env.var_non_empty("TEMP") ?? "."
+        let tmp_dir = "${base_tmp}\\bwik_zip_atomic_test"
+        let staging_dir = "${tmp_dir}.staging"
+        let backup_dir = "${tmp_dir}.bak"
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+            let _ = try { std.sys.Fs.remove_tree(staging_dir)? } catch { _ => {} }
+            let _ = try { std.sys.Fs.remove_tree(backup_dir)? } catch { _ => {} }
+        }
+
+        let (count, total_bytes) = try {
+            extract_zip_to_dir_with_bytes(zip.view_of(), tmp_dir)?
+        } catch {
+            _ => (0u64, 0u64),
+        }
+        assert count == 2u64
+        assert total_bytes == expected_total
+
+        let disk_bin = try { std.sys.Fs.read("${tmp_dir}\\app.exe")? } catch { _ => Vec.new<u8>() }
+        assert bytes_equal(disk_bin.view_of(), bin_bytes.view_of())
+
+        let disk_cfg = try { std.sys.Fs.read("${tmp_dir}\\config\\settings.ini")? } catch { _ => Vec.new<u8>() }
+        assert bytes_equal(disk_cfg.view_of(), cfg_bytes.view_of())
+
+        assert !try { std.sys.Fs.exists(staging_dir)? } catch { _ => false }
+        assert !try { std.sys.Fs.exists(backup_dir)? } catch { _ => false }
+    }
+}
+
+test "process path prefix-collision prevention and case-insensitive matching" {
+    assert !is_path_strictly_under_dir("C:\\Apps\\MyApp2\\app.exe", "C:\\Apps\\MyApp")
+    assert !is_path_strictly_under_dir("C:\\Apps\\MyApp", "C:\\Apps\\MyApp")
+    assert is_path_strictly_under_dir("c:\\apps\\myapp\\sub\\tool.exe", "C:\\Apps\\MyApp\\")
+    assert is_path_strictly_under_dir("C:/Apps/MyApp/bin/tool.exe", "C:\\Apps\\MyApp")
+}
+
+test "live IShellLinkW shortcut creation in temp dir" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { WinInstallerApi } {
+                let base_tmp = std.sys.Env.var_non_empty("TEMP") ?? "."
+                let tmp_dir = "${base_tmp}\\bwik_shortcut_test"
+                let target_file = "${tmp_dir}\\sample.txt"
+                let lnk_file = "${tmp_dir}\\Sample.lnk"
+                defer {
+                    let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+                }
+
+                let _ = try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { _ => { assert false } }
+                let _ = try { std.sys.Fs.write(target_file, str_to_vec("target"))? } catch { _ => { assert false } }
+
+                let res = create_shortcut_w(
+                    lnk_file,
+                    target_file,
+                    "--flag",
+                    tmp_dir,
+                    target_file,
+                    "Sample Shortcut",
+                )
+                match res {
+                    .Ok(_) => {},
+                    .Err(_) => assert false,
+                }
+
+                let lnk_exists = try { std.sys.Fs.exists(lnk_file)? } catch { _ => false }
+                assert lnk_exists
+                let lnk_bytes = try { std.sys.Fs.read(lnk_file)? } catch { _ => Vec.new<u8>() }
+                assert lnk_bytes.len() > 0
+            }
+        }
+    }
+}
+
+test "self-delete cmdline builder, arg parser, and target path validation" {
+    let cfg = default_self_delete_config("myapp_uninst", "MyApp")
+
+    // Target validation & prefix-collision checks
+    assert !validate_self_delete_target(0u32, "C:\\Apps\\MyApp", "MyApp")
+    assert !validate_self_delete_target(1234u32, "", "MyApp")
+    assert !validate_self_delete_target(1234u32, "C:\\", "MyApp")
+    assert !validate_self_delete_target(1234u32, "C:\\Apps\\MyApp\\..\\Other", "MyApp")
+    assert !validate_self_delete_target(1234u32, "C:\\Apps\\MyApp2", "MyApp")
+    assert validate_self_delete_target(1234u32, "C:\\Apps\\MyApp\\", "MyApp")
+    assert validate_self_delete_target(1234u32, "c:\\apps\\myapp", "MyApp")
+
+    let temp_exe = build_self_delete_temp_path("C:\\Temp\\", "myapp_uninst", 4242u32)
+    assert temp_exe == "C:\\Temp\\myapp_uninst_4242.exe"
+
+    let cmd = build_self_delete_cmdline(temp_exe, 4242u32, "C:\\Apps\\MyApp\\", cfg)
+    assert cmd == "\"C:\\Temp\\myapp_uninst_4242.exe\" --wait-pid 4242 --cleanup-dir \"C:\\Apps\\MyApp\""
+
+    let argv = Vec.new<str>()
+    argv.push("--wait-pid")
+    argv.push("4242")
+    argv.push("--cleanup-dir")
+    argv.push("C:\\Apps\\MyApp")
+    match parse_self_delete_args(argv.view_of(), cfg) {
+        .Some(parsed) => {
+            assert parsed.wait_pid == 4242u32
+            assert parsed.cleanup_dir == "C:\\Apps\\MyApp"
+        },
+        .None => assert false,
+    }
+
+    let bad_argv = Vec.new<str>()
+    bad_argv.push("--wait-pid")
+    bad_argv.push("4242")
+    bad_argv.push("--cleanup-dir")
+    bad_argv.push("C:\\Apps\\MyApp2")
+    match parse_self_delete_args(bad_argv.view_of(), cfg) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "registry key validation, subkey path builder, and estimated size kb" {
+    assert is_valid_registry_key_segment("MyApp")
+    assert !is_valid_registry_key_segment("")
+    assert !is_valid_registry_key_segment(".")
+    assert !is_valid_registry_key_segment("..")
+    assert !is_valid_registry_key_segment("MyApp\\Sub")
+    assert !is_valid_registry_key_segment("MyApp/Sub")
+
+    match uninstall_subkey_path("MyApp") {
+        .Some(p) => assert p == "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MyApp",
+        .None => assert false,
+    }
+    match uninstall_subkey_path("..\\Evil") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+
+    assert compute_estimated_size_kb(0u64) == 0u32
+    assert compute_estimated_size_kb(1u64) == 1u32
+    assert compute_estimated_size_kb(1024u64) == 1u32
+    assert compute_estimated_size_kb(1025u64) == 2u32
+    assert compute_estimated_size_kb(1048576u64) == 1024u32
+}

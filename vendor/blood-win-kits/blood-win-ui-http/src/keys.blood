@@ -1,0 +1,228 @@
+namespace blood_win_ui_http
+
+// ---- Case-Insensitive ASCII String Helpers ----
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ba.len() != bb.len() { return false }
+    for i in 0..ba.len() {
+        let ca = if ba[i] >= 'A' && ba[i] <= 'Z' { ba[i] + 32 } else { ba[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let bh = std.bytes.of_str(hay)
+    let bn = std.bytes.of_str(needle)
+    if bn.len() > bh.len() { return false }
+    let lim = bh.len() - bn.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..bn.len() {
+            let ca = if bh[i + j] >= 'A' && bh[i + j] <= 'Z' { bh[i + j] + 32 } else { bh[i + j] }
+            let cb = if bn[j] >= 'A' && bn[j] <= 'Z' { bn[j] + 32 } else { bn[j] }
+            if ca != cb { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+// ---- Byte-Level Sanitization Helpers ----
+priv fn is_key_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn trim_bytes_range(b: [u8], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while lo < hi && is_key_ws(b[lo]) { lo += 1 }
+    while hi > lo && is_key_ws(b[hi - 1]) { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn strip_utf8_bom_range(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if hi - lo >= 3 && b[lo] == 0xEFu8 && b[lo + 1] == 0xBBu8 && b[lo + 2] == 0xBFu8 {
+        return (lo + 3, hi)
+    }
+    (lo, hi)
+}
+
+priv fn strip_outer_quotes(b: [u8], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let (lo, hi) = trim_bytes_range(b, lo_in, hi_in)
+    if hi - lo >= 2 && ((b[lo] == '"' && b[hi - 1] == '"') || (b[lo] == '\'' && b[hi - 1] == '\'')) {
+        return trim_bytes_range(b, lo + 1, hi - 1)
+    }
+    (lo, hi)
+}
+
+priv fn bytes_starts_with_ascii_ci(b: [u8], lo: u64, hi: u64, prefix: str) -> bool {
+    let bp = std.bytes.of_str(prefix)
+    if hi - lo < bp.len() { return false }
+    for i in 0..bp.len() {
+        let ca = if b[lo + i] >= 'A' && b[lo + i] <= 'Z' { b[lo + i] + 32 } else { b[lo + i] }
+        let cb = if bp[i] >= 'A' && bp[i] <= 'Z' { bp[i] + 32 } else { bp[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn is_env_ident(b: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let c0 = b[lo]
+    let first_ok = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'
+    if !first_ok { return false }
+    for i in (lo + 1)..hi {
+        let c = b[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+// ---- Secure Key Sanitization, Wiping & Resolution ----
+pub fn sanitize_key_str(raw: str) -> str {
+    let src = std.bytes.of_str(raw)
+    let cleaned = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        let c = src[i]
+        if c == '\r' || c == '\n' || c == 0u8 { continue }
+        cleaned.push(c)
+    }
+    let b = cleaned.view_of()
+    let (lo, hi) = strip_utf8_bom_range(b, 0u64, b.len())
+    let (lo2, hi2) = trim_bytes_range(b, lo, hi)
+    let (lo3, hi3) = strip_utf8_bom_range(b, lo2, hi2)
+    let (cur_lo, cur_hi) = strip_outer_quotes(b, lo3, hi3)
+
+    let eq_found = false
+    let eq_idx: u64 = cur_lo
+    for i in cur_lo..cur_hi {
+        if b[i] == '=' {
+            eq_found = true
+            eq_idx = i
+            break
+        }
+    }
+    if eq_found {
+        let (lhs_lo, lhs_hi) = trim_bytes_range(b, cur_lo, eq_idx)
+        if bytes_starts_with_ascii_ci(b, lhs_lo, lhs_hi, "export ") {
+            let (l2, h2) = trim_bytes_range(b, lhs_lo + 7, lhs_hi)
+            lhs_lo = l2
+            lhs_hi = h2
+        }
+        let (rhs_lo, rhs_hi) = trim_bytes_range(b, eq_idx + 1, cur_hi)
+        let rhs_is_single_eq = (rhs_hi - rhs_lo == 1) && b[rhs_lo] == '='
+        if is_env_ident(b, lhs_lo, lhs_hi) && rhs_hi > rhs_lo && !rhs_is_single_eq {
+            let (r2, h2) = strip_outer_quotes(b, rhs_lo, rhs_hi)
+            cur_lo = r2
+            cur_hi = h2
+        }
+    }
+
+    if bytes_starts_with_ascii_ci(b, cur_lo, cur_hi, "Bearer ") {
+        let (b_lo, b_hi) = trim_bytes_range(b, cur_lo + 7, cur_hi)
+        cur_lo = b_lo
+        cur_hi = b_hi
+    }
+
+    let (fin_lo, fin_hi) = strip_outer_quotes(b, cur_lo, cur_hi)
+    if fin_lo >= fin_hi { return "" }
+    std.text.from_utf8_slice(b[fin_lo..fin_hi]) catch { std.Malformed { .. } => "" }
+}
+
+pub fn wipe_bytes(move v: Vec<u8>) needs { Win32 } {
+    let n = v.len()
+    if n > 0 {
+        Win32.RtlZeroMemory(mut v.items.slice_mut(0, n), n)
+    }
+    let sec = std.crypto.Secret.new(move v)
+    std.crypto.Secret.wipe(move sec)
+}
+
+pub fn wipe_u16_vec(mut buf: Vec<u16>) {
+    let n = buf.len()
+    if n > 0 {
+        let s = buf.items.slice_mut(0, n)
+        for i in 0..n {
+            s[i] = 0u16
+        }
+    }
+    buf.clear()
+}
+
+pub fn build_bearer_header_w(key_bytes: [u8]) -> Vec<u16> {
+    let prefix = std.bytes.of_str("Authorization: Bearer ")
+    let out = Vec.with_capacity<u16>(prefix.len() + key_bytes.len() + 3)
+    for i in 0..prefix.len() {
+        out.push(prefix[i].to_u16())
+    }
+    for i in 0..key_bytes.len() {
+        let c = key_bytes[i]
+        if c == '\r' || c == '\n' || c == 0u8 { continue }
+        out.push(c.to_u16())
+    }
+    out.push(13u16)
+    out.push(10u16)
+    out.push(0u16)
+    out
+}
+
+pub fn read_key_file(path: str) -> Vec<u8> needs { std.sys.Fs, Win32 } fails { NotFound } {
+    let raw_bytes = std.sys.Fs.read_regular_bounded(path, 512u64) catch {
+        std.sys.IoError { .. } => fail std.NotFound {}
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw_bytes)
+    let raw_slice = raw_vec.view_of()
+    let start: u64 = if raw_slice.len() >= 3 && raw_slice[0] == 0xEFu8 && raw_slice[1] == 0xBBu8 && raw_slice[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let text = std.text.from_utf8_slice(raw_slice[start..raw_slice.len()]) catch {
+        std.Malformed { .. } => {
+            wipe_bytes(move raw_vec)
+            fail std.NotFound {}
+        }
+    }
+    wipe_bytes(move raw_vec)
+
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let clean = sanitize_key_str(line)
+        if !clean.is_empty() {
+            return std.bytes.of_str(clean)
+        }
+    }
+    fail std.NotFound {}
+}
+
+pub fn resolve_key_bytes(env_names: [str], file_path: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, Win32 } fails { NotFound } {
+    for i in 0..env_names.len() {
+        if std.sys.Env.var_non_empty(env_names[i]) is .Some(v) {
+            let clean = sanitize_key_str(v)
+            if !clean.is_empty() {
+                return std.bytes.of_str(clean)
+            }
+        }
+    }
+    if !file_path.is_empty() {
+        let kb = try { Option.Some(read_key_file(file_path)?) } catch { std.NotFound { .. } => Option<Vec<u8>>.None }
+        if kb is .Some(_) {
+            return kb.unwrap_or([])
+        }
+    }
+    fail std.NotFound {}
+}
+
+pub fn check_key_ready(env_names: [str], file_path: str) -> bool needs { std.sys.Env, std.sys.Fs, Win32 } {
+    let kb = resolve_key_bytes(env_names, file_path) catch { std.NotFound { .. } => return false }
+    wipe_bytes(move kb)
+    true
+}

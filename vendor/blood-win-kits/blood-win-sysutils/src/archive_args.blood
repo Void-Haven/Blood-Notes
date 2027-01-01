@@ -1,0 +1,650 @@
+namespace blood_win_sysutils.archive_args
+
+// ---- Constants ----
+pub const DEFAULT_TAR_PATH: str = "C:\\Windows\\System32\\tar.exe"
+pub const ARCHIVE_FMT_ZSTD: i32 = 0
+pub const ARCHIVE_FMT_ZIP: i32 = 1
+
+// ---- Public Structs ----
+pub struct ArchiveOutputPaths {
+    pub archive_path: str
+    pub out_dir: str
+}
+
+pub struct ParentAndName {
+    pub parent: str
+    pub name: str
+}
+
+pub struct ArchiveValidationResult {
+    pub ok: bool
+    pub reason: str
+    pub entry_count: u64
+}
+
+// ---- Private Byte Helpers ----
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_drive_prefix_bytes(raw: [u8]) -> bool {
+    raw.len() >= 2u64 && is_ascii_alpha(raw[0u64]) && raw[1u64] == ':'
+}
+
+priv fn is_drive_root_bytes(raw: [u8]) -> bool {
+    raw.len() == 3u64 && is_drive_prefix_bytes(raw) && is_path_sep(raw[2u64])
+}
+
+priv fn slice_str_bytes(raw: [u8], start: u64, end: u64) -> str {
+    let n = raw.len()
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if s >= e {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    let i = s
+    while i < e {
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.to_str() catch { _ => decode_lossy_utf8(out.view_of()) }
+}
+
+priv fn strip_nul_bytes(arg: str) -> str {
+    let raw = std.bytes.of_str(arg)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { _ => decode_lossy_utf8(out.view_of()) }
+}
+
+priv fn needs_cmd_quoting(raw: [u8]) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '"' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eq_bytes_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_dos_digit(b: u8) -> bool {
+    b >= '1' && b <= '9'
+}
+
+priv fn resolve_tar_path(tar_path: str) -> str {
+    if tar_path.is_empty() {
+        DEFAULT_TAR_PATH
+    } else {
+        tar_path.clone()
+    }
+}
+
+priv fn detect_preferred_sep(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '\\' {
+            return "\\"
+        }
+        if raw[i] == '/' {
+            return "/"
+        }
+        i += 1u64
+    }
+    "\\"
+}
+
+priv fn join_parent_and_leaf(parent: str, leaf: str, sep: str) -> str {
+    if parent.is_empty() || parent == "." {
+        return leaf.clone()
+    }
+    let p_raw = std.bytes.of_str(parent)
+    let last = p_raw[p_raw.len() - 1u64]
+    let out = parent.clone()
+    if !is_path_sep(last) {
+        out.push(sep)
+    }
+    out.push(leaf)
+    out
+}
+
+priv fn push_replacement_char(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+// ---- CommandLineToArgvW Quoting / Escaping ----
+pub fn has_nul_byte(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn escape_cmd_arg(arg: str) -> str {
+    let raw = std.bytes.of_str(arg)
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    let backslashes: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 0u8 {
+            i += 1u64
+            continue
+        }
+        if b == '\\' {
+            backslashes += 1u64
+        } else if b == '"' {
+            let j: u64 = 0u64
+            let emit = backslashes * 2u64 + 1u64
+            while j < emit {
+                out.push_byte('\\')
+                j += 1u64
+            }
+            out.push_byte('"')
+            backslashes = 0u64
+        } else {
+            let j: u64 = 0u64
+            while j < backslashes {
+                out.push_byte('\\')
+                j += 1u64
+            }
+            backslashes = 0u64
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let tail = backslashes * 2u64
+    while j < tail {
+        out.push_byte('\\')
+        j += 1u64
+    }
+    out.to_str() catch { _ => decode_lossy_utf8(out.view_of()) }
+}
+
+pub fn quote_cmd_arg(arg: str) -> str {
+    let clean = strip_nul_bytes(arg)
+    if clean.is_empty() {
+        return "\"\""
+    }
+    if !needs_cmd_quoting(std.bytes.of_str(clean)) {
+        return clean
+    }
+    let escaped = escape_cmd_arg(clean)
+    let out = "\""
+    out.push(escaped)
+    out.push("\"")
+    out
+}
+
+pub fn join_cmd_args(args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(quote_cmd_arg(args[i]))
+        i += 1u64
+    }
+    out
+}
+
+pub fn normalize_tar_dir_arg(dir: str) -> str {
+    let clean = strip_nul_bytes(dir)
+    if clean.is_empty() {
+        return "."
+    }
+    let raw = std.bytes.of_str(clean)
+    let end = raw.len()
+    while end > 0u64 && is_path_sep(raw[end - 1u64]) {
+        if end == 1u64 {
+            break
+        }
+        if end == 3u64 && is_drive_prefix_bytes(raw) {
+            break
+        }
+        end -= 1u64
+    }
+    if end == 2u64 && is_drive_prefix_bytes(raw) {
+        let root = slice_str_bytes(raw, 0u64, 2u64)
+        root.push("\\")
+        return root
+    }
+    // Check for Windows root separator normalization (handles both '/' and '\\')
+    slice_str_bytes(raw, 0u64, end)
+}
+
+pub fn build_list_cmdline(tar_path: str, archive_path: str) -> str {
+    let tar = resolve_tar_path(tar_path)
+    join_cmd_args([tar, "-tf", archive_path.clone()])
+}
+
+pub fn build_compress_cmdline(tar_path: str, archive_path: str, parent_dir: str, entry_name: str, fmt: i32) -> str {
+    let tar = resolve_tar_path(tar_path)
+    let dir = normalize_tar_dir_arg(parent_dir)
+    if fmt == ARCHIVE_FMT_ZIP {
+        join_cmd_args([tar, "-a", "-cf", archive_path.clone(), "-C", dir, entry_name.clone()])
+    } else {
+        join_cmd_args([tar, "--zstd", "-cf", archive_path.clone(), "-C", dir, entry_name.clone()])
+    }
+}
+
+pub fn build_extract_cmdline(tar_path: str, archive_path: str, out_dir: str) -> str {
+    let tar = resolve_tar_path(tar_path)
+    let dir = normalize_tar_dir_arg(out_dir)
+    join_cmd_args([tar, "-xf", archive_path.clone(), "-C", dir])
+}
+
+// ---- Archive Path Validator ----
+pub fn is_reserved_dos_device_name(component: str) -> bool {
+    let raw = std.bytes.of_str(component)
+    let stem_end = raw.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '.' {
+            stem_end = i
+            break
+        }
+        i += 1u64
+    }
+    while stem_end > 0u64 && raw[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    if stem_end == 3u64 {
+        let b0 = to_ascii_lower(raw[0u64])
+        let b1 = to_ascii_lower(raw[1u64])
+        let b2 = to_ascii_lower(raw[2u64])
+        if (b0 == 'c' && b1 == 'o' && b2 == 'n')
+            || (b0 == 'p' && b1 == 'r' && b2 == 'n')
+            || (b0 == 'a' && b1 == 'u' && b2 == 'x')
+            || (b0 == 'n' && b1 == 'u' && b2 == 'l')
+        {
+            return true
+        }
+    } else if stem_end == 4u64 {
+        let b0 = to_ascii_lower(raw[0u64])
+        let b1 = to_ascii_lower(raw[1u64])
+        let b2 = to_ascii_lower(raw[2u64])
+        let b3 = raw[3u64]
+        if is_dos_digit(b3) {
+            if (b0 == 'c' && b1 == 'o' && b2 == 'm')
+                || (b0 == 'l' && b1 == 'p' && b2 == 't')
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_component(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return true
+    }
+    let len = end - start
+    // Reject ".." traversal component under both '/' and '\\'
+    if len == 2u64 && raw[start] == '.' && raw[start + 1u64] == '.' {
+        return false
+    }
+    // Reject trailing '.' or ' ' in any non-empty component
+    let last = raw[end - 1u64]
+    if last == '.' || last == ' ' {
+        return false
+    }
+    let comp = slice_str_bytes(raw, start, end)
+    if is_reserved_dos_device_name(comp) {
+        return false
+    }
+    true
+}
+
+pub fn validate_archive_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let raw = std.bytes.of_str(path)
+    let n = raw.len()
+    // Reject leading '/' or '\\' (also rejects UNC paths like "\\\\server\\share" and "//server/share")
+    if is_path_sep(raw[0u64]) {
+        return false
+    }
+    // Reject drive letters (e.g. C:\ or C:foo)
+    if is_drive_prefix_bytes(raw) {
+        return false
+    }
+    // Reject control chars (< 32u8, incl. NUL) and ADS ':'
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 32u8 || b == ':' {
+            return false
+        }
+        i += 1u64
+    }
+    // Reject tar symlink / hardlink notation
+    if path.contains(" -> ") || path.contains(" link to ") {
+        return false
+    }
+    // Validate every component separated by '/' or '\\'
+    let comp_start: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        if raw[j] == '/' || raw[j] == '\\' {
+            if !validate_component(raw, comp_start, j) {
+                return false
+            }
+            comp_start = j + 1u64
+        }
+        j += 1u64
+    }
+    // Trailing '/' or '\\' leaves comp_start == n, which is allowed for dir entries
+    if comp_start < n {
+        if !validate_component(raw, comp_start, n) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_archive_entry(line: str) -> bool {
+    let raw = std.bytes.of_str(line)
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    let trimmed = slice_str_bytes(raw, 0u64, end)
+    validate_archive_path(trimmed)
+}
+
+pub fn validate_archive_listing(listing: str) -> ArchiveValidationResult {
+    let raw = std.bytes.of_str(listing)
+    let n = raw.len()
+    let line_start: u64 = 0u64
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '\n' {
+            let line_end = i
+            if line_end > line_start && raw[line_end - 1u64] == '\r' {
+                line_end -= 1u64
+            }
+            if line_end > line_start {
+                let entry = slice_str_bytes(raw, line_start, line_end)
+                if !validate_archive_path(entry) {
+                    let reason = "unsafe archive entry: "
+                    reason.push(entry)
+                    return ArchiveValidationResult {
+                        ok: false,
+                        reason: reason,
+                        entry_count: count,
+                    }
+                }
+                count += 1u64
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    ArchiveValidationResult {
+        ok: true,
+        reason: "ok",
+        entry_count: count,
+    }
+}
+
+// ---- Pure Helpers ----
+pub fn decode_lossy_utf8(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if (b0 >= 0xC2u8 && b0 <= 0xDFu8) && i + 1u64 < n {
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2u64
+            } else {
+                push_replacement_char(mut out)
+                i += 1u64
+            }
+        } else if (b0 >= 0xE0u8 && b0 <= 0xEFu8) && i + 2u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b1_ok = if b0 == 0xE0u8 {
+                b1 >= 0xA0u8 && b1 <= 0xBFu8
+            } else if b0 == 0xEDu8 {
+                b1 >= 0x80u8 && b1 <= 0x9Fu8
+            } else {
+                (b1 & 0xC0u8) == 0x80u8
+            }
+            if b1_ok && (b2 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                i += 3u64
+            } else {
+                push_replacement_char(mut out)
+                i += 1u64
+            }
+        } else if (b0 >= 0xF0u8 && b0 <= 0xF4u8) && i + 3u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            let b1_ok = if b0 == 0xF0u8 {
+                b1 >= 0x90u8 && b1 <= 0xBFu8
+            } else if b0 == 0xF4u8 {
+                b1 >= 0x80u8 && b1 <= 0x8Fu8
+            } else {
+                (b1 & 0xC0u8) == 0x80u8
+            }
+            if b1_ok && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                out.push_byte(b3)
+                i += 4u64
+            } else {
+                push_replacement_char(mut out)
+                i += 1u64
+            }
+        } else {
+            push_replacement_char(mut out)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    eq_bytes_ci(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    let s_raw = std.bytes.of_str(s)
+    let suf_raw = std.bytes.of_str(suffix)
+    if suf_raw.len() > s_raw.len() {
+        return false
+    }
+    let offset = s_raw.len() - suf_raw.len()
+    let i: u64 = 0u64
+    while i < suf_raw.len() {
+        if to_ascii_lower(s_raw[offset + i]) != to_ascii_lower(suf_raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn trim_trailing_slashes(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '/' || raw[end - 1u64] == '\\') {
+        if end == 1u64 {
+            break
+        }
+        if end == 3u64 && is_drive_prefix_bytes(raw) {
+            break
+        }
+        end -= 1u64
+    }
+    slice_str_bytes(raw, 0u64, end)
+}
+
+pub fn is_archive_path(path: str) -> bool {
+    let trimmed = trim_trailing_slashes(path)
+    // Check both '/' and '\\' aware suffixes case-insensitively
+    ends_with_ci(trimmed, ".tar.zst")
+        || ends_with_ci(trimmed, ".tzst")
+        || ends_with_ci(trimmed, ".tar.gz")
+        || ends_with_ci(trimmed, ".tgz")
+        || ends_with_ci(trimmed, ".tar.xz")
+        || ends_with_ci(trimmed, ".txz")
+        || ends_with_ci(trimmed, ".tar.bz2")
+        || ends_with_ci(trimmed, ".tbz2")
+        || ends_with_ci(trimmed, ".tar")
+        || ends_with_ci(trimmed, ".zip")
+        || ends_with_ci(trimmed, ".zst")
+}
+
+pub fn split_parent_and_name(path: str) -> ParentAndName {
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed.is_empty() {
+        return ParentAndName { parent: ".", name: "" }
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let n = raw.len()
+    if n == 1u64 && (raw[0u64] == '/' || raw[0u64] == '\\') {
+        return ParentAndName { parent: trimmed, name: "" }
+    }
+    if is_drive_root_bytes(raw) {
+        return ParentAndName { parent: trimmed, name: "" }
+    }
+    let found = false
+    let sep_idx: u64 = 0u64
+    let i = n
+    while i > 0u64 {
+        let idx = i - 1u64
+        if raw[idx] == '/' || raw[idx] == '\\' {
+            found = true
+            sep_idx = idx
+            break
+        }
+        i -= 1u64
+    }
+    if !found {
+        return ParentAndName { parent: ".", name: trimmed }
+    }
+    let name = slice_str_bytes(raw, sep_idx + 1u64, n)
+    let parent = if sep_idx == 0u64 {
+        slice_str_bytes(raw, 0u64, 1u64)
+    } else if sep_idx == 2u64 && is_drive_prefix_bytes(raw) {
+        slice_str_bytes(raw, 0u64, 3u64)
+    } else {
+        slice_str_bytes(raw, 0u64, sep_idx)
+    }
+    ParentAndName { parent: parent, name: name }
+}
+
+pub fn strip_archive_ext(name: str) -> str {
+    let exts = [
+        ".tar.zst",
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.bz2",
+        ".tzst",
+        ".tgz",
+        ".txz",
+        ".tbz2",
+        ".tar",
+        ".zip",
+        ".zst",
+    ]
+    let i: u64 = 0u64
+    while i < exts.len() {
+        let ext = exts[i]
+        if ends_with_ci(name, ext) {
+            let raw = std.bytes.of_str(name)
+            return slice_str_bytes(raw, 0u64, raw.len() - ext.len())
+        }
+        i += 1u64
+    }
+    name.clone()
+}
+
+pub fn build_archive_output_path(target: str, fmt: i32) -> ArchiveOutputPaths {
+    let trimmed = trim_trailing_slashes(target)
+    let parts = split_parent_and_name(trimmed)
+    let sep = detect_preferred_sep(trimmed)
+    let ext = if fmt == ARCHIVE_FMT_ZIP { ".zip" } else { ".tar.zst" }
+    let file_name = parts.name.clone()
+    file_name.push(ext)
+    let archive_path = join_parent_and_leaf(parts.parent, file_name, sep)
+    ArchiveOutputPaths {
+        archive_path: archive_path,
+        out_dir: parts.parent,
+    }
+}
+
+pub fn build_extract_output_dir(archive_path: str) -> str {
+    let trimmed = trim_trailing_slashes(archive_path)
+    let parts = split_parent_and_name(trimmed)
+    let sep = detect_preferred_sep(trimmed)
+    let stem = strip_archive_ext(parts.name)
+    let leaf = if stem.is_empty() { "extracted" } else { stem }
+    join_parent_and_leaf(parts.parent, leaf, sep)
+}

@@ -1,0 +1,764 @@
+namespace blood_win_ui_http
+
+// ---- Window Messages (WM_*) ----
+pub const WM_NULL: u32            = 0x0000
+pub const WM_CREATE: u32          = 0x0001
+pub const WM_DESTROY: u32         = 0x0002
+pub const WM_MOVE: u32            = 0x0003
+pub const WM_SIZE: u32            = 0x0005
+pub const WM_ACTIVATE: u32        = 0x0006
+pub const WM_SETFOCUS: u32        = 0x0007
+pub const WM_KILLFOCUS: u32       = 0x0008
+pub const WM_PAINT: u32           = 0x000F
+pub const WM_CLOSE: u32           = 0x0010
+pub const WM_QUIT: u32            = 0x0012
+pub const WM_ERASEBKGND: u32      = 0x0014
+pub const WM_SHOWWINDOW: u32      = 0x0018
+pub const WM_GETMINMAXINFO: u32   = 0x0024
+pub const WM_DRAWITEM: u32        = 0x002B
+pub const WM_MEASUREITEM: u32     = 0x002C
+pub const WM_SETFONT: u32         = 0x0030
+pub const WM_GETFONT: u32         = 0x0031
+pub const WM_COPYDATA: u32        = 0x004A
+pub const WM_NOTIFY: u32          = 0x004E
+pub const WM_KEYDOWN: u32         = 0x0100
+pub const WM_KEYUP: u32           = 0x0101
+pub const WM_CHAR: u32            = 0x0102
+pub const WM_SYSKEYDOWN: u32      = 0x0104
+pub const WM_COMMAND: u32         = 0x0111
+pub const WM_SYSCOMMAND: u32      = 0x0112
+pub const WM_TIMER: u32           = 0x0113
+pub const WM_HSCROLL: u32         = 0x0114
+pub const WM_VSCROLL: u32         = 0x0115
+pub const WM_CTLCOLOREDIT: u32    = 0x0133
+pub const WM_CTLCOLORLISTBOX: u32 = 0x0134
+pub const WM_CTLCOLORBTN: u32     = 0x0135
+pub const WM_CTLCOLORSTATIC: u32  = 0x0138
+pub const WM_MOUSEMOVE: u32       = 0x0200
+pub const WM_LBUTTONDOWN: u32     = 0x0201
+pub const WM_LBUTTONUP: u32       = 0x0202
+pub const WM_LBUTTONDBLCLK: u32   = 0x0203
+pub const WM_RBUTTONDOWN: u32     = 0x0204
+pub const WM_RBUTTONUP: u32       = 0x0205
+pub const WM_MOUSEWHEEL: u32      = 0x020A
+pub const WM_DROPFILES: u32       = 0x0233
+pub const WM_DPICHANGED: u32      = 0x02E0
+pub const WM_HOTKEY: u32          = 0x0312
+pub const WM_CLIPBOARDUPDATE: u32 = 0x031D
+pub const WM_USER: u32            = 0x0400
+pub const WM_APP: u32             = 0x8000
+
+// ---- DPI Awareness ----
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: u64 = 0xFFFFFFFFFFFFFFFCu64
+
+// ---- Window Styles (WS_*, WS_EX_*) ----
+pub const WS_OVERLAPPED: u32       = 0x00000000
+pub const WS_POPUP: u32            = 0x80000000
+pub const WS_CHILD: u32            = 0x40000000
+pub const WS_MINIMIZE: u32         = 0x20000000
+pub const WS_VISIBLE: u32          = 0x10000000
+pub const WS_DISABLED: u32         = 0x08000000
+pub const WS_CLIPSIBLINGS: u32     = 0x04000000
+pub const WS_CLIPCHILDREN: u32     = 0x02000000
+pub const WS_MAXIMIZE: u32         = 0x01000000
+pub const WS_CAPTION: u32          = 0x00C00000
+pub const WS_BORDER: u32           = 0x00800000
+pub const WS_DLGFRAME: u32         = 0x00400000
+pub const WS_VSCROLL: u32          = 0x00200000
+pub const WS_HSCROLL: u32          = 0x00100000
+pub const WS_SYSMENU: u32          = 0x00080000
+pub const WS_THICKFRAME: u32       = 0x00040000
+pub const WS_TABSTOP: u32          = 0x00010000
+pub const WS_MINIMIZEBOX: u32      = 0x00020000
+pub const WS_MAXIMIZEBOX: u32      = 0x00010000
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+
+pub const WS_EX_TOPMOST: u32       = 0x00000008
+pub const WS_EX_ACCEPTFILES: u32   = 0x00000010
+pub const WS_EX_TRANSPARENT: u32   = 0x00000020
+pub const WS_EX_TOOLWINDOW: u32    = 0x00000080
+pub const WS_EX_WINDOWEDGE: u32    = 0x00000100
+pub const WS_EX_CLIENTEDGE: u32    = 0x00000200
+pub const WS_EX_CONTROLPARENT: u32 = 0x00010000
+pub const WS_EX_APPWINDOW: u32     = 0x00040000
+pub const WS_EX_LAYERED: u32       = 0x00080000
+pub const WS_EX_NOACTIVATE: u32    = 0x08000000
+pub const WS_EX_COMPOSITED: u32    = 0x02000000
+
+pub const CS_VREDRAW: u32 = 0x0001
+pub const CS_HREDRAW: u32 = 0x0002
+pub const CS_DBLCLKS: u32 = 0x0008
+
+// ---- Button / Edit Constants ----
+pub const BS_PUSHBUTTON: u32    = 0x00000000
+pub const BS_DEFPUSHBUTTON: u32 = 0x00000001
+pub const BS_CHECKBOX: u32      = 0x00000002
+pub const BS_AUTOCHECKBOX: u32  = 0x00000003
+pub const BS_OWNERDRAW: u32     = 0x0000000B
+
+pub const ES_LEFT: u32        = 0x0000
+pub const ES_MULTILINE: u32   = 0x0004
+pub const ES_PASSWORD: u32    = 0x0020
+pub const ES_AUTOVSCROLL: u32 = 0x0040
+pub const ES_AUTOHSCROLL: u32 = 0x0080
+pub const ES_READONLY: u32    = 0x0800
+pub const ES_WANTRETURN: u32  = 0x1000
+pub const ES_NUMBER: u32      = 0x2000
+pub const EM_SETSEL: u32      = 0x00B1
+pub const EM_REPLACESEL: u32  = 0x00C2
+pub const EM_LIMITTEXT: u32   = 0x00C5
+pub const EM_SETCUEBANNER: u32 = 0x1501
+
+// ---- Owner-Draw Constants ----
+pub const ODT_MENU: u32         = 1
+pub const ODT_LISTBOX: u32      = 2
+pub const ODT_COMBOBOX: u32     = 3
+pub const ODT_BUTTON: u32       = 4
+pub const ODS_SELECTED: u32     = 0x0001
+pub const ODS_GRAYED: u32       = 0x0002
+pub const ODS_DISABLED: u32     = 0x0004
+pub const ODS_CHECKED: u32      = 0x0008
+pub const ODS_FOCUS: u32        = 0x0010
+pub const ODS_HOTLIGHT: u32     = 0x0040
+pub const ODS_COMBOBOXEDIT: u32 = 0x1000
+
+// ---- ShowWindow / SWP / GWLP / Ancestor / Layered ----
+pub const SW_HIDE: i32           = 0
+pub const SW_SHOWNORMAL: i32     = 1
+pub const SW_SHOWMINIMIZED: i32  = 2
+pub const SW_SHOWMAXIMIZED: i32  = 3
+pub const SW_SHOWNOACTIVATE: i32 = 4
+pub const SW_SHOW: i32           = 5
+pub const SW_MINIMIZE: i32       = 6
+pub const SW_RESTORE: i32        = 9
+
+pub const SWP_NOSIZE: u32       = 0x0001
+pub const SWP_NOMOVE: u32       = 0x0002
+pub const SWP_NOZORDER: u32     = 0x0004
+pub const SWP_NOACTIVATE: u32   = 0x0010
+pub const SWP_FRAMECHANGED: u32 = 0x0020
+pub const SWP_SHOWWINDOW: u32   = 0x0040
+pub const SWP_HIDEWINDOW: u32   = 0x0080
+
+pub const HWND_TOPMOST: u64   = 0xFFFFFFFFFFFFFFFF
+pub const HWND_NOTOPMOST: u64 = 0xFFFFFFFFFFFFFFFE
+pub const HWND_MESSAGE: u64   = 0xFFFFFFFFFFFFFFFD
+
+pub const GWLP_WNDPROC: i32   = -4
+pub const GWLP_HINSTANCE: i32 = -6
+pub const GWLP_ID: i32        = -12
+pub const GWL_STYLE: i32      = -16
+pub const GWL_EXSTYLE: i32    = -20
+pub const GWLP_USERDATA: i32  = -21
+pub const GA_ROOT: u32        = 2
+
+pub const LWA_COLORKEY: u32 = 0x00000001
+pub const LWA_ALPHA: u32    = 0x00000002
+
+pub const IDC_ARROW: u64       = 32512
+pub const IDC_HAND: u64        = 32649
+pub const IDI_APPLICATION: u64 = 32512
+
+// ---- GDI / DrawText / Fonts / Pens / Bitmaps ----
+pub const TRANSPARENT_BK: i32 = 1
+pub const OPAQUE_BK: i32      = 2
+pub const SRCCOPY: u32        = 0x00CC0020
+pub const BI_BITFIELDS: u32   = 3
+pub const DIB_RGB_COLORS: u32 = 0
+
+pub const DT_TOP: u32          = 0x00000000
+pub const DT_LEFT: u32         = 0x00000000
+pub const DT_CENTER: u32       = 0x00000001
+pub const DT_RIGHT: u32        = 0x00000002
+pub const DT_VCENTER: u32      = 0x00000004
+pub const DT_BOTTOM: u32       = 0x00000008
+pub const DT_WORDBREAK: u32    = 0x00000010
+pub const DT_SINGLELINE: u32   = 0x00000020
+pub const DT_NOCLIP: u32       = 0x00000100
+pub const DT_CALCRECT: u32     = 0x00000400
+pub const DT_NOPREFIX: u32     = 0x00000800
+pub const DT_END_ELLIPSIS: u32 = 0x00008000
+
+pub const FW_NORMAL: i32         = 400
+pub const FW_MEDIUM: i32         = 500
+pub const FW_SEMIBOLD: i32       = 600
+pub const FW_BOLD: i32           = 700
+pub const DEFAULT_CHARSET: u32   = 1
+pub const CLEARTYPE_QUALITY: u32 = 5
+pub const FIXED_PITCH: u32       = 1
+pub const VARIABLE_PITCH: u32    = 2
+
+pub const PS_SOLID: i32 = 0
+pub const PS_DASH: i32  = 1
+pub const PS_DOT: i32   = 2
+pub const PS_NULL: i32  = 5
+
+pub const NULL_BRUSH: i32   = 5
+pub const HOLLOW_BRUSH: i32 = 5
+pub const NULL_PEN: i32     = 8
+
+// ---- Tray / Popup Menu ----
+pub const NIM_ADD: u32     = 0x00000000
+pub const NIM_MODIFY: u32  = 0x00000001
+pub const NIM_DELETE: u32  = 0x00000002
+pub const NIF_MESSAGE: u32 = 0x00000001
+pub const NIF_ICON: u32    = 0x00000002
+pub const NIF_TIP: u32     = 0x00000004
+
+pub const TPM_LEFTALIGN: u32   = 0x0000
+pub const TPM_RIGHTBUTTON: u32 = 0x0002
+pub const TPM_RETURNCMD: u32   = 0x0100
+
+pub const MF_STRING: u32    = 0x00000000
+pub const MF_SEPARATOR: u32 = 0x00000800
+
+// ---- DWM (Dark Mode & Glass Backdrop) ----
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32  = 20
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32      = 38
+
+pub const DWMWCP_DEFAULT: u32    = 0
+pub const DWMWCP_DONOTROUND: u32 = 1
+pub const DWMWCP_ROUND: u32      = 2
+pub const DWMWCP_ROUNDSMALL: u32 = 3
+
+pub const DWMSBT_AUTO: u32            = 0
+pub const DWMSBT_NONE: u32            = 1
+pub const DWMSBT_MAINWINDOW: u32      = 2
+pub const DWMSBT_TRANSIENTWINDOW: u32 = 3
+pub const DWMSBT_TABBEDWINDOW: u32    = 4
+
+// ---- Registry (Win64 sign-extended predefined HKEYs) ----
+pub const HKEY_CLASSES_ROOT: u64  = 0xFFFFFFFF80000000u64
+pub const HKEY_CURRENT_USER: u64  = 0xFFFFFFFF80000001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002u64
+
+pub const KEY_READ: u32       = 0x00020019
+pub const KEY_WRITE: u32      = 0x00020006
+pub const KEY_ALL_ACCESS: u32 = 0x000F003F
+
+pub const REG_SZ: u32        = 1
+pub const REG_EXPAND_SZ: u32 = 2
+pub const REG_BINARY: u32    = 3
+pub const REG_DWORD: u32     = 4
+pub const REG_QWORD: u32     = 11
+
+// ---- WinHTTP ----
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32   = 0
+pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32        = 1
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4
+pub const INTERNET_DEFAULT_HTTP_PORT: u16          = 80
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16         = 443
+pub const WINHTTP_FLAG_SECURE: u32                 = 0x00800000
+pub const WINHTTP_QUERY_STATUS_CODE: u32           = 19
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32           = 0x20000000
+
+// ---- Sync / Heap / Errors / Limits ----
+pub const WAIT_OBJECT_0: u32        = 0x00000000
+pub const WAIT_TIMEOUT: u32         = 0x00000102
+pub const WAIT_FAILED: u32          = 0xFFFFFFFF
+pub const INFINITE: u32             = 0xFFFFFFFF
+pub const HEAP_ZERO_MEMORY: u32     = 0x00000008
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF
+pub const ERROR_SUCCESS: i32        = 0
+pub const ERROR_ALREADY_EXISTS: u32 = 183
+pub const MAX_PATH: u64             = 260
+
+// ---- Win32 @repr(C) Structs ----
+@repr(C) @derive(Copy)
+pub struct RECT {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct POINT {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct SIZE {
+    pub cx: i32
+    pub cy: i32
+}
+
+@repr(C)
+pub struct WNDCLASSA {
+    pub style: u32
+    pub lpfnWndProc: u64
+    pub cbClsExtra: i32
+    pub cbWndExtra: i32
+    pub hInstance: u64
+    pub hIcon: u64
+    pub hCursor: u64
+    pub hbrBackground: u64
+    pub lpszMenuName: u64
+    pub lpszClassName: u64
+}
+
+@repr(C)
+pub struct WNDCLASSEXA {
+    pub cbSize: u32
+    pub style: u32
+    pub lpfnWndProc: u64
+    pub cbClsExtra: i32
+    pub cbWndExtra: i32
+    pub hInstance: u64
+    pub hIcon: u64
+    pub hCursor: u64
+    pub hbrBackground: u64
+    pub lpszMenuName: u64
+    pub lpszClassName: u64
+    pub hIconSm: u64
+}
+
+@repr(C)
+pub struct PAINTSTRUCT {
+    pub hdc: u64
+    pub fErase: i32
+    pub rcPaint: RECT
+    pub fRestore: i32
+    pub fIncUpdate: i32
+    pub rgbReserved: [u8; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct DRAWITEMSTRUCT {
+    pub CtlType: u32
+    pub CtlID: u32
+    pub itemID: u32
+    pub itemAction: u32
+    pub itemState: u32
+    pub hwndItem: u64
+    pub hDC: u64
+    pub rcItem: RECT
+    pub itemData: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct MEASUREITEMSTRUCT {
+    pub CtlType: u32
+    pub CtlID: u32
+    pub itemID: u32
+    pub itemWidth: u32
+    pub itemHeight: u32
+    pub itemData: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct MSG {
+    pub hwnd: u64
+    pub message: u32
+    pub wParam: u64
+    pub lParam: i64
+    pub time: u32
+    pub pt: POINT
+}
+
+@repr(C) @derive(Copy)
+pub struct GUID {
+    pub Data1: u32
+    pub Data2: u16
+    pub Data3: u16
+    pub Data4: [u8; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct SYSTEMTIME {
+    pub wYear: u16
+    pub wMonth: u16
+    pub wDayOfWeek: u16
+    pub wDay: u16
+    pub wHour: u16
+    pub wMinute: u16
+    pub wSecond: u16
+    pub wMilliseconds: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct FILETIME {
+    pub dwLowDateTime: u32
+    pub dwHighDateTime: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct ICONINFO {
+    pub fIcon: i32
+    pub xHotspot: u32
+    pub yHotspot: u32
+    pub hbmMask: u64
+    pub hbmColor: u64
+}
+
+// ---- Win32 External FFI Service ----
+pub extern service Win32 {
+    // Kernel32
+    fn GetModuleHandleA(name: u64) -> u64 = "GetModuleHandleA";
+    fn LoadLibraryA(@ptr name: [u8]) -> u64 = "LoadLibraryA";
+    fn GetProcAddress(hmod: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn FreeLibrary(hmod: u64) -> i32 = "FreeLibrary";
+    fn GetProcessHeap() -> u64 = "GetProcessHeap";
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+    fn CreateMutexW(sec: u64, init_owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn DeleteFileA(@ptr path: [u8]) -> i32 = "DeleteFileA";
+    fn MulDiv(number: i32, numerator: i32, denominator: i32) -> i32 = "MulDiv";
+    fn RtlZeroMemory(@ptr mut dst: [u8], len: u64) = "RtlZeroMemory";
+
+    // User32
+    fn RegisterClassA(wc: WNDCLASSA) -> u16 = "RegisterClassA";
+    fn RegisterClassExA(wc: WNDCLASSEXA) -> u16 = "RegisterClassExA";
+    fn UnregisterClassA(@ptr cls: [u8], inst: u64) -> i32 = "UnregisterClassA";
+    fn CreateWindowExA(ex: u32, @ptr cls: [u8], @ptr title: [u8], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExA";
+    fn CreateWindowExW(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow";
+    fn IsWindow(hwnd: u64) -> i32 = "IsWindow";
+    fn IsWindowVisible(hwnd: u64) -> i32 = "IsWindowVisible";
+    fn IsIconic(hwnd: u64) -> i32 = "IsIconic";
+    fn BringWindowToTop(hwnd: u64) -> i32 = "BringWindowToTop";
+    fn ShowWindow(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn UpdateWindow(hwnd: u64) -> i32 = "UpdateWindow";
+    fn MoveWindow(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 = "MoveWindow";
+    fn SetWindowPos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn EnableWindow(hwnd: u64, enable: i32) -> i32 = "EnableWindow";
+    fn SetFocus(hwnd: u64) -> u64 = "SetFocus";
+    fn GetFocus() -> u64 = "GetFocus";
+    fn GetClientRect(hwnd: u64, mut rc: RECT) -> i32 = "GetClientRect";
+    fn GetWindowRect(hwnd: u64, mut rc: RECT) -> i32 = "GetWindowRect";
+    fn InvalidateRect(hwnd: u64, rc: u64, erase: i32) -> i32 = "InvalidateRect";
+    fn ValidateRect(hwnd: u64, rc: u64) -> i32 = "ValidateRect";
+    fn SetTimer(hwnd: u64, id: u64, elapse: u32, func: u64) -> u64 = "SetTimer";
+    fn KillTimer(hwnd: u64, id: u64) -> i32 = "KillTimer";
+    fn PostMessageA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageA";
+    fn PostMessageW(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW";
+    fn SendMessageA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageA";
+    fn SendMessageW(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageW";
+    fn PostQuitMessage(code: i32) = "PostQuitMessage";
+    fn GetMessageA(mut msg: MSG, hwnd: u64, min_f: u32, max_f: u32) -> i32 = "GetMessageA";
+    fn PeekMessageA(mut msg: MSG, hwnd: u64, min_f: u32, max_f: u32, rm: u32) -> i32 = "PeekMessageA";
+    fn TranslateMessage(msg: MSG) -> i32 = "TranslateMessage";
+    fn DispatchMessageA(msg: MSG) -> i64 = "DispatchMessageA";
+    fn DefWindowProcA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcA";
+    fn DefWindowProcW(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
+    fn SetWindowLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrA";
+    fn SetWindowLongPtrW(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrW";
+    fn GetWindowLongPtrA(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrA";
+    fn GetWindowLongPtrW(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrW";
+    fn CallWindowProcA(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "CallWindowProcA";
+    fn CallWindowProcW(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "CallWindowProcW";
+    fn SetWindowTextA(hwnd: u64, @ptr txt: [u8]) -> i32 = "SetWindowTextA";
+    fn SetWindowTextW(hwnd: u64, @ptr txt: [u16]) -> i32 = "SetWindowTextW";
+    fn GetWindowTextA(hwnd: u64, @ptr mut out: [u8], max_c: i32) -> i32 = "GetWindowTextA";
+    fn GetWindowTextLengthW(hwnd: u64) -> i32 = "GetWindowTextLengthW";
+    fn GetWindowTextW(hwnd: u64, @ptr mut out: [u16], max_c: i32) -> i32 = "GetWindowTextW";
+    fn LoadCursorA(inst: u64, name: u64) -> u64 = "LoadCursorA";
+    fn LoadIconA(inst: u64, name: u64) -> u64 = "LoadIconA";
+    fn CreateIconIndirect(info: ICONINFO) -> u64 = "CreateIconIndirect";
+    fn GetCursorPos(mut pt: POINT) -> i32 = "GetCursorPos";
+    fn PtInRect(rc: RECT, move pt: POINT) -> i32 = "PtInRect";
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow";
+    fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn GetAncestor(hwnd: u64, flags: u32) -> u64 = "GetAncestor";
+    fn GetSystemMetrics(idx: i32) -> i32 = "GetSystemMetrics";
+    fn SetLayeredWindowAttributes(hwnd: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes";
+    fn BeginPaint(hwnd: u64, mut ps: PAINTSTRUCT) -> u64 = "BeginPaint";
+    fn EndPaint(hwnd: u64, ps: PAINTSTRUCT) -> i32 = "EndPaint";
+    fn GetDC(hwnd: u64) -> u64 = "GetDC";
+    fn ReleaseDC(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC";
+    fn FillRect(hdc: u64, rc: RECT, hbr: u64) -> i32 = "FillRect";
+    fn FrameRect(hdc: u64, rc: RECT, hbr: u64) -> i32 = "FrameRect";
+    fn DrawTextA(hdc: u64, @ptr txt: [u8], len: i32, mut rc: RECT, fmt: u32) -> i32 = "DrawTextA";
+    fn DrawTextW(hdc: u64, @ptr txt: [u16], len: i32, mut rc: RECT, fmt: u32) -> i32 = "DrawTextW";
+    fn CreatePopupMenu() -> u64 = "CreatePopupMenu";
+    fn AppendMenuA(hmenu: u64, flags: u32, id: u64, @ptr item: [u8]) -> i32 = "AppendMenuA";
+    fn AppendMenuW(hmenu: u64, flags: u32, id: u64, @ptr item: [u16]) -> i32 = "AppendMenuW";
+    fn TrackPopupMenu(hmenu: u64, flags: u32, x: i32, y: i32, res: i32, hwnd: u64, rc: u64) -> i32 = "TrackPopupMenu";
+    fn DestroyMenu(hmenu: u64) -> i32 = "DestroyMenu";
+    fn FindWindowA(cls: u64, @ptr title: [u8]) -> u64 = "FindWindowA";
+    fn FindWindowW(@ptr cls: [u16], @ptr title: [u16]) -> u64 = "FindWindowW";
+
+    // GDI32
+    fn CreateSolidBrush(col: u32) -> u64 = "CreateSolidBrush";
+    fn CreatePen(style: i32, width: i32, col: u32) -> u64 = "CreatePen";
+    fn CreateFontA(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, @ptr face: [u8]) -> u64 = "CreateFontA";
+    fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, wt: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, @ptr face: [u16]) -> u64 = "CreateFontW";
+    fn CreateCompatibleDC(hdc: u64) -> u64 = "CreateCompatibleDC";
+    fn CreateCompatibleBitmap(hdc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    fn CreateDIBSection(hdc: u64, @ptr pbmi: [u8], usage: u32, mut ppv_bits: u64, hsection: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: u64) -> u64 = "CreateBitmap";
+    fn SelectObject(hdc: u64, obj: u64) -> u64 = "SelectObject";
+    fn DeleteObject(obj: u64) -> i32 = "DeleteObject";
+    fn DeleteDC(hdc: u64) -> i32 = "DeleteDC";
+    fn BitBlt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt";
+    fn RoundRect(hdc: u64, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32 = "RoundRect";
+    fn Rectangle(hdc: u64, l: i32, t: i32, r: i32, b: i32) -> i32 = "Rectangle";
+    fn Ellipse(hdc: u64, l: i32, t: i32, r: i32, b: i32) -> i32 = "Ellipse";
+    fn MoveToEx(hdc: u64, x: i32, y: i32, pt: u64) -> i32 = "MoveToEx";
+    fn LineTo(hdc: u64, x: i32, y: i32) -> i32 = "LineTo";
+    fn SetBkMode(hdc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn SetTextColor(hdc: u64, col: u32) -> u32 = "SetTextColor";
+    fn SetBkColor(hdc: u64, col: u32) -> u32 = "SetBkColor";
+    fn GetStockObject(idx: i32) -> u64 = "GetStockObject";
+
+    // Shell32
+    fn Shell_NotifyIconW(msg: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW";
+    fn SHGetFolderPathA(hwnd: u64, csidl: i32, tok: u64, flags: u32, @ptr mut out: [u8]) -> i32 = "SHGetFolderPathA";
+    fn ShellExecuteA(hwnd: u64, @ptr op: [u8], @ptr file: [u8], @ptr params: [u8], dir: u64, show: i32) -> u64 = "ShellExecuteA";
+
+    // Advapi32
+    fn RegOpenKeyExA(hkey: u64, @ptr subkey: [u8], opts: u32, sam: u32, mut out_key: u64) -> i32 = "RegOpenKeyExA";
+    fn RegOpenKeyExW(hkey: u64, @ptr subkey: [u16], opts: u32, sam: u32, mut out_key: u64) -> i32 = "RegOpenKeyExW";
+    fn RegQueryValueExA(hkey: u64, @ptr name: [u8], res: u64, mut typ: u32, @ptr mut data: [u8], mut cb: u32) -> i32 = "RegQueryValueExA";
+    fn RegQueryValueExW(hkey: u64, @ptr name: [u16], res: u64, mut typ: u32, @ptr mut data: [u8], mut cb: u32) -> i32 = "RegQueryValueExW";
+    fn RegCloseKey(hkey: u64) -> i32 = "RegCloseKey";
+
+    // Dwmapi
+    fn DwmSetWindowAttribute(hwnd: u64, attr: u32, @ptr val: [u8], cb: u32) -> i32 = "DwmSetWindowAttribute";
+
+    // WinHTTP
+    fn WinHttpOpen(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn WinHttpSetTimeouts(h: u64, resolve: i32, conn: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts";
+    fn WinHttpConnect(sess: u64, @ptr host: [u16], port: u16, res: u32) -> u64 = "WinHttpConnect";
+    fn WinHttpOpenRequest(conn: u64, @ptr verb: [u16], @ptr path: [u16], ver: u64, ref: u64, acc: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn WinHttpAddRequestHeaders(req: u64, @ptr hdrs: [u16], len: u32, mods: u32) -> i32 = "WinHttpAddRequestHeaders";
+    fn WinHttpSendRequest(req: u64, @ptr hdr: [u16], hdr_len: u32, @ptr body: [u8], body_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest";
+    fn WinHttpReceiveResponse(req: u64, res: u64) -> i32 = "WinHttpReceiveResponse";
+    fn WinHttpQueryHeaders(req: u64, info: u32, name: u64, mut buf: u32, mut buf_len: u32, idx: u64) -> i32 = "WinHttpQueryHeaders";
+    fn WinHttpQueryDataAvailable(req: u64, mut avail: u32) -> i32 = "WinHttpQueryDataAvailable";
+    fn WinHttpReadData(req: u64, @ptr mut buf: [u8], to_read: u32, mut read_out: u32) -> i32 = "WinHttpReadData";
+    fn WinHttpCloseHandle(h: u64) -> i32 = "WinHttpCloseHandle";
+}
+
+// ---- Dynamic Call Service (DPI APIs resolved via GetProcAddress) ----
+pub extern service Win32DynCall {
+    @indirect fn call_dpi_ctx(func: u64, ctx: i64) -> i32;
+    @indirect fn call_get_dpi(func: u64, hwnd: u64) -> u32;
+}
+
+// ---- Lifetime Anchor ----
+pub fn keep<T>(_v: T) {}
+
+// ---- Raw Memory Helpers ----
+pub fn read_u8_raw(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+pub fn write_u8_raw(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(addr), val)
+}
+
+pub fn read_i32_raw(addr: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<i32>(std.ffi.Ptr.from_raw<i32>(addr))
+}
+
+pub fn write_i32_raw(addr: u64, val: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<i32>(std.ffi.MutPtr.from_raw<i32>(addr), val)
+}
+
+pub fn read_u32_raw(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(addr))
+}
+
+pub fn write_u32_raw(addr: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(addr), val)
+}
+
+pub fn read_u64_raw(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(addr))
+}
+
+pub fn write_u64_raw(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(addr), val)
+}
+
+// ---- String / Buffer Conversion Helpers ----
+pub fn to_cstr(s: str) -> std.bytes.Bytes {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    for i in 0..raw.len() {
+        if raw[i] != 0u8 {
+            b.push_byte(raw[i])
+        }
+    }
+    b.push_byte(0u8)
+    b
+}
+
+pub fn to_cstr_vec(s: str) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(to_cstr(s))
+}
+
+pub fn bytes_to_cstr_str(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1
+    }
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { _ => "" }
+}
+
+pub fn cstr_ptr_to_str(raw: u64) -> str needs { std.Unsafe } {
+    if raw == 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 65536 {
+        let ch = read_u8_raw(raw + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+        i += 1
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFF {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf16_slice_to_str(buf: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < buf.len() {
+        let u = buf[i].to_u64()
+        if u == 0 { break }
+        let cp: u64 = if u >= 0xD800 && u <= 0xDBFF && i + 1 < buf.len() {
+            let lo = buf[i + 1].to_u64()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 1
+                0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+            } else {
+                0xFFFD
+            }
+        } else {
+            u
+        }
+        if cp <= 0x7F {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FF {
+            b.push_byte((0xC0 | (cp >> 6)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp <= 0xFFFF {
+            b.push_byte((0xE0 | (cp >> 12)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            b.push_byte((0xF0 | (cp >> 18)).to_u8())
+            b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+        i += 1
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn write_cstr_fixed(dst_raw: u64, cap: u64, s: str) needs { std.Unsafe } {
+    if dst_raw == 0 || cap == 0 { return }
+    let raw = std.bytes.of_str(s)
+    let lim = if raw.len() < cap - 1 { raw.len() } else { cap - 1 }
+    if lim < raw.len() && (raw[lim] & 0xC0u8) == 0x80u8 {
+        while lim > 0 && (raw[lim] & 0xC0u8) == 0x80u8 {
+            lim -= 1
+        }
+    }
+    let out_i: u64 = 0
+    for i in 0..lim {
+        if raw[i] != 0u8 {
+            write_u8_raw(dst_raw + out_i, raw[i])
+            out_i += 1
+        }
+    }
+    write_u8_raw(dst_raw + out_i, 0u8)
+}
+
+// ---- Per-Monitor-V2 DPI Scaling Helpers ----
+pub fn scale_dpi(px: i32, dpi: u32) -> i32 {
+    let d: u32 = if dpi == 0u32 { 96u32 } else { dpi }
+    if px < 0i32 {
+        ((px.to_i64() * d.to_i64() - 48i64) / 96i64).to_i32()
+    } else {
+        ((px.to_i64() * d.to_i64() + 48i64) / 96i64).to_i32()
+    }
+}
+
+pub fn enable_per_monitor_dpi_v2() needs { Win32, Win32DynCall } {
+    let dll = to_cstr_vec("user32.dll")
+    let hmod = Win32.LoadLibraryA(dll.view_of())
+    if hmod == 0 { return }
+    let fn_name = to_cstr_vec("SetProcessDpiAwarenessContext")
+    let proc = Win32.GetProcAddress(hmod, fn_name.view_of())
+    if proc != 0 {
+        let _ = Win32DynCall.call_dpi_ctx(proc, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.to_i64())
+    }
+    let _ = Win32.FreeLibrary(hmod)
+    keep(dll)
+    keep(fn_name)
+}
+
+pub fn query_window_dpi(hwnd: u64) -> u32 needs { Win32, Win32DynCall } {
+    if hwnd == 0 { return 96u32 }
+    let dll = to_cstr_vec("user32.dll")
+    let hmod = Win32.LoadLibraryA(dll.view_of())
+    if hmod == 0 { return 96u32 }
+    let fn_name = to_cstr_vec("GetDpiForWindow")
+    let proc = Win32.GetProcAddress(hmod, fn_name.view_of())
+    let dpi: u32 = if proc != 0 {
+        let d = Win32DynCall.call_get_dpi(proc, hwnd)
+        if d == 0u32 { 96u32 } else { d }
+    } else {
+        96u32
+    }
+    let _ = Win32.FreeLibrary(hmod)
+    keep(dll)
+    keep(fn_name)
+    dpi
+}
+
+pub fn extract_dpi_changed_dpi(wp: u64) -> u32 {
+    let lo = (wp & 0xFFFFu64).to_u32()
+    if lo != 0u32 { return lo }
+    let hi = ((wp >> 16) & 0xFFFFu64).to_u32()
+    if hi != 0u32 { return hi }
+    96u32
+}
+
+pub fn extract_dpi_changed_rect(lp: i64) -> Option<RECT> needs { std.Unsafe } {
+    if lp == 0i64 { return .None }
+    let base = lp.to_u64()
+    .Some(RECT {
+        left: read_i32_raw(base),
+        top: read_i32_raw(base + 4u64),
+        right: read_i32_raw(base + 8u64),
+        bottom: read_i32_raw(base + 12u64),
+    })
+}
+
+pub fn apply_dpi_changed(hwnd: u64, wp: u64, lp: i64) -> u32 needs { Win32, std.Unsafe } {
+    let dpi = extract_dpi_changed_dpi(wp)
+    match extract_dpi_changed_rect(lp) {
+        .Some(r) => {
+            let w = r.right - r.left
+            let h = r.bottom - r.top
+            let _ = Win32.SetWindowPos(hwnd, 0u64, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+        }
+        .None => {}
+    }
+    dpi
+}

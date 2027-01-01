@@ -1,0 +1,170 @@
+namespace blood_win_pe_builder.guard
+
+pub struct GuardReport {
+    pub scanned_files: u64
+    pub violations: Vec<str>
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(suffix)
+    if pb.len() > sb.len() {
+        return false
+    }
+    let off = sb.len() - pb.len()
+    for i in 0..pb.len() {
+        if ascii_lower_byte(sb[off + i]) != ascii_lower_byte(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_sep(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let end = bytes.len()
+    while end > 0u64 {
+        let b = bytes[end - 1u64]
+        if b == 0x2Fu8 || b == 0x5Cu8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == bytes.len() {
+        return path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(bytes[i])
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn join_os_path(base: str, name: str) -> str {
+    if base.len() == 0u64 {
+        return name.clone()
+    }
+    let clean = trim_trailing_sep(base)
+    "${clean}\\${name}"
+}
+
+priv fn join_rel_path(rel_base: str, name: str) -> str {
+    if rel_base.len() == 0u64 {
+        return name.clone()
+    }
+    "${rel_base}/${name}"
+}
+
+priv fn is_skipped_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".ops"
+        || name == ".blood"
+        || name == ".blood-build"
+        || name == ".blood-cache"
+        || name == "target"
+        || name == "release"
+}
+
+priv fn is_forbidden_ext(name: str, strict_scripts: bool) -> bool {
+    if ends_with_ascii_ci(name, ".c")
+        || ends_with_ascii_ci(name, ".cpp")
+        || ends_with_ascii_ci(name, ".cc")
+        || ends_with_ascii_ci(name, ".cxx")
+        || ends_with_ascii_ci(name, ".h")
+        || ends_with_ascii_ci(name, ".hpp")
+        || ends_with_ascii_ci(name, ".vbs")
+        || ends_with_ascii_ci(name, ".rc")
+    {
+        return true
+    }
+    if strict_scripts {
+        return ends_with_ascii_ci(name, ".ps1")
+            || ends_with_ascii_ci(name, ".bat")
+            || ends_with_ascii_ci(name, ".cmd")
+    }
+    false
+}
+
+priv fn walk_no_c(
+    dir: str,
+    rel_dir: str,
+    strict_scripts: bool,
+    mut scanned: u64,
+    mut violations: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to list directory: ${dir}")
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let kind = entries[i].kind
+        let child_os = join_os_path(dir, name)
+        let child_rel = join_rel_path(rel_dir, name)
+        match kind {
+            .Dir => {
+                if !is_skipped_dir(name) {
+                    match walk_no_c(child_os, child_rel, strict_scripts, mut scanned, mut violations) {
+                        .Ok(()) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+            .File => {
+                scanned += 1u64
+                if is_forbidden_ext(name, strict_scripts) {
+                    violations.push(child_rel)
+                }
+            }
+            .Symlink => {}
+            .Other => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_no_c_dir(root: str, strict_scripts: bool) -> Result<GuardReport, str> needs { std.sys.Fs } {
+    let root_clean = trim_trailing_sep(root)
+    let scanned: u64 = 0u64
+    let violations = Vec.new<str>()
+    match walk_no_c(root_clean, "", strict_scripts, mut scanned, mut violations) {
+        .Ok(()) => .Ok(GuardReport { scanned_files: scanned, violations: violations })
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn cmd_check_no_c(root: str, strict_scripts: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match check_no_c_dir(root, strict_scripts) {
+        .Ok(rep) => {
+            let n = rep.violations.len()
+            if n == 0u64 {
+                print_out("check-no-c: PASS (${rep.scanned_files} files scanned, 0 violations)\n")
+                0u8
+            } else {
+                print_err("check-no-c: FAIL (${rep.scanned_files} files scanned, ${n} violations)\n")
+                for i in 0..n {
+                    print_err("  violation: ${rep.violations[i]}\n")
+                }
+                1u8
+            }
+        }
+        .Err(e) => {
+            print_err("check-no-c: ERROR ${e}\n")
+            1u8
+        }
+    }
+}

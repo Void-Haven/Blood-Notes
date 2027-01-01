@@ -1,0 +1,220 @@
+namespace blood_win_ui_http
+
+// ---- Little-Endian Buffer Builders ----
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn push_zeros(mut out: Vec<u8>, count: u64) {
+    for _ in 0u64..count {
+        out.push(0u8)
+    }
+}
+
+priv fn build_bitmap_v5_header(w: i32, h: i32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(124)
+    let neg_h = (0 - h).to_u32()
+    push_u32_le(mut out, 124u32)       // bV5Size (offset 0)
+    push_u32_le(mut out, w.to_u32())   // bV5Width (offset 4)
+    push_u32_le(mut out, neg_h)        // bV5Height = -h top-down (offset 8)
+    push_u16_le(mut out, 1u16)         // bV5Planes (offset 12)
+    push_u16_le(mut out, 32u16)        // bV5BitCount (offset 14)
+    push_u32_le(mut out, BI_BITFIELDS) // bV5Compression (offset 16)
+    push_zeros(mut out, 20u64)         // SizeImage, XPels, YPels, ClrUsed, ClrImportant (offset 20..40)
+    push_u32_le(mut out, 0x00FF0000u32)// bV5RedMask (offset 40)
+    push_u32_le(mut out, 0x0000FF00u32)// bV5GreenMask (offset 44)
+    push_u32_le(mut out, 0x000000FFu32)// bV5BlueMask (offset 48)
+    push_u32_le(mut out, 0xFF000000u32)// bV5AlphaMask (offset 52)
+    push_zeros(mut out, 68u64)         // remainder of BITMAPV5HEADER (offset 56..124)
+    out
+}
+
+// ---- Fail-Closed Single-Instance Mutex Helpers ----
+pub fn acquire_single_instance(mutex_name: str) -> (bool, u64) needs { Win32 } {
+    if mutex_name.is_empty() {
+        return (false, 0u64)
+    }
+    let mutex_name_w = utf8_to_utf16_vec(mutex_name)
+    defer keep(mutex_name_w)
+
+    let h_mutex = Win32.CreateMutexW(0u64, 0i32, mutex_name_w.view_of())
+    if h_mutex == 0u64 {
+        return (false, 0u64)
+    }
+    if Win32.GetLastError() == ERROR_ALREADY_EXISTS {
+        let _ = Win32.CloseHandle(h_mutex)
+        return (false, 0u64)
+    }
+    (true, h_mutex)
+}
+
+pub fn release_single_instance(h_mutex: u64) needs { Win32 } {
+    if h_mutex != 0u64 {
+        let _ = Win32.CloseHandle(h_mutex)
+    }
+}
+
+pub fn activate_existing_window(class_name: str, title: str) -> bool needs { Win32 } {
+    if class_name.is_empty() && title.is_empty() {
+        return false
+    }
+    let cls_w = utf8_to_utf16_vec(class_name)
+    let title_w = utf8_to_utf16_vec(title)
+    defer keep(cls_w)
+    defer keep(title_w)
+
+    let existing = Win32.FindWindowW(cls_w.view_of(), title_w.view_of())
+    if existing == 0u64 {
+        return false
+    }
+    if Win32.IsIconic(existing) != 0i32 {
+        let _ = Win32.ShowWindow(existing, SW_RESTORE)
+    }
+    let _ = Win32.ShowWindow(existing, SW_SHOW)
+    let _ = Win32.SetForegroundWindow(existing)
+    let _ = Win32.BringWindowToTop(existing)
+    true
+}
+
+// ---- Reusable NOTIFYICONDATAW (Unicode V1 x64 layout, 168 bytes) ----
+pub fn build_notify_icon_data_w(
+    hwnd: u64,
+    icon_id: u32,
+    hicon: u64,
+    flags: u32,
+    callback_msg: u32,
+    tip: str,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(168)
+    push_u32_le(mut out, 168u32)       // cbSize (offset 0)
+    push_u32_le(mut out, 0u32)         // padding (offset 4)
+    push_u64_le(mut out, hwnd)         // hWnd (offset 8)
+    push_u32_le(mut out, icon_id)      // uID (offset 16)
+    push_u32_le(mut out, flags)        // uFlags (offset 20)
+    push_u32_le(mut out, callback_msg) // uCallbackMessage (offset 24)
+    push_u32_le(mut out, 0u32)         // padding (offset 28)
+    push_u64_le(mut out, hicon)        // hIcon (offset 32)
+
+    // szTip[64] UTF-16LE (offset 40..168) with guaranteed NUL terminator at index 63
+    let tip_w = utf8_to_utf16_vec(tip)
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tip_w.len() && written < 63u64 {
+        let cu = tip_w[i]
+        if cu == 0u16 {
+            break
+        }
+        push_u16_le(mut out, cu)
+        written += 1u64
+        i += 1u64
+    }
+    while written < 64u64 {
+        push_u16_le(mut out, 0u16)
+        written += 1u64
+    }
+    out
+}
+
+pub fn add_tray_icon(
+    hwnd: u64,
+    icon_id: u32,
+    hicon: u64,
+    callback_msg: u32,
+    tip: str,
+) -> bool needs { Win32 } {
+    let flags = NIF_ICON | NIF_MESSAGE | NIF_TIP
+    let buf = build_notify_icon_data_w(hwnd, icon_id, hicon, flags, callback_msg, tip)
+    defer keep(buf)
+    Win32.Shell_NotifyIconW(NIM_ADD, buf.view_of()) != 0i32
+}
+
+pub fn update_tray_icon(
+    hwnd: u64,
+    icon_id: u32,
+    hicon: u64,
+    callback_msg: u32,
+    tip: str,
+) -> bool needs { Win32 } {
+    let flags = NIF_ICON | NIF_MESSAGE | NIF_TIP
+    let buf = build_notify_icon_data_w(hwnd, icon_id, hicon, flags, callback_msg, tip)
+    defer keep(buf)
+    Win32.Shell_NotifyIconW(NIM_MODIFY, buf.view_of()) != 0i32
+}
+
+pub fn remove_tray_icon(hwnd: u64, icon_id: u32) -> bool needs { Win32 } {
+    let buf = build_notify_icon_data_w(hwnd, icon_id, 0u64, 0u32, 0u32, "")
+    defer keep(buf)
+    Win32.Shell_NotifyIconW(NIM_DELETE, buf.view_of()) != 0i32
+}
+
+// ---- Generic Procedural 32x32 Rounded-Square Icon ----
+pub fn create_rounded_icon(bg_argb: u32, top_highlight_argb: u32) -> u64 needs { Win32, std.Unsafe } {
+    let w: i32 = 32
+    let h: i32 = 32
+    let bi = build_bitmap_v5_header(w, h)
+    defer keep(bi)
+
+    let bits: u64 = 0u64
+    let hdc = Win32.GetDC(0u64)
+    let hbm_color = Win32.CreateDIBSection(hdc, bi.view_of(), DIB_RGB_COLORS, mut bits, 0u64, 0u32)
+    let hbm_mask = Win32.CreateBitmap(w, h, 1u32, 1u32, 0u64)
+    let _ = Win32.ReleaseDC(0u64, hdc)
+
+    if hbm_color == 0u64 || hbm_mask == 0u64 || bits == 0u64 {
+        if hbm_color != 0u64 { let _ = Win32.DeleteObject(hbm_color) }
+        if hbm_mask != 0u64 { let _ = Win32.DeleteObject(hbm_mask) }
+        return Win32.LoadIconA(0u64, IDI_APPLICATION)
+    }
+
+    let y: i32 = 0
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            let col: u32 = 0x00000000u32
+            let in_box = x >= 4 && x <= 27 && y >= 4 && y <= 27
+            if in_box {
+                let cx = if x < 9 { 9 - x } else if x > 22 { x - 22 } else { 0 }
+                let cy = if y < 9 { 9 - y } else if y > 22 { y - 22 } else { 0 }
+                if cx * cx + cy * cy <= 28 {
+                    col = bg_argb
+                    if y <= 7 {
+                        col = top_highlight_argb
+                    }
+                }
+            }
+            let off = (y * w + x).to_u64() * 4u64
+            write_u32_raw(bits + off, col)
+            x += 1
+        }
+        y += 1
+    }
+
+    let ii = ICONINFO {
+        fIcon: 1i32,
+        xHotspot: 0u32,
+        yHotspot: 0u32,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    }
+    let icon = Win32.CreateIconIndirect(ii)
+    let _ = Win32.DeleteObject(hbm_color)
+    let _ = Win32.DeleteObject(hbm_mask)
+    if icon != 0u64 {
+        icon
+    } else {
+        Win32.LoadIconA(0u64, IDI_APPLICATION)
+    }
+}

@@ -1,0 +1,407 @@
+namespace blood_win_pe_builder.pe
+
+pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4Du16
+pub const IMAGE_NT_SIGNATURE: u32 = 0x00004550u32
+pub const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010Bu16
+pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020Bu16
+pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2u16
+pub const RT_RCDATA: u64 = 10u64
+pub const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x00000002u32
+pub const MAX_PE_FILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+pub extern service Kernel32 {
+    fn BeginUpdateResourceW(@ptr p_file_name: [u16], delete_existing: i32) -> u64 = "BeginUpdateResourceW"
+    fn UpdateResourceW(h_update: u64, lp_type: u64, lp_name: u64, w_language: u16, @ptr lp_data: [u8], cb_data: u32) -> i32 = "UpdateResourceW"
+    fn EndUpdateResourceW(h_update: u64, f_discard: i32) -> i32 = "EndUpdateResourceW"
+    fn LoadLibraryExW(@ptr lp_lib_file_name: [u16], h_file: u64, dw_flags: u32) -> u64 = "LoadLibraryExW"
+    fn FindResourceW(h_module: u64, lp_name: u64, lp_type: u64) -> u64 = "FindResourceW"
+    fn LoadResource(h_module: u64, h_res_info: u64) -> u64 = "LoadResource"
+    fn LockResource(h_res_data: u64) -> u64 = "LockResource"
+    fn SizeofResource(h_module: u64, h_res_info: u64) -> u32 = "SizeofResource"
+    fn FreeLibrary(h_lib_module: u64) -> i32 = "FreeLibrary"
+    fn GetLastError() -> u32 = "GetLastError"
+    fn GetFullPathNameW(@ptr lp_file_name: [u16], n_buffer_length: u32, @ptr mut lp_buffer: [u16], mut lp_file_part: u64) -> u32 = "GetFullPathNameW"
+}
+
+pub extern service ImageHlp {
+    fn CheckSumMappedFile(@ptr base_address: [u8], file_length: u32, mut header_sum: u32, mut check_sum: u32) -> u64 = "CheckSumMappedFile"
+}
+
+pub struct PeInfo {
+    pub magic: u16
+    pub subsystem: u16
+    pub checksum: u32
+    pub e_lfanew: u64
+    pub checksum_offset: u64
+    pub subsystem_offset: u64
+    pub is_pe32_plus: bool
+}
+
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn keep_u8_slice(v: [u8]) {
+    let _ = v.len()
+}
+
+priv fn utf8_to_utf16z(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn read_u16_le(data: [u8], offset: u64) -> u16 {
+    let b0 = data[offset].to_u16()
+    let b1 = data[offset + 1u64].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(data: [u8], offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1u64].to_u32()
+    let b2 = data[offset + 2u64].to_u32()
+    let b3 = data[offset + 3u64].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn write_u16_le(mut data: [u8], offset: u64, val: u16) {
+    data[offset] = (val & 0xFFu16).to_u8()
+    data[offset + 1u64] = ((val >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn write_u32_le(mut data: [u8], offset: u64, val: u32) {
+    data[offset] = (val & 0xFFu32).to_u8()
+    data[offset + 1u64] = ((val >> 8) & 0xFFu32).to_u8()
+    data[offset + 2u64] = ((val >> 16) & 0xFFu32).to_u8()
+    data[offset + 3u64] = ((val >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn read_file_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, MAX_PE_FILE_BYTES)?))
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to read PE file: ${path}"),
+    }
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(s)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn parse_pe_bytes(data: [u8]) -> Result<PeInfo, str> {
+    let total = data.len()
+    if total < 64u64 {
+        return .Err("PE file too small for DOS header (${total} bytes)")
+    }
+    let mz = read_u16_le(data, 0u64)
+    if mz != IMAGE_DOS_SIGNATURE {
+        return .Err("invalid DOS MZ signature: ${mz}")
+    }
+    let e_lfanew_u32 = read_u32_le(data, 60u64)
+    let e_lfanew_u64 = e_lfanew_u32.to_u64()
+    if e_lfanew_u64 < 64u64 || e_lfanew_u64 + 24u64 + 70u64 > total {
+        return .Err("invalid or out-of-bounds e_lfanew: ${e_lfanew_u32}")
+    }
+    let pe_sig = read_u32_le(data, e_lfanew_u64)
+    if pe_sig != IMAGE_NT_SIGNATURE {
+        return .Err("invalid PE signature: ${pe_sig}")
+    }
+    let opt_off = e_lfanew_u64 + 24u64
+    let magic = read_u16_le(data, opt_off)
+    let is_pe32_plus = if magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        true
+    } else if magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC {
+        false
+    } else {
+        return .Err("unsupported PE optional header magic: ${magic}")
+    }
+    let checksum_off_u64 = opt_off + 64u64
+    let subsystem_off_u64 = opt_off + 68u64
+    let checksum = read_u32_le(data, checksum_off_u64)
+    let subsystem = read_u16_le(data, subsystem_off_u64)
+    .Ok(PeInfo {
+        magic: magic,
+        subsystem: subsystem,
+        checksum: checksum,
+        e_lfanew: e_lfanew_u64,
+        checksum_offset: checksum_off_u64,
+        subsystem_offset: subsystem_off_u64,
+        is_pe32_plus: is_pe32_plus,
+    })
+}
+
+pub fn patch_gui_subsystem_in_place(mut data: [u8]) -> Result<PeInfo, str> {
+    let info = parse_pe_bytes(data)?
+    if info.subsystem_offset + 2u64 > data.len() {
+        return .Err("subsystem offset out of bounds in PE header")
+    }
+    write_u16_le(mut data, info.subsystem_offset, IMAGE_SUBSYSTEM_WINDOWS_GUI)
+    .Ok(PeInfo {
+        magic: info.magic,
+        subsystem: IMAGE_SUBSYSTEM_WINDOWS_GUI,
+        checksum: info.checksum,
+        e_lfanew: info.e_lfanew,
+        checksum_offset: info.checksum_offset,
+        subsystem_offset: info.subsystem_offset,
+        is_pe32_plus: info.is_pe32_plus,
+    })
+}
+
+pub fn compute_pe_checksum(data: [u8]) -> Result<(u32, u32), str> needs { ImageHlp } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Err("cannot compute PE checksum of empty buffer")
+    }
+    if total > 0xFFFFFFFFu64 {
+        return .Err("PE file exceeds 4 GiB limit for CheckSumMappedFile")
+    }
+    let header_sum: u32 = 0u32
+    let check_sum: u32 = 0u32
+    defer keep_u8_slice(data)
+    let ret = ImageHlp.CheckSumMappedFile(data, total.to_u32(), mut header_sum, mut check_sum)
+    if ret == 0u64 {
+        return .Err("CheckSumMappedFile returned NULL")
+    }
+    .Ok((header_sum, check_sum))
+}
+
+pub fn verify_pe_file(path: str, expect_gui: bool, verify_checksum: bool) -> Result<PeInfo, str> needs { std.sys.Fs, ImageHlp } {
+    let data = read_file_bytes(path)?
+    let info = parse_pe_bytes(data.view_of())?
+    if expect_gui && info.subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI {
+        return .Err("expected WINDOWS_GUI subsystem (2), got ${info.subsystem}")
+    }
+    if verify_checksum {
+        let (header_sum, check_sum) = compute_pe_checksum(data.view_of())?
+        if header_sum != check_sum {
+            return .Err("PE checksum mismatch: header=${header_sum}, computed=${check_sum}")
+        }
+    }
+    .Ok(info)
+}
+
+pub fn patch_pe_checksum(exe_path: str) -> Result<u32, str> needs { std.sys.Fs, ImageHlp } {
+    let updated = read_file_bytes(exe_path)?
+    let info = parse_pe_bytes(updated.view_of())?
+    let (_, computed_sum) = compute_pe_checksum(updated.view_of())?
+    let csum_off = info.checksum_offset
+    if csum_off + 4u64 > updated.len() {
+        return .Err("checksum offset out of bounds in PE header")
+    }
+    write_u32_le(mut updated.items.slice_mut(0u64, updated.len()), csum_off, computed_sum)
+    try {
+        std.sys.Fs.write(exe_path, updated)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err("failed to write checksum-patched PE file: ${exe_path}")
+        }
+    }
+    .Ok(computed_sum)
+}
+
+pub fn set_gui_subsystem(exe_path: str) -> Result<PeInfo, str> needs { std.sys.Fs, ImageHlp } {
+    let data = read_file_bytes(exe_path)?
+    let info = patch_gui_subsystem_in_place(mut data.items.slice_mut(0u64, data.len()))?
+    let (_, computed_sum) = compute_pe_checksum(data.view_of())?
+    let csum_off = info.checksum_offset
+    if csum_off + 4u64 > data.len() {
+        return .Err("checksum offset out of bounds in PE header")
+    }
+    write_u32_le(mut data.items.slice_mut(0u64, data.len()), csum_off, computed_sum)
+    try {
+        std.sys.Fs.write(exe_path, data)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err("failed to write GUI-patched PE file: ${exe_path}")
+        }
+    }
+    verify_pe_file(exe_path, true, true)
+}
+
+pub fn read_rcdata_resource(exe_path: str, res_id: u64) -> Result<Vec<u8>, str> needs { Kernel32, std.Unsafe } {
+    if exe_path.is_empty() {
+        return .Err("exe_path is empty")
+    }
+    let path_w = utf8_to_utf16z(exe_path)
+    defer keep_u16(path_w)
+    let hmod = Kernel32.LoadLibraryExW(path_w.view_of(), 0u64, LOAD_LIBRARY_AS_DATAFILE)
+    if hmod == 0u64 {
+        let err = Kernel32.GetLastError()
+        return .Err("LoadLibraryExW failed for ${exe_path} (GetLastError=${err})")
+    }
+    defer {
+        let _ = Kernel32.FreeLibrary(hmod)
+    }
+    let hres = Kernel32.FindResourceW(hmod, res_id, RT_RCDATA)
+    if hres == 0u64 {
+        let err = Kernel32.GetLastError()
+        return .Err("FindResourceW(RT_RCDATA, ${res_id}) failed (GetLastError=${err})")
+    }
+    let size = Kernel32.SizeofResource(hmod, hres)
+    if size == 0u32 {
+        let err = Kernel32.GetLastError()
+        return .Err("SizeofResource returned 0 for resource ${res_id} (GetLastError=${err})")
+    }
+    let hdata = Kernel32.LoadResource(hmod, hres)
+    if hdata == 0u64 {
+        let err = Kernel32.GetLastError()
+        return .Err("LoadResource failed for resource ${res_id} (GetLastError=${err})")
+    }
+    let ptr_raw = Kernel32.LockResource(hdata)
+    if ptr_raw == 0u64 {
+        return .Err("LockResource returned NULL for resource ${res_id}")
+    }
+    let n = size.to_u64()
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        let b = std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(ptr_raw + i))
+        out.push(b)
+    }
+    .Ok(out)
+}
+
+pub fn embed_rcdata_and_verify(exe_path: str, res_id: u64, payload_bytes: [u8]) -> Result<str, str> needs { std.sys.Fs, Kernel32, ImageHlp, std.Unsafe } {
+    if exe_path.is_empty() {
+        return .Err("exe_path is empty")
+    }
+    let payload_len = payload_bytes.len()
+    if payload_len > 0xFFFFFFFFu64 {
+        return .Err("payload exceeds 4 GiB limit for UpdateResourceW")
+    }
+    let _ = verify_pe_file(exe_path, false, false)?
+    let expected_hash = std.crypto.sha256(payload_bytes)
+    let expected_hex = std.enc.hex_32(expected_hash)
+
+    let path_w = utf8_to_utf16z(exe_path)
+    defer {
+        keep_u16(path_w)
+        keep_u8_slice(payload_bytes)
+    }
+    let h_upd = Kernel32.BeginUpdateResourceW(path_w.view_of(), 0i32)
+    if h_upd == 0u64 {
+        let err = Kernel32.GetLastError()
+        return .Err("BeginUpdateResourceW failed for ${exe_path} (GetLastError=${err})")
+    }
+    let ok_upd = Kernel32.UpdateResourceW(
+        h_upd,
+        RT_RCDATA,
+        res_id,
+        0u16,
+        payload_bytes,
+        payload_len.to_u32(),
+    )
+    if ok_upd == 0i32 {
+        let err = Kernel32.GetLastError()
+        let _ = Kernel32.EndUpdateResourceW(h_upd, 1i32)
+        return .Err("UpdateResourceW failed for resource ${res_id} (GetLastError=${err})")
+    }
+    let ok_end = Kernel32.EndUpdateResourceW(h_upd, 0i32)
+    if ok_end == 0i32 {
+        let err = Kernel32.GetLastError()
+        return .Err("EndUpdateResourceW failed for ${exe_path} (GetLastError=${err})")
+    }
+
+    let _ = patch_pe_checksum(exe_path)?
+
+    let readback = read_rcdata_resource(exe_path, res_id)?
+    if !std.bytes.eq(readback.view_of(), payload_bytes) {
+        return .Err("RCDATA readback byte mismatch for resource ${res_id}")
+    }
+    let actual_hash = std.crypto.sha256(readback.view_of())
+    let actual_hex = std.enc.hex_32(actual_hash)
+    if actual_hex != expected_hex {
+        return .Err("RCDATA readback SHA-256 mismatch: expected=${expected_hex}, actual=${actual_hex}")
+    }
+    .Ok(expected_hex)
+}
+
+pub fn cmd_verify_pe(exe_path: str, expect_gui: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, ImageHlp } {
+    let res = verify_pe_file(exe_path, expect_gui, false)
+    match res {
+        .Ok(info) => {
+            if expect_gui || info.checksum != 0u32 {
+                let csum_res = verify_pe_file(exe_path, expect_gui, true)
+                if csum_res is .Err(msg) {
+                    print_err("FAIL-CLOSED: ${msg}\n")
+                    return 1u8
+                }
+            }
+            print_out("OK ${exe_path} magic=${info.magic} subsystem=${info.subsystem} checksum=${info.checksum}\n")
+            0u8
+        }
+        .Err(msg) => {
+            print_err("FAIL-CLOSED: ${msg}\n")
+            1u8
+        }
+    }
+}
+
+pub fn cmd_set_gui_subsystem(exe_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ImageHlp } {
+    match set_gui_subsystem(exe_path) {
+        .Ok(info) => {
+            print_out("OK ${exe_path} magic=${info.magic} subsystem=${info.subsystem} checksum=${info.checksum}\n")
+            0u8
+        }
+        .Err(msg) => {
+            print_err("FAIL-CLOSED: ${msg}\n")
+            1u8
+        }
+    }
+}
+
+pub fn cmd_patch_checksum(exe_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ImageHlp } {
+    match patch_pe_checksum(exe_path) {
+        .Ok(sum) => {
+            print_out("OK ${exe_path} checksum=${sum}\n")
+            0u8
+        }
+        .Err(msg) => {
+            print_err("FAIL-CLOSED: ${msg}\n")
+            1u8
+        }
+    }
+}
+
+pub fn cmd_embed_rcdata(exe_path: str, res_id: u64, payload_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Kernel32, ImageHlp, std.Unsafe } {
+    let payload = match read_file_bytes(payload_path) {
+        .Ok(b) => b
+        .Err(msg) => {
+            print_err("FAIL-CLOSED: ${msg}\n")
+            return 1u8
+        }
+    }
+    match embed_rcdata_and_verify(exe_path, res_id, payload.view_of()) {
+        .Ok(sha_hex) => {
+            print_out("OK ${exe_path} res_id=${res_id} bytes=${payload.len()} sha256=${sha_hex}\n")
+            0u8
+        }
+        .Err(msg) => {
+            print_err("FAIL-CLOSED: ${msg}\n")
+            1u8
+        }
+    }
+}

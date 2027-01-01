@@ -1,0 +1,4 @@
+namespace blood_win_dpapi_acl
+
+pub const PACKAGE_NAME: str = "blood_win_dpapi_acl"
+pub const PACKAGE_VERSION: str = "0.1.0"

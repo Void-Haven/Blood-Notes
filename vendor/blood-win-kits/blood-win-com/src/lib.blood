@@ -1,0 +1,9 @@
+/// blood_win_com — Zero-dependency standalone Win64 COM / WinRT foundation kit for Blood 0.0.26.
+///
+/// Provides C-ABI-accurate GUIDs, HRESULT helpers, IUnknown vtable dispatch (isolated in a
+/// dedicated `@indirect` service), 24-byte Win64 `Variant` / `PropVariant`, surrogate-safe
+/// UTF-8 <-> UTF-16LE and `BSTR` helpers, WinRT `HSTRING` / activation helpers, and a reusable
+/// refcounted `@repr(C)` `ComCallbackBase` with SRWLOCK + event HANDLE lifetime safety.
+namespace blood_win_com
+
+pub const VERSION: str = "0.1.0"

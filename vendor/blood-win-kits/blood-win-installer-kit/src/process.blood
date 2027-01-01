@@ -1,0 +1,185 @@
+namespace blood_win_installer_kit
+
+priv struct CloseEnumCtx {
+    target_pid: u32
+    hwnds: Vec<u64>
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+pub fn normalize_win_path_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let ch = raw[i]
+        if ch == 0x2Fu8 {
+            out.push_byte(0x5Cu8)
+        } else {
+            out.push_byte(ascii_lower_byte(ch))
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn trim_trailing_win_sep(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == 0x5Cu8 || raw[end - 1] == 0x2Fu8) {
+        end -= 1
+    }
+    if end == raw.len() {
+        return s.clone()
+    }
+    try { std.text.from_utf8_slice(raw[0..end])? } catch { _ => "" }
+}
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_path_strictly_under_dir(path: str, dir: str) -> bool {
+    if path.is_empty() || dir.is_empty() { return false }
+    let np = normalize_win_path_lower(path)
+    let nd = trim_trailing_win_sep(normalize_win_path_lower(dir))
+    if np.is_empty() || nd.is_empty() { return false }
+    let prefix = "${nd}\\"
+    np.starts_with(prefix)
+}
+
+@c_fn("bwik_enum_close_wnd")
+pub fn bwik_enum_close_wnd(hwnd: u64, lp: i64) -> i32 {
+    if lp == 0i64 { return 1i32 }
+    provide { std.Unsafe } {
+        provide { WinInstallerApi } {
+            let wpid: u32 = 0u32
+            let _ = WinInstallerApi.GetWindowThreadProcessId(hwnd, mut wpid)
+            let _ = std.hot.try_with_box_mut<CloseEnumCtx, ()>(lp.to_u64()) { mut ctx =>
+                if wpid == ctx.target_pid {
+                    ctx.hwnds.push(hwnd)
+                }
+            }
+        }
+    }
+    1i32
+}
+
+priv fn query_process_image_path_w(hp: u64) -> str needs { WinInstallerApi } {
+    let buf = Vec.filled<u16>(32768, 0u16)
+    let sz: u32 = 32768u32
+    let ok = WinInstallerApi.QueryFullProcessImageNameW(
+        hp,
+        0u32,
+        mut buf.items.slice_mut(0, 32768),
+        mut sz,
+    )
+    if ok == 0i32 || sz == 0u32 {
+        return ""
+    }
+    utf16_slice_to_str(buf.view_of())
+}
+
+priv fn send_graceful_close_to_pid(pid: u32, timeout_ms: u32) needs { WinInstallerApi } {
+    let ctx = CloseEnumCtx { target_pid: pid, hwnds: Vec.new<u64>() }
+    let handle_res = std.hot.try_box_new_shared<CloseEnumCtx>(ctx)
+    match handle_res {
+        .Ok(h) => {
+            let cb_ptr = WinInstallerApi.enum_close_sym().raw()
+            let _ = WinInstallerApi.EnumWindows(cb_ptr, h.to_i64())
+            let collected: Vec<u64> = Vec.new<u64>()
+            let _ = std.hot.try_with_box_mut<CloseEnumCtx, ()>(h) { mut st =>
+                for i in 0..st.hwnds.len() {
+                    collected.push(st.hwnds[i])
+                }
+            }
+            let _ = std.hot.try_box_drop<CloseEnumCtx>(h)
+            for i in 0..collected.len() {
+                let res: u64 = 0u64
+                let _ = WinInstallerApi.SendMessageTimeoutW(
+                    collected[i],
+                    WM_CLOSE,
+                    0u64,
+                    0i64,
+                    SMTO_ABORTIFHUNG,
+                    timeout_ms,
+                    mut res,
+                )
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+pub fn close_processes_in_dir(
+    target_dir: str,
+    exe_name_filter: str,
+    graceful_timeout_ms: u32,
+) -> u32 needs { WinInstallerApi } {
+    if target_dir.is_empty() { return 0u32 }
+    let own_pid = WinInstallerApi.GetCurrentProcessId()
+    let snap = WinInstallerApi.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u32)
+    if snap == INVALID_HANDLE_VALUE || snap == 0u64 {
+        return 0u32
+    }
+    let pe = PROCESSENTRY32W {
+        dwSize: 568u32,
+        cntUsage: 0u32,
+        th32ProcessID: 0u32,
+        th32DefaultHeapID: 0u64,
+        th32ModuleID: 0u32,
+        cntThreads: 0u32,
+        th32ParentProcessID: 0u32,
+        pcPriClassBase: 0i32,
+        dwFlags: 0u32,
+        szExeFile: [0u16; 260],
+    }
+    let closed: u32 = 0u32
+    let wait_ms: u32 = if graceful_timeout_ms == 0u32 { 2000u32 } else { graceful_timeout_ms }
+    if WinInstallerApi.Process32FirstW(snap, mut pe) != 0i32 {
+        let keep_going = true
+        while keep_going {
+            let pid = pe.th32ProcessID
+            if pid != 0u32 && pid != own_pid {
+                let exe_name = utf16_slice_to_str(pe.szExeFile[0..260])
+                let name_matches = exe_name_filter.is_empty() || eq_ascii_ci(exe_name, exe_name_filter)
+                if name_matches {
+                    let hp = WinInstallerApi.OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                        0i32,
+                        pid,
+                    )
+                    if hp != 0u64 {
+                        let exe_path = query_process_image_path_w(hp)
+                        if is_path_strictly_under_dir(exe_path, target_dir) {
+                            send_graceful_close_to_pid(pid, wait_ms)
+                            let wait_res = WinInstallerApi.WaitForSingleObject(hp, wait_ms)
+                            if wait_res != WAIT_OBJECT_0 {
+                                let _ = WinInstallerApi.TerminateProcess(hp, 0u32)
+                                let _ = WinInstallerApi.WaitForSingleObject(hp, wait_ms)
+                            }
+                            closed += 1u32
+                        }
+                        let _ = WinInstallerApi.CloseHandle(hp)
+                    }
+                }
+            }
+            if WinInstallerApi.Process32NextW(snap, mut pe) == 0i32 {
+                keep_going = false
+            }
+        }
+    }
+    let _ = WinInstallerApi.CloseHandle(snap)
+    if closed > 0u32 {
+        WinInstallerApi.Sleep(100u32)
+    }
+    closed
+}

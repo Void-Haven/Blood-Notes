@@ -1,0 +1,217 @@
+/// Win64 24-byte VARIANT and PROPVARIANT structs, VT_* tags, and ole32/oleaut32 clear helpers.
+///
+/// ABI note: On Win64, both VARIANT and PROPVARIANT are 24 bytes (8-byte header + 16-byte payload),
+/// and VARIANT_BOOL is a signed 16-bit integer (VARIANT_TRUE = -1, VARIANT_FALSE = 0).
+namespace blood_win_com
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_NULL: u16 = 1u16
+pub const VT_I2: u16 = 2u16
+pub const VT_I4: u16 = 3u16
+pub const VT_R4: u16 = 4u16
+pub const VT_R8: u16 = 5u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_DISPATCH: u16 = 9u16
+pub const VT_BOOL: u16 = 11u16
+pub const VT_VARIANT: u16 = 12u16
+pub const VT_UNKNOWN: u16 = 13u16
+pub const VT_I1: u16 = 16u16
+pub const VT_UI1: u16 = 17u16
+pub const VT_UI2: u16 = 18u16
+pub const VT_UI4: u16 = 19u16
+pub const VT_I8: u16 = 20u16
+pub const VT_UI8: u16 = 21u16
+pub const VT_INT: u16 = 22u16
+pub const VT_UINT: u16 = 23u16
+pub const VT_LPSTR: u16 = 30u16
+pub const VT_LPWSTR: u16 = 31u16
+
+pub const VARIANT_TRUE: i16 = -1i16
+pub const VARIANT_FALSE: i16 = 0i16
+
+@repr(C) @derive(Copy)
+pub struct Variant {
+    pub vt: u16
+    pub w_reserved1: u16
+    pub w_reserved2: u16
+    pub w_reserved3: u16
+    pub data1: u64
+    pub data2: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PropVariant {
+    pub vt: u16
+    pub w_reserved1: u16
+    pub w_reserved2: u16
+    pub w_reserved3: u16
+    pub data1: u64
+    pub data2: u64
+}
+
+extern service VariantApi {
+    fn VariantClear(mut v: Variant) -> i32 = "VariantClear"
+    fn PropVariantClear(mut pv: PropVariant) -> i32 = "PropVariantClear"
+}
+
+pub fn variant_empty() -> Variant {
+    Variant {
+        vt: VT_EMPTY,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: 0u64,
+        data2: 0u64,
+    }
+}
+
+pub fn variant_i4(val: i32) -> Variant {
+    Variant {
+        vt: VT_I4,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: val.to_u32().to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn variant_ui4(val: u32) -> Variant {
+    Variant {
+        vt: VT_UI4,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: val.to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn variant_bool(val: bool) -> Variant {
+    let raw: i16 = if val { VARIANT_TRUE } else { VARIANT_FALSE }
+    Variant {
+        vt: VT_BOOL,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: raw.to_u16().to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn variant_bstr(bstr_ptr: u64) -> Variant {
+    Variant {
+        vt: VT_BSTR,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: bstr_ptr,
+        data2: 0u64,
+    }
+}
+
+pub fn variant_get_vt(v: Variant) -> u16 {
+    v.vt
+}
+
+pub fn variant_get_i4(v: Variant) -> i32 {
+    (v.data1 & 0xFFFFFFFFu64).to_u32().to_i32()
+}
+
+pub fn variant_get_ui4(v: Variant) -> u32 {
+    (v.data1 & 0xFFFFFFFFu64).to_u32()
+}
+
+pub fn variant_get_bool(v: Variant) -> bool {
+    let raw: u16 = (v.data1 & 0xFFFFu64).to_u16()
+    raw != 0u16
+}
+
+pub fn variant_get_bstr(v: Variant) -> u64 {
+    v.data1
+}
+
+pub fn variant_clear(mut v: Variant) -> i32 needs { VariantApi } {
+    VariantApi.VariantClear(mut v)
+}
+
+pub fn prop_variant_empty() -> PropVariant {
+    PropVariant {
+        vt: VT_EMPTY,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: 0u64,
+        data2: 0u64,
+    }
+}
+
+pub fn prop_variant_i4(val: i32) -> PropVariant {
+    PropVariant {
+        vt: VT_I4,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: val.to_u32().to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn prop_variant_ui4(val: u32) -> PropVariant {
+    PropVariant {
+        vt: VT_UI4,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: val.to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn prop_variant_bool(val: bool) -> PropVariant {
+    let raw: i16 = if val { VARIANT_TRUE } else { VARIANT_FALSE }
+    PropVariant {
+        vt: VT_BOOL,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: raw.to_u16().to_u64(),
+        data2: 0u64,
+    }
+}
+
+pub fn prop_variant_lpwstr(ptr: u64) -> PropVariant {
+    PropVariant {
+        vt: VT_LPWSTR,
+        w_reserved1: 0u16,
+        w_reserved2: 0u16,
+        w_reserved3: 0u16,
+        data1: ptr,
+        data2: 0u64,
+    }
+}
+
+pub fn prop_variant_get_vt(pv: PropVariant) -> u16 {
+    pv.vt
+}
+
+pub fn prop_variant_get_i4(pv: PropVariant) -> i32 {
+    (pv.data1 & 0xFFFFFFFFu64).to_u32().to_i32()
+}
+
+pub fn prop_variant_get_ui4(pv: PropVariant) -> u32 {
+    (pv.data1 & 0xFFFFFFFFu64).to_u32()
+}
+
+pub fn prop_variant_get_bool(pv: PropVariant) -> bool {
+    let raw: u16 = (pv.data1 & 0xFFFFu64).to_u16()
+    raw != 0u16
+}
+
+pub fn prop_variant_get_lpwstr(pv: PropVariant) -> u64 {
+    pv.data1
+}
+
+pub fn prop_variant_clear(mut pv: PropVariant) -> i32 needs { VariantApi } {
+    VariantApi.PropVariantClear(mut pv)
+}

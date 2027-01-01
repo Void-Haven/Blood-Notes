@@ -1,0 +1,446 @@
+namespace blood_win_pe_builder
+
+priv extern service BuilderWin32 {
+    fn GetFullPathNameW(@ptr lpFileName: [u16], nBufferLength: u32, @ptr mut lpBuffer: [u16], lpFilePart: u64) -> u32 = "GetFullPathNameW"
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId"
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+}
+
+priv fn keep<T>(_v: T) {}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1)
+    for c: u32 in s.chars() {
+        if c <= 0xFFFFu32 {
+            out.push(c.to_u16())
+        } else {
+            let v = c - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn utf16_to_str(buf: [u16]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < buf.len() {
+        let w = buf[i].to_u32()
+        if w == 0u32 {
+            break
+        }
+        if w >= 0xD800u32 && w <= 0xDBFFu32 && i + 1 < buf.len() {
+            let w2 = buf[i + 1].to_u32()
+            if w2 >= 0xDC00u32 && w2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((w - 0xD800u32) << 10) + (w2 - 0xDC00u32)
+                push_utf8_cp(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        push_utf8_cp(mut out, w)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn resolve_abs_path(path: str) -> Result<str, str> needs { BuilderWin32, std.Unsafe } {
+    if path.len() == 0 {
+        return Result.Err("path must not be empty")
+    }
+    let wide = to_utf16_vec(path)
+    let init_cap: u32 = 512u32
+    let buf = Vec.filled<u16>(init_cap.to_u64(), 0u16)
+    let n = BuilderWin32.GetFullPathNameW(
+        wide.view_of(),
+        init_cap,
+        mut buf.items.slice_mut(0, init_cap.to_u64()),
+        0u64,
+    )
+    if n == 0u32 {
+        keep(wide)
+        return Result.Err("GetFullPathNameW failed for path: ${path}")
+    }
+    if n < init_cap {
+        let resolved = utf16_to_str(buf.view_of())
+        keep(wide)
+        return Result.Ok(resolved)
+    }
+
+    let big_cap: u32 = n + 1u32
+    let big_buf = Vec.filled<u16>(big_cap.to_u64(), 0u16)
+    let n2 = BuilderWin32.GetFullPathNameW(
+        wide.view_of(),
+        big_cap,
+        mut big_buf.items.slice_mut(0, big_cap.to_u64()),
+        0u64,
+    )
+    keep(wide)
+    if n2 == 0u32 || n2 >= big_cap {
+        return Result.Err("GetFullPathNameW failed on resized buffer for path: ${path}")
+    }
+    Result.Ok(utf16_to_str(big_buf.view_of()))
+}
+
+pub enum CliAction {
+    Help,
+    VerifyPe { exe_path: str, expect_gui: bool },
+    SetGuiSubsystem { exe_path: str },
+    PatchChecksum { exe_path: str },
+    EmbedRcdata { exe_path: str, res_id: u64, payload_path: str },
+    Zip { out_path: str, entries: Vec<str> },
+    Loc { root: str },
+    CheckNoC { root: str, strict_scripts: bool },
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if sb.len() < pb.len() {
+        return Option.None
+    }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] {
+            return Option.None
+        }
+    }
+    let rest = try { std.text.from_utf8_slice(sb[pb.len()..sb.len()])? } catch { _ => "" }
+    Option.Some(rest)
+}
+
+priv fn parse_u64_positive(s: str) -> Result<u64, str> {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 {
+        return Result.Err("resource id must not be empty")
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = 0xFFFFFFFFFFFFFFFFu64 / 10u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < 0x30u8 || ch > 0x39u8 {
+            return Result.Err("invalid numeric resource id: ${s}")
+        }
+        let digit = (ch - 0x30u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && digit > 5u64) {
+            return Result.Err("resource id overflows u64: ${s}")
+        }
+        acc = acc * 10u64 + digit
+    }
+    if acc == 0u64 {
+        return Result.Err("resource id must be greater than 0")
+    }
+    Result.Ok(acc)
+}
+
+pub fn parse_cli(args: [str]) -> Result<CliAction, str> {
+    let subcmd = ""
+    let positionals = Vec.new<str>()
+    let root = "."
+    let has_root_flag = false
+    let strict_scripts = false
+    let expect_gui = false
+    let want_help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            want_help = true
+            i += 1
+            continue
+        }
+        if arg == "--strict-scripts" {
+            strict_scripts = true
+            i += 1
+            continue
+        }
+        if arg == "--expect-gui" {
+            expect_gui = true
+            i += 1
+            continue
+        }
+
+        match strip_prefix_str(arg, "--root=") {
+            Option.Some(val) => {
+                if val.len() == 0 {
+                    return Result.Err("missing value for --root=")
+                }
+                root = val
+                has_root_flag = true
+                i += 1
+                continue
+            }
+            Option.None => {}
+        }
+
+        if arg == "--root" {
+            if i + 1 >= args.len() || args[i + 1].len() == 0 {
+                return Result.Err("missing value for --root")
+            }
+            root = args[i + 1].clone()
+            has_root_flag = true
+            i += 2
+            continue
+        }
+
+        if arg.starts_with("-") {
+            return Result.Err("unknown flag: ${arg}")
+        }
+
+        if subcmd == "" {
+            subcmd = arg
+        } else {
+            positionals.push(arg)
+        }
+        i += 1
+    }
+
+    if want_help {
+        return Result.Ok(CliAction.Help)
+    }
+    if subcmd == "" {
+        return Result.Err("missing subcommand; run with --help for usage")
+    }
+
+    if subcmd == "verify-pe" {
+        if has_root_flag || strict_scripts {
+            return Result.Err("unexpected flag for verify-pe")
+        }
+        if positionals.len() != 1u64 {
+            return Result.Err("verify-pe requires exactly one <exe> argument")
+        }
+        Result.Ok(CliAction.VerifyPe {
+            exe_path: positionals[0].clone(),
+            expect_gui: expect_gui,
+        })
+    } else if subcmd == "set-gui-subsystem" {
+        if has_root_flag || strict_scripts || expect_gui {
+            return Result.Err("unexpected flag for set-gui-subsystem")
+        }
+        if positionals.len() != 1u64 {
+            return Result.Err("set-gui-subsystem requires exactly one <exe> argument")
+        }
+        Result.Ok(CliAction.SetGuiSubsystem {
+            exe_path: positionals[0].clone(),
+        })
+    } else if subcmd == "patch-checksum" {
+        if has_root_flag || strict_scripts || expect_gui {
+            return Result.Err("unexpected flag for patch-checksum")
+        }
+        if positionals.len() != 1u64 {
+            return Result.Err("patch-checksum requires exactly one <exe> argument")
+        }
+        Result.Ok(CliAction.PatchChecksum {
+            exe_path: positionals[0].clone(),
+        })
+    } else if subcmd == "embed-rcdata" {
+        if has_root_flag || strict_scripts || expect_gui {
+            return Result.Err("unexpected flag for embed-rcdata")
+        }
+        if positionals.len() != 3u64 {
+            return Result.Err("embed-rcdata requires <exe> <res_id> <payload>")
+        }
+        let res_id = match parse_u64_positive(positionals[1]) {
+            Result.Ok(v) => v
+            Result.Err(e) => return Result.Err(e)
+        }
+        Result.Ok(CliAction.EmbedRcdata {
+            exe_path: positionals[0].clone(),
+            res_id: res_id,
+            payload_path: positionals[2].clone(),
+        })
+    } else if subcmd == "zip" {
+        if has_root_flag || strict_scripts || expect_gui {
+            return Result.Err("unexpected flag for zip")
+        }
+        if positionals.len() < 2u64 {
+            return Result.Err("zip requires <out.zip> and at least one <entry>")
+        }
+        let out_path = positionals[0].clone()
+        let entries = Vec.with_capacity<str>(positionals.len() - 1u64)
+        for j in 1u64..positionals.len() {
+            entries.push(positionals[j].clone())
+        }
+        Result.Ok(CliAction.Zip {
+            out_path: out_path,
+            entries: entries,
+        })
+    } else if subcmd == "loc" {
+        if strict_scripts || expect_gui {
+            return Result.Err("unexpected flag for loc")
+        }
+        if positionals.len() > 1u64 {
+            return Result.Err("unexpected positional argument for loc: ${positionals[1]}")
+        }
+        if has_root_flag && positionals.len() == 1u64 {
+            return Result.Err("specify either --root <dir> or positional [dir] for loc, not both")
+        }
+        let target_root = if positionals.len() == 1u64 {
+            positionals[0].clone()
+        } else {
+            root
+        }
+        Result.Ok(CliAction.Loc { root: target_root })
+    } else if subcmd == "check-no-c" {
+        if expect_gui {
+            return Result.Err("unexpected flag --expect-gui for check-no-c")
+        }
+        if positionals.len() > 1u64 {
+            return Result.Err("unexpected positional argument for check-no-c: ${positionals[1]}")
+        }
+        if has_root_flag && positionals.len() == 1u64 {
+            return Result.Err("specify either --root <dir> or positional [dir] for check-no-c, not both")
+        }
+        let target_root = if positionals.len() == 1u64 {
+            positionals[0].clone()
+        } else {
+            root
+        }
+        Result.Ok(CliAction.CheckNoC {
+            root: target_root,
+            strict_scripts: strict_scripts,
+        })
+    } else {
+        Result.Err("unknown subcommand: ${subcmd}")
+    }
+}
+
+pub fn print_help() needs { std.sys.Stdio } {
+    print_out("blood_win_pe_builder - Pure-Blood Windows PE, ZIP, guard, and LOC utility\n")
+    print_out("Usage: blood_win_pe_builder <subcommand> [arguments] [flags]\n\n")
+    print_out("Subcommands:\n")
+    print_out("  verify-pe <exe> [--expect-gui]         Verify PE header and checksum\n")
+    print_out("  set-gui-subsystem <exe>                Patch subsystem to WINDOWS_GUI (2) and update checksum\n")
+    print_out("  patch-checksum <exe>                   Recompute and write PE checksum via imagehlp\n")
+    print_out("  embed-rcdata <exe> <res_id> <payload>  Embed RT_RCDATA resource, update checksum, verify readback\n")
+    print_out("  zip <out.zip> <entry>...               Create ZIP archive (entry: path or archive_name=disk_path)\n")
+    print_out("  loc [dir]                              Report Blood vs C/other file and line counts\n")
+    print_out("  check-no-c [dir] [--strict-scripts]    Fail if forbidden C/script files exist\n\n")
+    print_out("Flags:\n")
+    print_out("  --root <dir>        Root directory for loc / check-no-c (default: .)\n")
+    print_out("  --strict-scripts    Also flag .ps1/.bat/.cmd files in check-no-c\n")
+    print_out("  --expect-gui        Require IMAGE_SUBSYSTEM_WINDOWS_GUI (2) in verify-pe\n")
+    print_out("  --help, -h          Show this help message\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, BuilderWin32, pe.Kernel32, pe.ImageHlp, std.Unsafe } {
+        let args = std.os.args()
+        let action = match parse_cli(args.view_of()) {
+            Result.Ok(a) => a
+            Result.Err(msg) => {
+                print_err("error: ${msg}\n")
+                return 1u8
+            }
+        }
+
+        match action {
+            CliAction.Help => {
+                print_help()
+                0u8
+            }
+            CliAction.VerifyPe { exe_path, expect_gui } => {
+                match resolve_abs_path(exe_path) {
+                    Result.Ok(abs_exe) => pe.cmd_verify_pe(abs_exe, expect_gui)
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        1u8
+                    }
+                }
+            }
+            CliAction.SetGuiSubsystem { exe_path } => {
+                match resolve_abs_path(exe_path) {
+                    Result.Ok(abs_exe) => pe.cmd_set_gui_subsystem(abs_exe)
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        1u8
+                    }
+                }
+            }
+            CliAction.PatchChecksum { exe_path } => {
+                match resolve_abs_path(exe_path) {
+                    Result.Ok(abs_exe) => pe.cmd_patch_checksum(abs_exe)
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        1u8
+                    }
+                }
+            }
+            CliAction.EmbedRcdata { exe_path, res_id, payload_path } => {
+                let abs_exe = match resolve_abs_path(exe_path) {
+                    Result.Ok(p) => p
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        return 1u8
+                    }
+                }
+                let abs_payload = match resolve_abs_path(payload_path) {
+                    Result.Ok(p) => p
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        return 1u8
+                    }
+                }
+                pe.cmd_embed_rcdata(abs_exe, res_id, abs_payload)
+            }
+            CliAction.Zip { out_path, entries } => {
+                let abs_out = match resolve_abs_path(out_path) {
+                    Result.Ok(p) => p
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        return 1u8
+                    }
+                }
+                zip.cmd_zip(abs_out, entries.view_of())
+            }
+            CliAction.Loc { root } => {
+                match resolve_abs_path(root) {
+                    Result.Ok(abs_root) => loc.cmd_loc_report(abs_root)
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        1u8
+                    }
+                }
+            }
+            CliAction.CheckNoC { root, strict_scripts } => {
+                match resolve_abs_path(root) {
+                    Result.Ok(abs_root) => guard.cmd_check_no_c(abs_root, strict_scripts)
+                    Result.Err(e) => {
+                        print_err("error: ${e}\n")
+                        1u8
+                    }
+                }
+            }
+        }
+    }
+}

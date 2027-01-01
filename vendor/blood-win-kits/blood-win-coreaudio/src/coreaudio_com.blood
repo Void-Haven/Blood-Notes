@@ -1,0 +1,771 @@
+namespace blood_win_coreaudio
+
+// Standalone Pure-Blood 0.0.26 CoreAudio COM device & session mixer,
+// IPolicyConfig (vtable slot 13) + IPolicyConfigVista (vtable slot 12)
+// default-device switching across all 3 Windows audio roles, exact 24-byte
+// Win64 PROPVARIANT with ole32!PropVariantClear, surrogate-safe UTF-16 <-> UTF-8,
+// and dynamic QueryFullProcessImageNameW.
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850i32
+pub const COINIT_MULTITHREADED: u32 = 0u32
+pub const COINIT_APARTMENTTHREADED: u32 = 2u32
+pub const CLSCTX_ALL: u32 = 23u32
+pub const STGM_READ: u32 = 0u32
+pub const VT_LPWSTR: u16 = 31u16
+
+pub const E_RENDER: u32 = 0u32
+pub const E_CAPTURE: u32 = 1u32
+pub const E_CONSOLE: u32 = 0u32
+pub const E_MULTIMEDIA: u32 = 1u32
+pub const E_COMMUNICATIONS: u32 = 2u32
+pub const DEVICE_STATE_ACTIVE: u32 = 1u32
+
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const MAX_UTF16_SCAN: u64 = 32768u64
+
+pub const I_POLICY_CONFIG_SLOT_SET_DEFAULT: u64 = 13u64
+pub const I_POLICY_CONFIG_VISTA_SLOT_SET_DEFAULT: u64 = 12u64
+
+@repr(C) @derive(Copy)
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+@repr(C) @derive(Copy)
+pub struct PROPERTYKEY {
+    pub fmtid: GUID,
+    pub pid: u32,
+}
+
+// Exact 24-byte Win64 PROPVARIANT layout:
+//   0..2   vt (VARTYPE / u16)
+//   2..8   wReserved1, wReserved2, wReserved3 (3 x u16)
+//   8..16  union payload pointer or scalar value (u64)
+//  16..24  trailing union padding (u64)
+@repr(C) @derive(Copy)
+pub struct PROPVARIANT {
+    pub vt: u16,
+    pub r1: u16,
+    pub r2: u16,
+    pub r3: u16,
+    pub ptr_or_val: u64,
+    pub pad: u64,
+}
+
+// ---- GUID Helpers & Explicit CoreAudio / PolicyConfig GUIDs ----
+
+pub fn guid_eq(a: GUID, b: GUID) -> bool {
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 {
+        return false
+    }
+    for i in 0..8 {
+        if a.data4[i] != b.data4[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn guid_clsid_mm_device_enumerator() -> GUID {
+    GUID {
+        data1: 0xBCDE0395u32,
+        data2: 0xE52Fu16,
+        data3: 0x467Cu16,
+        data4: [0x8Eu8, 0x3Du8, 0xC4u8, 0x57u8, 0x92u8, 0x91u8, 0x69u8, 0x2Eu8],
+    }
+}
+
+pub fn guid_iid_imm_device_enumerator() -> GUID {
+    GUID {
+        data1: 0xA95664D2u32,
+        data2: 0x9614u16,
+        data3: 0x4F35u16,
+        data4: [0xA7u8, 0x46u8, 0xDEu8, 0x8Du8, 0xB6u8, 0x36u8, 0x17u8, 0xE6u8],
+    }
+}
+
+pub fn guid_iid_iaudio_session_manager2() -> GUID {
+    GUID {
+        data1: 0x77AA99A0u32,
+        data2: 0x1BD6u16,
+        data3: 0x484Fu16,
+        data4: [0x8Bu8, 0xC7u8, 0x2Cu8, 0x65u8, 0x4Cu8, 0x9Au8, 0x9Bu8, 0x6Fu8],
+    }
+}
+
+pub fn guid_iid_iaudio_session_control2() -> GUID {
+    GUID {
+        data1: 0xBFB7FF88u32,
+        data2: 0x7239u16,
+        data3: 0x4FC9u16,
+        data4: [0x8Fu8, 0xA2u8, 0x07u8, 0xC9u8, 0x50u8, 0xBEu8, 0x9Cu8, 0x6Du8],
+    }
+}
+
+pub fn guid_iid_isimple_audio_volume() -> GUID {
+    GUID {
+        data1: 0x87CE5498u32,
+        data2: 0x68D6u16,
+        data3: 0x44E5u16,
+        data4: [0x92u8, 0x15u8, 0x6Du8, 0xA4u8, 0x7Eu8, 0xF8u8, 0x83u8, 0xD8u8],
+    }
+}
+
+pub fn guid_iid_iaudio_meter_information() -> GUID {
+    GUID {
+        data1: 0xC02216F6u32,
+        data2: 0x8C67u16,
+        data3: 0x4B5Bu16,
+        data4: [0x9Du8, 0x00u8, 0xD0u8, 0x08u8, 0xE7u8, 0x3Eu8, 0x00u8, 0x64u8],
+    }
+}
+
+pub fn guid_iid_iaudio_endpoint_volume() -> GUID {
+    GUID {
+        data1: 0x5CDF2C82u32,
+        data2: 0x841Eu16,
+        data3: 0x4546u16,
+        data4: [0x97u8, 0x22u8, 0x0Cu8, 0xF7u8, 0x40u8, 0x78u8, 0x22u8, 0x9Au8],
+    }
+}
+
+pub fn pkey_device_friendly_name() -> PROPERTYKEY {
+    PROPERTYKEY {
+        fmtid: GUID {
+            data1: 0xA45C254Eu32,
+            data2: 0xDF1Cu16,
+            data3: 0x4EFDu16,
+            data4: [0x80u8, 0x20u8, 0x67u8, 0xD1u8, 0x46u8, 0xA8u8, 0x50u8, 0xE0u8],
+        },
+        pid: 14u32,
+    }
+}
+
+pub fn guid_clsid_policy_config() -> GUID {
+    GUID {
+        data1: 0x870AF99Cu32,
+        data2: 0x171Du16,
+        data3: 0x4F9Eu16,
+        data4: [0xAFu8, 0x0Du8, 0xE6u8, 0x3Du8, 0xF4u8, 0x0Cu8, 0x2Bu8, 0xC9u8],
+    }
+}
+
+pub fn guid_iid_policy_config() -> GUID {
+    GUID {
+        data1: 0xF8679F50u32,
+        data2: 0x850Au16,
+        data3: 0x41CFu16,
+        data4: [0x9Cu8, 0x72u8, 0x43u8, 0x0Fu8, 0x29u8, 0x02u8, 0x90u8, 0xC8u8],
+    }
+}
+
+pub fn guid_clsid_policy_config_vista() -> GUID {
+    GUID {
+        data1: 0x294935CEu32,
+        data2: 0xF637u16,
+        data3: 0x4E7Cu16,
+        data4: [0xA4u8, 0x1Bu8, 0xABu8, 0x25u8, 0x54u8, 0x60u8, 0xB8u8, 0x62u8],
+    }
+}
+
+pub fn guid_iid_policy_config_vista() -> GUID {
+    GUID {
+        data1: 0x568B9108u32,
+        data2: 0x44BFu16,
+        data3: 0x40B4u16,
+        data4: [0x90u8, 0x06u8, 0x86u8, 0xAFu8, 0xE5u8, 0xB5u8, 0xA6u8, 0x20u8],
+    }
+}
+
+// ---- Extern Services (isolated @indirect table per Blood 0.0.26 rule) ----
+
+pub extern service CoreAudioVtbl {
+    @indirect fn query_interface(fp: u64, obj: u64, riid: GUID, mut out_obj: u64) -> i32;
+    @indirect fn release(fp: u64, obj: u64) -> u32;
+    @indirect fn enum_audio_endpoints(fp: u64, obj: u64, data_flow: u32, state_mask: u32, mut out_coll: u64) -> i32;
+    @indirect fn get_default_endpoint(fp: u64, obj: u64, data_flow: u32, role: u32, mut out_dev: u64) -> i32;
+    @indirect fn coll_get_count(fp: u64, obj: u64, mut out_count: u32) -> i32;
+    @indirect fn coll_item(fp: u64, obj: u64, idx: u32, mut out_dev: u64) -> i32;
+    @indirect fn dev_activate(fp: u64, obj: u64, iid: GUID, cls_ctx: u32, params: u64, mut out_iface: u64) -> i32;
+    @indirect fn dev_open_prop_store(fp: u64, obj: u64, access: u32, mut out_store: u64) -> i32;
+    @indirect fn dev_get_str(fp: u64, obj: u64, mut out_wstr: u64) -> i32;
+    @indirect fn prop_get_value(fp: u64, obj: u64, key: PROPERTYKEY, mut out_pv: PROPVARIANT) -> i32;
+    @indirect fn epvol_set_scalar(fp: u64, obj: u64, level: f32, ctx: u64) -> i32;
+    @indirect fn epvol_get_scalar(fp: u64, obj: u64, mut out_level: f32) -> i32;
+    @indirect fn epvol_set_mute(fp: u64, obj: u64, mute: i32, ctx: u64) -> i32;
+    @indirect fn epvol_get_mute(fp: u64, obj: u64, mut out_mute: i32) -> i32;
+    @indirect fn meter_get_peak(fp: u64, obj: u64, mut out_peak: f32) -> i32;
+    @indirect fn mgr_get_session_enum(fp: u64, obj: u64, mut out_enum: u64) -> i32;
+    @indirect fn senum_get_count(fp: u64, obj: u64, mut out_count: i32) -> i32;
+    @indirect fn senum_get_session(fp: u64, obj: u64, idx: i32, mut out_ctrl: u64) -> i32;
+    @indirect fn sctrl_get_state(fp: u64, obj: u64, mut out_state: i32) -> i32;
+    @indirect fn sctrl2_get_pid(fp: u64, obj: u64, mut out_pid: u32) -> i32;
+    @indirect fn sctrl2_is_system(fp: u64, obj: u64) -> i32;
+    @indirect fn policy_set_default(fp: u64, obj: u64, @ptr dev_id: [u16], role: u32) -> i32;
+}
+
+pub extern service OleAudio {
+    fn CoInitializeEx(reserved: u64, co_init: u32) -> i32 = "CoInitializeEx";
+    fn CoUninitialize() = "CoUninitialize";
+    fn CoCreateInstance(rclsid: GUID, outer: u64, cls_ctx: u32, riid: GUID, mut out_ppv: u64) -> i32 = "CoCreateInstance";
+    fn CoTaskMemFree(pv: u64) = "CoTaskMemFree";
+    fn PropVariantClear(mut pv: PROPVARIANT) -> i32 = "PropVariantClear";
+}
+
+pub extern service KernelAudio {
+    fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess";
+    fn QueryFullProcessImageNameW(hproc: u64, flags: u32, @ptr mut buf: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+}
+
+pub fn vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+// ---- Surrogate-Safe UTF-16 <-> UTF-8 ----
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+priv fn push_replacement_char(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+// Valid surrogate pairs decode to 4-byte UTF-8; lone surrogates become U+FFFD.
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let n = units.len()
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i].to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i + 1u64 < n {
+                let lo = units[i + 1u64].to_u32()
+                if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                    push_utf8_scalar(mut out, cp)
+                    i += 2u64
+                } else {
+                    push_replacement_char(mut out)
+                    i += 1u64
+                }
+            } else {
+                push_replacement_char(mut out)
+                i += 1u64
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            push_replacement_char(mut out)
+            i += 1u64
+        } else {
+            push_utf8_scalar(mut out, u)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Reads a null-terminated UTF-16 string pointer up to MAX_UTF16_SCAN units.
+pub fn utf16_ptr_to_utf8(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let units: Vec<u16> = []
+    let base = std.ffi.Ptr.from_raw<u16>(ptr)
+    let i: u64 = 0u64
+    while i < MAX_UTF16_SCAN {
+        let u = std.ffi.Ptr.read<u16>(std.ffi.Ptr.add<u16>(base, i))
+        if u == 0u16 {
+            break
+        }
+        units.push(u)
+        i += 1u64
+    }
+    utf16_to_utf8(units.view_of())
+}
+
+// Dynamic UTF-8 -> null-terminated UTF-16 conversion (zero fixed buffer truncation).
+pub fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let adj = cp - 0x10000u32
+            let hi = 0xD800u32 + (adj >> 10u32)
+            let lo = 0xDC00u32 + (adj & 0x3FFu32)
+            out.push(hi.to_u16())
+            out.push(lo.to_u16())
+        } else {
+            out.push(0xFFFDu16)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+// ---- COM Lifecycle ----
+
+pub fn com_begin() -> i32 needs { OleAudio } {
+    let hr = OleAudio.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED)
+    if hr == S_OK || hr == S_FALSE {
+        return 1i32
+    }
+    if hr == RPC_E_CHANGED_MODE {
+        return 0i32
+    }
+    -1i32
+}
+
+pub fn com_end(should_uninit: i32) needs { OleAudio } {
+    if should_uninit > 0i32 {
+        OleAudio.CoUninitialize()
+    }
+}
+
+pub fn com_release(obj: u64) needs { std.Unsafe, CoreAudioVtbl } {
+    if obj == 0u64 {
+        return
+    }
+    let fp = vtbl_slot(obj, 2u64)
+    let _ = CoreAudioVtbl.release(fp, obj)
+}
+
+// ---- IMMDeviceEnumerator / IMMDeviceCollection ----
+
+pub fn enum_create() -> u64 needs { OleAudio } {
+    let p_enum: u64 = 0u64
+    let hr = OleAudio.CoCreateInstance(
+        guid_clsid_mm_device_enumerator(),
+        0u64,
+        CLSCTX_ALL,
+        guid_iid_imm_device_enumerator(),
+        mut p_enum,
+    )
+    if hr >= 0i32 && p_enum != 0u64 { p_enum } else { 0u64 }
+}
+
+pub fn enum_audio_endpoints(p_enum: u64, data_flow: u32, state_mask: u32) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_enum == 0u64 {
+        return 0u64
+    }
+    let p_coll: u64 = 0u64
+    let fp = vtbl_slot(p_enum, 3u64)
+    let hr = CoreAudioVtbl.enum_audio_endpoints(fp, p_enum, data_flow, state_mask, mut p_coll)
+    if hr >= 0i32 && p_coll != 0u64 { p_coll } else { 0u64 }
+}
+
+pub fn enum_active_render_devices(p_enum: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    enum_audio_endpoints(p_enum, E_RENDER, DEVICE_STATE_ACTIVE)
+}
+
+pub fn enum_active_capture_devices(p_enum: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    enum_audio_endpoints(p_enum, E_CAPTURE, DEVICE_STATE_ACTIVE)
+}
+
+pub fn coll_get_count(p_coll: u64) -> u32 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_coll == 0u64 {
+        return 0u32
+    }
+    let count: u32 = 0u32
+    let fp = vtbl_slot(p_coll, 3u64)
+    let hr = CoreAudioVtbl.coll_get_count(fp, p_coll, mut count)
+    if hr >= 0i32 { count } else { 0u32 }
+}
+
+pub fn coll_item(p_coll: u64, idx: u32) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_coll == 0u64 {
+        return 0u64
+    }
+    let p_dev: u64 = 0u64
+    let fp = vtbl_slot(p_coll, 4u64)
+    let hr = CoreAudioVtbl.coll_item(fp, p_coll, idx, mut p_dev)
+    if hr >= 0i32 && p_dev != 0u64 { p_dev } else { 0u64 }
+}
+
+pub fn get_default_audio_endpoint(p_enum: u64, data_flow: u32, role: u32) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_enum == 0u64 {
+        return 0u64
+    }
+    let p_dev: u64 = 0u64
+    let fp = vtbl_slot(p_enum, 4u64)
+    let hr = CoreAudioVtbl.get_default_endpoint(fp, p_enum, data_flow, role, mut p_dev)
+    if hr >= 0i32 && p_dev != 0u64 { p_dev } else { 0u64 }
+}
+
+pub fn enum_get_default_render(p_enum: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    get_default_audio_endpoint(p_enum, E_RENDER, E_CONSOLE)
+}
+
+pub fn enum_get_default_capture(p_enum: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    get_default_audio_endpoint(p_enum, E_CAPTURE, E_CONSOLE)
+}
+
+// ---- IMMDevice / IPropertyStore ----
+
+pub fn dev_activate(p_dev: u64, iid: GUID) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_dev == 0u64 {
+        return 0u64
+    }
+    let p_iface: u64 = 0u64
+    let fp = vtbl_slot(p_dev, 3u64)
+    let hr = CoreAudioVtbl.dev_activate(fp, p_dev, iid, CLSCTX_ALL, 0u64, mut p_iface)
+    if hr >= 0i32 && p_iface != 0u64 { p_iface } else { 0u64 }
+}
+
+pub fn dev_activate_endpoint_vol(p_dev: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    dev_activate(p_dev, guid_iid_iaudio_endpoint_volume())
+}
+
+pub fn dev_activate_meter(p_dev: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    dev_activate(p_dev, guid_iid_iaudio_meter_information())
+}
+
+pub fn dev_activate_session_mgr2(p_dev: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    dev_activate(p_dev, guid_iid_iaudio_session_manager2())
+}
+
+pub fn dev_open_property_store(p_dev: u64, access: u32) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_dev == 0u64 {
+        return 0u64
+    }
+    let p_store: u64 = 0u64
+    let fp = vtbl_slot(p_dev, 4u64)
+    let hr = CoreAudioVtbl.dev_open_prop_store(fp, p_dev, access, mut p_store)
+    if hr >= 0i32 && p_store != 0u64 { p_store } else { 0u64 }
+}
+
+pub fn dev_get_friendly_name(p_dev: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    let p_store = dev_open_property_store(p_dev, STGM_READ)
+    if p_store == 0u64 {
+        return ""
+    }
+    let pv = PROPVARIANT {
+        vt: 0u16,
+        r1: 0u16,
+        r2: 0u16,
+        r3: 0u16,
+        ptr_or_val: 0u64,
+        pad: 0u64,
+    }
+    let fp = vtbl_slot(p_store, 5u64)
+    let hr = CoreAudioVtbl.prop_get_value(fp, p_store, pkey_device_friendly_name(), mut pv)
+    let name: str = ""
+    if hr >= 0i32 && pv.vt == VT_LPWSTR && pv.ptr_or_val != 0u64 {
+        name = utf16_ptr_to_utf8(pv.ptr_or_val)
+    }
+    let _ = OleAudio.PropVariantClear(mut pv)
+    com_release(p_store)
+    name
+}
+
+priv fn com_get_cotask_wstr(obj: u64, slot: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    if obj == 0u64 {
+        return ""
+    }
+    let wstr: u64 = 0u64
+    let fp = vtbl_slot(obj, slot)
+    let hr = CoreAudioVtbl.dev_get_str(fp, obj, mut wstr)
+    if hr < 0i32 || wstr == 0u64 {
+        return ""
+    }
+    let result = utf16_ptr_to_utf8(wstr)
+    OleAudio.CoTaskMemFree(wstr)
+    result
+}
+
+pub fn dev_get_id(p_dev: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    com_get_cotask_wstr(p_dev, 5u64)
+}
+
+// ---- IAudioEndpointVolume ----
+
+pub fn epvol_get_scalar(p_vol: u64) -> Option<f32> needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return .None
+    }
+    let level: f32 = 0.0f32
+    let fp = vtbl_slot(p_vol, 9u64)
+    let hr = CoreAudioVtbl.epvol_get_scalar(fp, p_vol, mut level)
+    if hr >= 0i32 { .Some(level) } else { .None }
+}
+
+pub fn epvol_set_scalar(p_vol: u64, val: f32) -> bool needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return false
+    }
+    let clamped = clamp_scalar(val)
+    let fp = vtbl_slot(p_vol, 7u64)
+    CoreAudioVtbl.epvol_set_scalar(fp, p_vol, clamped, 0u64) >= 0i32
+}
+
+pub fn epvol_get_mute(p_vol: u64) -> Option<bool> needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return .None
+    }
+    let m: i32 = 0i32
+    let fp = vtbl_slot(p_vol, 15u64)
+    let hr = CoreAudioVtbl.epvol_get_mute(fp, p_vol, mut m)
+    if hr >= 0i32 { .Some(m != 0i32) } else { .None }
+}
+
+pub fn epvol_set_mute(p_vol: u64, mute: bool) -> bool needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return false
+    }
+    let flag = if mute { 1i32 } else { 0i32 }
+    let fp = vtbl_slot(p_vol, 14u64)
+    CoreAudioVtbl.epvol_set_mute(fp, p_vol, flag, 0u64) >= 0i32
+}
+
+// ---- IAudioMeterInformation ----
+
+pub fn meter_get_peak(p_meter: u64) -> Option<f32> needs { std.Unsafe, CoreAudioVtbl } {
+    if p_meter == 0u64 {
+        return .None
+    }
+    let peak: f32 = 0.0f32
+    let fp = vtbl_slot(p_meter, 3u64)
+    let hr = CoreAudioVtbl.meter_get_peak(fp, p_meter, mut peak)
+    if hr >= 0i32 { .Some(peak) } else { .None }
+}
+
+// ---- IAudioSessionManager2 / Enumerator / Control / Control2 / SimpleVolume ----
+
+pub fn mgr_get_session_enum(p_mgr: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_mgr == 0u64 {
+        return 0u64
+    }
+    let p_senum: u64 = 0u64
+    let fp = vtbl_slot(p_mgr, 5u64)
+    let hr = CoreAudioVtbl.mgr_get_session_enum(fp, p_mgr, mut p_senum)
+    if hr >= 0i32 && p_senum != 0u64 { p_senum } else { 0u64 }
+}
+
+pub fn senum_get_count(p_senum: u64) -> i32 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_senum == 0u64 {
+        return 0i32
+    }
+    let count: i32 = 0i32
+    let fp = vtbl_slot(p_senum, 3u64)
+    let hr = CoreAudioVtbl.senum_get_count(fp, p_senum, mut count)
+    if hr >= 0i32 { count } else { 0i32 }
+}
+
+pub fn senum_get_session(p_senum: u64, idx: i32) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_senum == 0u64 {
+        return 0u64
+    }
+    let p_ctrl: u64 = 0u64
+    let fp = vtbl_slot(p_senum, 4u64)
+    let hr = CoreAudioVtbl.senum_get_session(fp, p_senum, idx, mut p_ctrl)
+    if hr >= 0i32 && p_ctrl != 0u64 { p_ctrl } else { 0u64 }
+}
+
+pub fn sctrl_get_state(p_ctrl: u64) -> i32 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_ctrl == 0u64 {
+        return -1i32
+    }
+    let state: i32 = 0i32
+    let fp = vtbl_slot(p_ctrl, 3u64)
+    let hr = CoreAudioVtbl.sctrl_get_state(fp, p_ctrl, mut state)
+    if hr >= 0i32 { state } else { -1i32 }
+}
+
+pub fn sctrl_get_display_name(p_ctrl: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    com_get_cotask_wstr(p_ctrl, 4u64)
+}
+
+priv fn com_qi(obj: u64, iid: GUID) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let out_obj: u64 = 0u64
+    let fp = vtbl_slot(obj, 0u64)
+    let hr = CoreAudioVtbl.query_interface(fp, obj, iid, mut out_obj)
+    if hr >= 0i32 && out_obj != 0u64 { out_obj } else { 0u64 }
+}
+
+pub fn sctrl_qi_ctrl2(p_ctrl: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    com_qi(p_ctrl, guid_iid_iaudio_session_control2())
+}
+
+pub fn sctrl_qi_simple_vol(p_ctrl: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    com_qi(p_ctrl, guid_iid_isimple_audio_volume())
+}
+
+pub fn sctrl_qi_meter(p_ctrl: u64) -> u64 needs { std.Unsafe, CoreAudioVtbl } {
+    com_qi(p_ctrl, guid_iid_iaudio_meter_information())
+}
+
+pub fn sctrl2_get_session_id(p_ctrl2: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    com_get_cotask_wstr(p_ctrl2, 12u64)
+}
+
+pub fn sctrl2_get_instance_id(p_ctrl2: u64) -> str needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    com_get_cotask_wstr(p_ctrl2, 13u64)
+}
+
+pub fn sctrl2_get_pid(p_ctrl2: u64) -> u32 needs { std.Unsafe, CoreAudioVtbl } {
+    if p_ctrl2 == 0u64 {
+        return 0u32
+    }
+    let pid: u32 = 0u32
+    let fp = vtbl_slot(p_ctrl2, 14u64)
+    let hr = CoreAudioVtbl.sctrl2_get_pid(fp, p_ctrl2, mut pid)
+    if hr >= 0i32 { pid } else { 0u32 }
+}
+
+pub fn sctrl2_is_system_sounds(p_ctrl2: u64) -> bool needs { std.Unsafe, CoreAudioVtbl } {
+    if p_ctrl2 == 0u64 {
+        return false
+    }
+    let fp = vtbl_slot(p_ctrl2, 15u64)
+    CoreAudioVtbl.sctrl2_is_system(fp, p_ctrl2) == S_OK
+}
+
+pub fn svol_set_vol(p_vol: u64, val: f32) -> bool needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return false
+    }
+    let clamped = clamp_scalar(val)
+    let fp = vtbl_slot(p_vol, 3u64)
+    CoreAudioVtbl.epvol_set_scalar(fp, p_vol, clamped, 0u64) >= 0i32
+}
+
+pub fn svol_get_vol(p_vol: u64) -> Option<f32> needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return .None
+    }
+    let level: f32 = 0.0f32
+    let fp = vtbl_slot(p_vol, 4u64)
+    let hr = CoreAudioVtbl.epvol_get_scalar(fp, p_vol, mut level)
+    if hr >= 0i32 { .Some(level) } else { .None }
+}
+
+pub fn svol_set_mute(p_vol: u64, mute: bool) -> bool needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return false
+    }
+    let flag = if mute { 1i32 } else { 0i32 }
+    let fp = vtbl_slot(p_vol, 5u64)
+    CoreAudioVtbl.epvol_set_mute(fp, p_vol, flag, 0u64) >= 0i32
+}
+
+pub fn svol_get_mute(p_vol: u64) -> Option<bool> needs { std.Unsafe, CoreAudioVtbl } {
+    if p_vol == 0u64 {
+        return .None
+    }
+    let m: i32 = 0i32
+    let fp = vtbl_slot(p_vol, 6u64)
+    let hr = CoreAudioVtbl.epvol_get_mute(fp, p_vol, mut m)
+    if hr >= 0i32 { .Some(m != 0i32) } else { .None }
+}
+
+// ---- IPolicyConfig (slot 13) vs IPolicyConfigVista (slot 12) ----
+
+// Uses dynamic UTF-16 conversion, selects slot 13 for IPolicyConfig and slot 12
+// for IPolicyConfigVista, and returns true only when all three Windows audio
+// roles (eConsole, eMultimedia, eCommunications) succeed.
+pub fn policy_set_default_endpoint(dev_id: str) -> bool needs { std.Unsafe, CoreAudioVtbl, OleAudio } {
+    if dev_id.is_empty() {
+        return false
+    }
+    let wid = utf8_to_utf16_z(dev_id)
+    let p_policy: u64 = 0u64
+    let slot: u64 = I_POLICY_CONFIG_SLOT_SET_DEFAULT
+    let hr = OleAudio.CoCreateInstance(
+        guid_clsid_policy_config(),
+        0u64,
+        CLSCTX_ALL,
+        guid_iid_policy_config(),
+        mut p_policy,
+    )
+    if hr < 0i32 || p_policy == 0u64 {
+        p_policy = 0u64
+        slot = I_POLICY_CONFIG_VISTA_SLOT_SET_DEFAULT
+        hr = OleAudio.CoCreateInstance(
+            guid_clsid_policy_config_vista(),
+            0u64,
+            CLSCTX_ALL,
+            guid_iid_policy_config_vista(),
+            mut p_policy,
+        )
+    }
+    if hr < 0i32 || p_policy == 0u64 {
+        return false
+    }
+    let fp = vtbl_slot(p_policy, slot)
+    let ok0 = CoreAudioVtbl.policy_set_default(fp, p_policy, wid.view_of(), E_CONSOLE) >= 0i32
+    let ok1 = CoreAudioVtbl.policy_set_default(fp, p_policy, wid.view_of(), E_MULTIMEDIA) >= 0i32
+    let ok2 = CoreAudioVtbl.policy_set_default(fp, p_policy, wid.view_of(), E_COMMUNICATIONS) >= 0i32
+    com_release(p_policy)
+    ok0 && ok1 && ok2
+}
+
+// ---- Dynamic QueryFullProcessImageNameW ----
+
+pub fn pid_get_exe_path_utf8(pid: u32) -> str needs { KernelAudio } {
+    if pid == 0u32 {
+        return ""
+    }
+    let hproc = KernelAudio.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    if hproc == 0u64 {
+        return ""
+    }
+    let cap: u64 = 512u64
+    let result: str = ""
+    while cap <= MAX_UTF16_SCAN {
+        let buf = Vec.filled<u16>(cap, 0u16)
+        let sz: u32 = cap.to_u32()
+        let ok = KernelAudio.QueryFullProcessImageNameW(hproc, 0u32, mut buf.items.slice_mut(0u64, cap), mut sz)
+        if ok != 0i32 {
+            let len = sz.to_u64()
+            if len > 0u64 && len <= cap {
+                result = utf16_to_utf8(buf.slice(0u64, len).view_of())
+            }
+            break
+        }
+        let err = KernelAudio.GetLastError()
+        if err != ERROR_INSUFFICIENT_BUFFER || cap >= MAX_UTF16_SCAN {
+            break
+        }
+        let next_cap = cap * 2u64
+        cap = if next_cap > MAX_UTF16_SCAN { MAX_UTF16_SCAN } else { next_cap }
+    }
+    let _ = KernelAudio.CloseHandle(hproc)
+    result
+}
+
+pub fn current_pid() -> u32 needs { KernelAudio } {
+    KernelAudio.GetCurrentProcessId()
+}

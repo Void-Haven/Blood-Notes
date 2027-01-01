@@ -1,0 +1,335 @@
+namespace blood_win_installer_kit
+
+// ---- Win32 / COM / Registry Constants ----
+pub const CSIDL_PROGRAMS: i32 = 0x0002
+pub const CSIDL_DESKTOPDIRECTORY: i32 = 0x0010
+pub const CSIDL_LOCAL_APPDATA: i32 = 0x001C
+
+pub const TH32CS_SNAPPROCESS: u32 = 0x00000002
+pub const SYNCHRONIZE: u32 = 0x00100000
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000
+pub const PROCESS_TERMINATE: u32 = 0x0001
+pub const CREATE_NO_WINDOW: u32 = 0x08000000
+pub const INFINITE: u32 = 0xFFFFFFFF
+
+pub const HKEY_CURRENT_USER_U64: u64 = 0xFFFFFFFF80000001u64
+pub const REG_OPTION_NON_VOLATILE: u32 = 0
+pub const REG_SZ: u32 = 1u32
+pub const REG_DWORD: u32 = 4u32
+pub const KEY_WRITE: u32 = 0x20006u32
+pub const ERROR_SUCCESS: i32 = 0
+pub const ERROR_FILE_NOT_FOUND: i32 = 2
+
+pub const WM_CLOSE: u32 = 0x0010
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002
+pub const WAIT_OBJECT_0: u32 = 0x00000000
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const RT_RCDATA: u64 = 10u64
+pub const SW_SHOWNORMAL: i32 = 1
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1
+pub const S_OK: i32 = 0
+pub const S_FALSE: i32 = 1
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850
+
+// ---- Win32 / COM C-ABI Structs ----
+@repr(C) @derive(Copy)
+pub struct GUID {
+    pub Data1: u32
+    pub Data2: u16
+    pub Data3: u16
+    pub Data4: [u8; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct FILETIME {
+    pub dwLowDateTime: u32
+    pub dwHighDateTime: u32
+}
+
+@repr(C)
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32
+    pub cntUsage: u32
+    pub th32ProcessID: u32
+    pub th32DefaultHeapID: u64
+    pub th32ModuleID: u32
+    pub cntThreads: u32
+    pub th32ParentProcessID: u32
+    pub pcPriClassBase: i32
+    pub dwFlags: u32
+    pub szExeFile: [u16; 260]
+}
+
+@repr(C)
+pub struct WIN32_FIND_DATAW {
+    pub dwFileAttributes: u32
+    pub ftCreationTime: FILETIME
+    pub ftLastAccessTime: FILETIME
+    pub ftLastWriteTime: FILETIME
+    pub nFileSizeHigh: u32
+    pub nFileSizeLow: u32
+    pub dwReserved0: u32
+    pub dwReserved1: u32
+    pub cFileName: [u16; 260]
+    pub cAlternateFileName: [u16; 14]
+}
+
+@repr(C)
+pub struct STARTUPINFOW {
+    pub cb: u32
+    pub lpReserved: u64
+    pub lpDesktop: u64
+    pub lpTitle: u64
+    pub dwX: u32
+    pub dwY: u32
+    pub dwXSize: u32
+    pub dwYSize: u32
+    pub dwXCountChars: u32
+    pub dwYCountChars: u32
+    pub dwFillAttribute: u32
+    pub dwFlags: u32
+    pub wShowWindow: u16
+    pub cbReserved2: u16
+    pub lpReserved2: u64
+    pub hStdInput: u64
+    pub hStdOutput: u64
+    pub hStdError: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PROCESS_INFORMATION {
+    pub hProcess: u64
+    pub hThread: u64
+    pub dwProcessId: u32
+    pub dwThreadId: u32
+}
+
+// ---- Win32 / COM Extern Service ----
+pub extern service WinInstallerApi {
+    // Resource loading
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW";
+    fn FindResourceW(hmod: u64, name: u64, typ: u64) -> u64 = "FindResourceW";
+    fn LoadResource(hmod: u64, hres: u64) -> u64 = "LoadResource";
+    fn LockResource(hglob: u64) -> u64 = "LockResource";
+    fn SizeofResource(hmod: u64, hres: u64) -> u32 = "SizeofResource";
+
+    // Handles / Timing
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn Sleep(ms: u32) = "Sleep";
+
+    // Process / Self-Delete / Window Close
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn Process32FirstW(snap: u64, mut pe: PROCESSENTRY32W) -> i32 = "Process32FirstW";
+    fn Process32NextW(snap: u64, mut pe: PROCESSENTRY32W) -> i32 = "Process32NextW";
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn QueryFullProcessImageNameW(proc: u64, flags: u32, @ptr mut out: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn TerminateProcess(proc: u64, code: u32) -> i32 = "TerminateProcess";
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn GetModuleFileNameW(hmod: u64, @ptr mut out: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn GetTempPathW(cap: u32, @ptr mut out: [u16]) -> u32 = "GetTempPathW";
+    fn CopyFileW(@ptr src: [u16], @ptr dst: [u16], fail_exists: i32) -> i32 = "CopyFileW";
+    fn CreateProcessW(app: u64, @ptr mut cmdline: [u16], proc_attr: u64, thread_attr: u64, inherit: i32, flags: u32, env: u64, cwd: u64, si: STARTUPINFOW, mut pi: PROCESS_INFORMATION) -> i32 = "CreateProcessW";
+    fn DeleteFileW(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn RemoveDirectoryW(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn FindFirstFileW(@ptr pattern: [u16], mut data: WIN32_FIND_DATAW) -> u64 = "FindFirstFileW";
+    fn FindNextFileW(hfind: u64, mut data: WIN32_FIND_DATAW) -> i32 = "FindNextFileW";
+    fn FindClose(hfind: u64) -> i32 = "FindClose";
+    fn EnumWindows(cb: u64, lparam: i64) -> i32 = "EnumWindows";
+    fn GetWindowThreadProcessId(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn SendMessageTimeoutW(hwnd: u64, msg: u32, wp: u64, lp: i64, flags: u32, timeout: u32, mut res: u64) -> i64 = "SendMessageTimeoutW";
+
+    // Registry / Shell / COM
+    fn RegCreateKeyExW(hkey: u64, @ptr subkey: [u16], res: u32, cls: u64, opts: u32, sam: u32, sec: u64, mut out_key: u64, disp: u64) -> i32 = "RegCreateKeyExW";
+    fn RegSetValueExW(hkey: u64, @ptr name: [u16], res: u32, typ: u32, @ptr data: [u8], cb: u32) -> i32 = "RegSetValueExW";
+    fn RegDeleteValueW(hkey: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW";
+    fn RegDeleteTreeW(hkey: u64, @ptr subkey: [u16]) -> i32 = "RegDeleteTreeW";
+    fn RegCloseKey(hkey: u64) -> i32 = "RegCloseKey";
+    fn SHGetFolderPathW(hwnd: u64, csidl: i32, tok: u64, flags: u32, @ptr mut out: [u16]) -> i32 = "SHGetFolderPathW";
+    fn ShellExecuteW(hwnd: u64, @ptr op: [u16], @ptr file: [u16], @ptr params: [u16], @ptr dir: [u16], show: i32) -> u64 = "ShellExecuteW";
+    fn CoInitializeEx(res: u64, coinit: u32) -> i32 = "CoInitializeEx";
+    fn CoCreateInstance(clsid: GUID, outer: u64, clsctx: u32, iid: GUID, mut ppv: u64) -> i32 = "CoCreateInstance";
+    fn CoUninitialize() = "CoUninitialize";
+
+    // COM vtable indirect calls (requires "@indirect" in package.blood ffi.symbols)
+    @indirect fn com_query_interface(fp: u64, this_ptr: u64, iid: GUID, mut ppv: u64) -> i32;
+    @indirect fn com_release(fp: u64, this_ptr: u64) -> u32;
+    @indirect fn com_set_str_w(fp: u64, this_ptr: u64, @ptr s: [u16]) -> i32;
+    @indirect fn com_set_icon_location_w(fp: u64, this_ptr: u64, @ptr path: [u16], idx: i32) -> i32;
+    @indirect fn com_persist_save(fp: u64, this_ptr: u64, @ptr path: [u16], remember: i32) -> i32;
+
+    // Self-symbol callback address for EnumWindows (zero C shim)
+    @c_symbol("bwik_enum_close_wnd")
+    fn enum_close_sym() -> std.ffi.CFn<fn(u64, i64) -> i32>;
+}
+
+// ---- Lifetime Anchor & Raw Memory Helpers ----
+pub fn keep<T>(_v: T) {}
+
+pub fn read_u8_raw(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+pub fn read_u64_raw(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(addr))
+}
+
+pub fn vtbl_entry(obj_ptr: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = read_u64_raw(obj_ptr)
+    read_u64_raw(vtbl + slot * 8u64)
+}
+
+// ---- UTF-16LE & Little-Endian Helpers ----
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFF {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf16_slice_to_str(buf: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < buf.len() {
+        let u = buf[i].to_u64()
+        if u == 0 { break }
+        let cp: u64 = if u >= 0xD800 && u <= 0xDBFF && i + 1 < buf.len() {
+            let lo = buf[i + 1].to_u64()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 1
+                0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+            } else {
+                0xFFFD
+            }
+        } else {
+            u
+        }
+        if cp <= 0x7F {
+            b.push_byte(cp.to_u8())
+        } else if cp <= 0x7FF {
+            b.push_byte((0xC0 | (cp >> 6)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp <= 0xFFFF {
+            b.push_byte((0xE0 | (cp >> 12)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            b.push_byte((0xF0 | (cp >> 18)).to_u8())
+            b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+        i += 1
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn utf16_vec_to_le_bytes(v: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() * 2)
+    for i in 0..v.len() {
+        let u = v[i]
+        out.push((u & 0xFFu16).to_u8())
+        out.push(((u >> 8) & 0xFFu16).to_u8())
+    }
+    out
+}
+
+pub fn u32_le_bytes(v: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4)
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+    out
+}
+
+// ---- Shell Folder & RCDATA Helpers ----
+pub fn lock_payload_rc(res_id: u32) -> Option<(u64, u32)> needs { WinInstallerApi } {
+    let hmod = WinInstallerApi.GetModuleHandleW(0u64)
+    let hres = WinInstallerApi.FindResourceW(hmod, res_id.to_u64(), RT_RCDATA)
+    if hres == 0u64 { return .None }
+    let hmem = WinInstallerApi.LoadResource(hmod, hres)
+    if hmem == 0u64 { return .None }
+    let size = WinInstallerApi.SizeofResource(hmod, hres)
+    if size == 0u32 { return .None }
+    let ptr = WinInstallerApi.LockResource(hmem)
+    if ptr == 0u64 { return .None }
+    .Some((ptr, size))
+}
+
+pub fn get_shell_folder_w(csidl: i32) -> Option<str> needs { WinInstallerApi } {
+    let buf = Vec.filled<u16>(32768, 0u16)
+    let hr = WinInstallerApi.SHGetFolderPathW(
+        0u64,
+        csidl,
+        0u64,
+        0u32,
+        mut buf.items.slice_mut(0, 32768),
+    )
+    if hr == S_OK {
+        let s = utf16_slice_to_str(buf.view_of())
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn get_local_appdata_dir() -> Option<str> needs { WinInstallerApi } {
+    get_shell_folder_w(CSIDL_LOCAL_APPDATA)
+}
+
+pub fn get_desktop_dir() -> Option<str> needs { WinInstallerApi } {
+    get_shell_folder_w(CSIDL_DESKTOPDIRECTORY)
+}
+
+pub fn get_start_menu_programs_dir() -> Option<str> needs { WinInstallerApi } {
+    get_shell_folder_w(CSIDL_PROGRAMS)
+}
+
+pub fn get_self_exe_path_w() -> str needs { WinInstallerApi } {
+    let buf = Vec.filled<u16>(32768, 0u16)
+    let n = WinInstallerApi.GetModuleFileNameW(
+        0u64,
+        mut buf.items.slice_mut(0, 32768),
+        32768u32,
+    )
+    if n == 0u32 {
+        return ""
+    }
+    utf16_slice_to_str(buf.view_of())
+}
+
+pub fn get_temp_dir_w() -> str needs { WinInstallerApi } {
+    let buf = Vec.filled<u16>(32768, 0u16)
+    let n = WinInstallerApi.GetTempPathW(32768u32, mut buf.items.slice_mut(0, 32768))
+    if n == 0u32 {
+        return ""
+    }
+    utf16_slice_to_str(buf.view_of())
+}
+
+pub fn delete_file_w(path: str) -> bool needs { WinInstallerApi } {
+    let path_w = utf8_to_utf16_vec(path)
+    defer keep(path_w)
+    WinInstallerApi.DeleteFileW(path_w.view_of()) != 0i32
+}
+
+pub fn remove_dir_w(path: str) -> bool needs { WinInstallerApi } {
+    let path_w = utf8_to_utf16_vec(path)
+    defer keep(path_w)
+    WinInstallerApi.RemoveDirectoryW(path_w.view_of()) != 0i32
+}

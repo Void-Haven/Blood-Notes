@@ -1,0 +1,237 @@
+namespace blood_win_sapi
+
+// ============================================================================
+// Unit & SILENT Live COM Tests for blood_win_sapi
+//
+// CRITICAL INVARIANT: No test ever emits audible speech out of speakers.
+// Live COM tests silence volume to 0 and only issue empty/purge operations.
+// ============================================================================
+
+test "guid_clsid_and_iid_bytes" {
+    let clsid = clsid_sp_voice()
+    assert(clsid.data1 == 0x96749377u32)
+    assert(clsid.data2 == 0x3391u16)
+    assert(clsid.data3 == 0x11D2u16)
+    assert(clsid.data4[0] == 0x9Eu8)
+    assert(clsid.data4[1] == 0xE3u8)
+    assert(clsid.data4[2] == 0x00u8)
+    assert(clsid.data4[3] == 0xC0u8)
+    assert(clsid.data4[4] == 0x4Fu8)
+    assert(clsid.data4[5] == 0x79u8)
+    assert(clsid.data4[6] == 0x73u8)
+    assert(clsid.data4[7] == 0x96u8)
+
+    let iid = iid_isp_voice()
+    assert(iid.data1 == 0x6C44DF74u32)
+    assert(iid.data2 == 0x72B9u16)
+    assert(iid.data3 == 0x4992u16)
+    assert(iid.data4[0] == 0xA1u8)
+    assert(iid.data4[1] == 0xECu8)
+    assert(iid.data4[2] == 0xEFu8)
+    assert(iid.data4[3] == 0x99u8)
+    assert(iid.data4[4] == 0x6Eu8)
+    assert(iid.data4[5] == 0x04u8)
+    assert(iid.data4[6] == 0x22u8)
+    assert(iid.data4[7] == 0xD4u8)
+
+    assert(guid_eq(clsid, clsid_sp_voice()))
+    assert(guid_eq(iid, iid_isp_voice()))
+    assert(!guid_eq(clsid, iid))
+}
+
+test "spf_flag_bitmasks" {
+    assert(SPF_DEFAULT == 0u32)
+    assert(SPF_PARSE_AUTODETECT == 0u32)
+    assert(SPF_ASYNC == (1u32 << 0u32))
+    assert(SPF_PURGEBEFORESPEAK == (1u32 << 1u32))
+    assert(SPF_IS_FILENAME == (1u32 << 2u32))
+    assert(SPF_IS_XML == (1u32 << 3u32))
+    assert(SPF_IS_NOT_XML == (1u32 << 4u32))
+    assert(SPF_PERSIST_XML == (1u32 << 5u32))
+    assert(SPF_NLP_SPEAK_PUNC == (1u32 << 6u32))
+    assert(SPF_PARSE_SAPI == (1u32 << 7u32))
+    assert(SPF_PARSE_SSML == (1u32 << 8u32))
+
+    assert(SPF_NLP_MASK == SPF_NLP_SPEAK_PUNC)
+    assert(SPF_PARSE_MASK == (SPF_PARSE_SAPI | SPF_PARSE_SSML))
+
+    let combined = SPF_ASYNC | SPF_PURGEBEFORESPEAK | SPF_IS_FILENAME | SPF_IS_XML | SPF_IS_NOT_XML | SPF_PERSIST_XML | SPF_NLP_MASK | SPF_PARSE_MASK
+    assert(combined == SPF_VOICE_MASK)
+    assert((SPF_VOICE_MASK & SPF_UNUSED_FLAGS) == 0u32)
+    assert((SPF_VOICE_MASK | SPF_UNUSED_FLAGS) == 0xFFFFFFFFu32)
+}
+
+test "utf8_to_utf16_z_ascii_and_empty" {
+    let empty = utf8_to_utf16_z("")
+    assert(empty.len() == 1u64)
+    assert(empty[0] == 0u16)
+
+    let hi = utf8_to_utf16_z("Hi!")
+    assert(hi.len() == 4u64)
+    assert(hi[0] == 0x0048u16)
+    assert(hi[1] == 0x0069u16)
+    assert(hi[2] == 0x0021u16)
+    assert(hi[3] == 0u16)
+}
+
+test "utf8_to_utf16_z_bmp_and_surrogate_pairs" {
+    // BMP: 'é' (U+00E9), '€' (U+20AC), 'あ' (U+3042)
+    let bmp = utf8_to_utf16_z("é€あ")
+    assert(bmp.len() == 4u64)
+    assert(bmp[0] == 0x00E9u16)
+    assert(bmp[1] == 0x20ACu16)
+    assert(bmp[2] == 0x3042u16)
+    assert(bmp[3] == 0u16)
+
+    // Supplementary: '😀' (U+1F600 -> 0xD83D, 0xDE00) and '𝄞' (U+1D11E -> 0xD834, 0xDD1E)
+    let supp = utf8_to_utf16_z("😀𝄞")
+    assert(supp.len() == 5u64)
+    assert(supp[0] == 0xD83Du16)
+    assert(supp[1] == 0xDE00u16)
+    assert(supp[2] == 0xD834u16)
+    assert(supp[3] == 0xDD1Eu16)
+    assert(supp[4] == 0u16)
+}
+
+test "utf8_to_utf16_z_embedded_nul_safety" {
+    let raw: Vec<u8> = [0x41u8, 0x00u8, 0x42u8, 0x00u8, 0x43u8]
+    let s_res = try std.text.from_utf8(raw)
+    assert(s_res is .Ok(_))
+    let .Ok(s) = s_res else {
+        return
+    }
+    assert(s.len() == 5u64)
+
+    let wide = utf8_to_utf16_z(s)
+    // Embedded NULs stripped; only single trailing NUL remains
+    assert(wide.len() == 4u64)
+    assert(wide[0] == 0x0041u16)
+    assert(wide[1] == 0x0042u16)
+    assert(wide[2] == 0x0043u16)
+    assert(wide[3] == 0u16)
+}
+
+test "rate_and_volume_clamping" {
+    assert(clamp_rate(-100i32) == -10i32)
+    assert(clamp_rate(-11i32) == -10i32)
+    assert(clamp_rate(-10i32) == -10i32)
+    assert(clamp_rate(0i32) == 0i32)
+    assert(clamp_rate(10i32) == 10i32)
+    assert(clamp_rate(11i32) == 10i32)
+    assert(clamp_rate(999i32) == 10i32)
+
+    assert(clamp_volume(0u16) == 0u16)
+    assert(clamp_volume(50u16) == 50u16)
+    assert(clamp_volume(100u16) == 100u16)
+    assert(clamp_volume(101u16) == 100u16)
+    assert(clamp_volume(65535u16) == 100u16)
+}
+
+test "coinit_hresult_classification" {
+    assert(coinit_needs_uninit(S_OK) is .Some(true))
+    assert(coinit_needs_uninit(S_FALSE) is .Some(true))
+    assert(coinit_needs_uninit(RPC_E_CHANGED_MODE) is .Some(false))
+    assert(coinit_needs_uninit(-2147024882i32) is .None)
+    assert(coinit_needs_uninit(-1i32) is .None)
+}
+
+test "closed_handle_operations_fail_cleanly" {
+    provide { std.Unsafe } {
+        provide { SapiOle32, SapiComVtbl } {
+            let v = SpVoice.closed()
+            assert(!v.is_open())
+            assert(v.raw_ptr() == 0u64)
+
+            let r1 = try v.speak("", SPF_ASYNC)
+            assert(r1 is .Err(.Closed))
+
+            let r2 = try v.stop()
+            assert(r2 is .Err(.Closed))
+
+            let r3 = try v.set_rate(0i32)
+            assert(r3 is .Err(.Closed))
+
+            let r4 = try v.get_rate()
+            assert(r4 is .Err(.Closed))
+
+            let r5 = try v.set_volume(0u16)
+            assert(r5 is .Err(.Closed))
+
+            let r6 = try v.get_volume()
+            assert(r6 is .Err(.Closed))
+
+            let r7 = try v.wait_until_done(10u32)
+            assert(r7 is .Err(.Closed))
+
+            // Idempotent close on already-closed handle
+            v.close()
+            assert(!v.is_open())
+        }
+    }
+}
+
+test "live_com_silent_lifecycle" {
+    provide { std.Unsafe } {
+        provide { SapiOle32, SapiComVtbl } {
+            // 1. One-shot probe succeeds
+            assert(probe())
+
+            // 2. Create live ISpVoice
+            let v_res = try SpVoice.create()
+            assert(v_res is .Ok(_))
+            let .Ok(v) = v_res else {
+                return
+            }
+            assert(v.is_open())
+            assert(v.raw_ptr() != 0u64)
+
+            // 3. Silence volume to 0 and verify clamping + roundtrip
+            let vol_ok = try v.set_volume(0u16)
+            assert(vol_ok is .Ok(_))
+            let vol_read = try v.get_volume()
+            assert(vol_read is .Ok(0u16))
+
+            // 4. Rate clamping + roundtrip
+            let r_set1 = try v.set_rate(3i32)
+            assert(r_set1 is .Ok(_))
+            let r_get1 = try v.get_rate()
+            assert(r_get1 is .Ok(3i32))
+
+            let r_set_hi = try v.set_rate(99i32)
+            assert(r_set_hi is .Ok(_))
+            let r_get_hi = try v.get_rate()
+            assert(r_get_hi is .Ok(10i32))
+
+            let r_set_lo = try v.set_rate(-99i32)
+            assert(r_set_lo is .Ok(_))
+            let r_get_lo = try v.get_rate()
+            assert(r_get_lo is .Ok(-10i32))
+
+            let r_reset = try v.set_rate(0i32)
+            assert(r_reset is .Ok(_))
+
+            // 5. Silent stop + silent empty-string purge + wait_until_done
+            let stop_res = try v.stop()
+            assert(stop_res is .Ok(_))
+
+            let empty_spk = try v.speak("", SPF_ASYNC | SPF_PURGEBEFORESPEAK)
+            assert(empty_spk is .Ok(_))
+
+            let wait_res = try v.wait_until_done(500u32)
+            assert(wait_res is .Ok(true))
+
+            // 6. Pause + Resume roundtrip (silent, nothing queued)
+            let p_res = try v.pause()
+            assert(p_res is .Ok(_))
+            let res_res = try v.resume()
+            assert(res_res is .Ok(_))
+
+            // 7. Clean Release() + idempotent double close()
+            v.close()
+            assert(!v.is_open())
+            assert(v.raw_ptr() == 0u64)
+            v.close()
+            assert(!v.is_open())
+        }
+    }
+}

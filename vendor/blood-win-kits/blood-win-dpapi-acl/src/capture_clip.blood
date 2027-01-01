@@ -1,0 +1,210 @@
+namespace blood_win_dpapi_acl
+
+// ---- Window Capture Exclusion (SetWindowDisplayAffinity) ----
+pub fn set_window_display_affinity(hwnd: u64, affinity: u32) -> bool needs { DpapiWin } {
+    if hwnd == 0u64 {
+        return false
+    }
+    DpapiWin.SetWindowDisplayAffinity(hwnd, affinity) != 0i32
+}
+
+pub fn exclude_window_from_capture(hwnd: u64) -> bool needs { DpapiWin } {
+    set_window_display_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+}
+
+pub fn restore_window_capture(hwnd: u64) -> bool needs { DpapiWin } {
+    set_window_display_affinity(hwnd, WDA_NONE)
+}
+
+// ---- Clipboard Open Retry ----
+priv fn open_clipboard_retry(owner: u64) -> bool needs { DpapiWin } {
+    let attempt: i32 = 0i32
+    while attempt < 10i32 {
+        if DpapiWin.OpenClipboard(owner) != 0i32 {
+            return true
+        }
+        DpapiWin.Sleep(10u32)
+        attempt += 1i32
+    }
+    false
+}
+
+// ---- Password-Manager Clipboard Exclusion Formats ----
+pub fn register_exclusion_formats() -> (u32, u32, u32) needs { DpapiWin } {
+    let w_ex = utf8_to_utf16_vec("ExcludeClipboardContentFromMonitorProcessing")
+    let w_can = utf8_to_utf16_vec("CanIncludeInClipboardHistory")
+    let w_ign = utf8_to_utf16_vec("Clipboard Viewer Ignore")
+    let fmt_ex = DpapiWin.RegisterClipboardFormatW(w_ex.view_of())
+    let fmt_can = DpapiWin.RegisterClipboardFormatW(w_can.view_of())
+    let fmt_ign = DpapiWin.RegisterClipboardFormatW(w_ign.view_of())
+    keep_u16(w_ex)
+    keep_u16(w_can)
+    keep_u16(w_ign)
+    (fmt_ex, fmt_can, fmt_ign)
+}
+
+pub fn should_exclude_clipboard(
+    has_exclude_monitor: bool,
+    has_can_include: bool,
+    can_include_val: u32,
+    has_viewer_ignore: bool
+) -> bool {
+    has_exclude_monitor || has_viewer_ignore || (has_can_include && can_include_val == 0u32)
+}
+
+pub fn is_clipboard_excluded(
+    owner: u64,
+    fmt_exclude_monitor: u32,
+    fmt_can_include: u32,
+    fmt_viewer_ignore: u32
+) -> bool needs { DpapiWin, std.Unsafe } {
+    if fmt_exclude_monitor != 0u32 && DpapiWin.IsClipboardFormatAvailable(fmt_exclude_monitor) != 0i32 {
+        return true
+    }
+    if fmt_viewer_ignore != 0u32 && DpapiWin.IsClipboardFormatAvailable(fmt_viewer_ignore) != 0i32 {
+        return true
+    }
+    if fmt_can_include != 0u32 && DpapiWin.IsClipboardFormatAvailable(fmt_can_include) != 0i32 {
+        if !open_clipboard_retry(owner) {
+            return false
+        }
+        let hdata = DpapiWin.GetClipboardData(fmt_can_include)
+        let excluded = false
+        if hdata != 0u64 {
+            let sz = DpapiWin.GlobalSize(hdata)
+            if sz >= 4u64 {
+                let ptr = DpapiWin.GlobalLock(hdata)
+                if ptr != 0u64 {
+                    let val = read_u32_raw(ptr)
+                    let _ = DpapiWin.GlobalUnlock(hdata)
+                    excluded = should_exclude_clipboard(false, true, val, false)
+                }
+            }
+        }
+        let _ = DpapiWin.CloseClipboard()
+        return excluded
+    }
+    false
+}
+
+// ---- CF_UNICODETEXT Clipboard Helpers ----
+pub fn read_clipboard_text(owner: u64) -> Option<str> needs { DpapiWin, std.Unsafe } {
+    if DpapiWin.IsClipboardFormatAvailable(CF_UNICODETEXT) == 0i32 {
+        return .None
+    }
+    if !open_clipboard_retry(owner) {
+        return .None
+    }
+    let hdata = DpapiWin.GetClipboardData(CF_UNICODETEXT)
+    let result: Option<str> = .None
+    if hdata != 0u64 {
+        let ptr = DpapiWin.GlobalLock(hdata)
+        if ptr != 0u64 {
+            let txt = wstr_ptr_to_str(ptr)
+            let _ = DpapiWin.GlobalUnlock(hdata)
+            if !txt.is_empty() {
+                result = .Some(txt)
+            }
+        }
+    }
+    let _ = DpapiWin.CloseClipboard()
+    result
+}
+
+priv fn alloc_global_u32(val: u32) -> u64 needs { DpapiWin, std.Unsafe } {
+    let hmem = DpapiWin.GlobalAlloc(GMEM_MOVEABLE, 4u64)
+    if hmem == 0u64 {
+        return 0u64
+    }
+    let dst = DpapiWin.GlobalLock(hmem)
+    if dst == 0u64 {
+        let _ = DpapiWin.GlobalFree(hmem)
+        return 0u64
+    }
+    write_u32_raw(dst, val)
+    let _ = DpapiWin.GlobalUnlock(hmem)
+    hmem
+}
+
+priv fn write_clipboard_text_inner(owner: u64, text: str, sensitive: bool) -> Option<u32> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    if text.is_empty() {
+        return .None
+    }
+    let wvec = utf8_to_utf16_vec(text)
+    let wlen = wvec.len()
+    if wlen == 0u64 {
+        return .None
+    }
+    let byte_count = wlen * 2u64
+    let hmem = DpapiWin.GlobalAlloc(GMEM_MOVEABLE, byte_count)
+    if hmem == 0u64 {
+        secure_zero_u16_slice(mut wvec.items.slice_mut(0u64, wlen))
+        return .None
+    }
+    let dst = DpapiWin.GlobalLock(hmem)
+    if dst == 0u64 {
+        let _ = DpapiWin.GlobalFree(hmem)
+        secure_zero_u16_slice(mut wvec.items.slice_mut(0u64, wlen))
+        return .None
+    }
+    for i in 0u64..wlen {
+        write_u16_raw(dst + i * 2u64, wvec[i])
+    }
+    let _ = DpapiWin.GlobalUnlock(hmem)
+    secure_zero_u16_slice(mut wvec.items.slice_mut(0u64, wlen))
+
+    let (fmt_ex, fmt_can, _fmt_ign) = if sensitive {
+        register_exclusion_formats()
+    } else {
+        (0u32, 0u32, 0u32)
+    }
+
+    if !open_clipboard_retry(owner) {
+        let _ = DpapiWin.GlobalFree(hmem)
+        return .None
+    }
+    if DpapiWin.EmptyClipboard() == 0i32 {
+        let _ = DpapiWin.CloseClipboard()
+        let _ = DpapiWin.GlobalFree(hmem)
+        return .None
+    }
+    if DpapiWin.SetClipboardData(CF_UNICODETEXT, hmem) == 0u64 {
+        let _ = DpapiWin.CloseClipboard()
+        let _ = DpapiWin.GlobalFree(hmem)
+        return .None
+    }
+    if sensitive {
+        if fmt_ex != 0u32 {
+            let hex = alloc_global_u32(1u32)
+            if hex != 0u64 && DpapiWin.SetClipboardData(fmt_ex, hex) == 0u64 {
+                let _ = DpapiWin.GlobalFree(hex)
+            }
+        }
+        if fmt_can != 0u32 {
+            let hcan = alloc_global_u32(0u32)
+            if hcan != 0u64 && DpapiWin.SetClipboardData(fmt_can, hcan) == 0u64 {
+                let _ = DpapiWin.GlobalFree(hcan)
+            }
+        }
+    }
+    let seq = DpapiWin.GetClipboardSequenceNumber()
+    let _ = DpapiWin.CloseClipboard()
+    .Some(seq)
+}
+
+pub fn write_clipboard_text(owner: u64, text: str) -> Option<u32> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    write_clipboard_text_inner(owner, text, false)
+}
+
+pub fn write_sensitive_clipboard_text(owner: u64, text: str) -> Option<u32> needs { DpapiWin, DpapiCMem, std.Unsafe } {
+    write_clipboard_text_inner(owner, text, true)
+}
+
+pub fn clear_clipboard(owner: u64) -> bool needs { DpapiWin } {
+    if !open_clipboard_retry(owner) {
+        return false
+    }
+    let ok = DpapiWin.EmptyClipboard() != 0i32
+    let _ = DpapiWin.CloseClipboard()
+    ok
+}
