@@ -1,0 +1,595 @@
+namespace blood_task_mgr.win32_proc
+
+// ============================================================================
+// win32_proc.blood — Win32 process/system telemetry + optional PDH & NVML
+// ============================================================================
+// Pure Blood 0.0.26 Win64 single-EXE module.
+// Gracefully falls back when PDH counters or NVML drivers are unavailable.
+
+// ---- Win32 / PDH Constants ----
+priv const TH32CS_SNAPPROCESS: u32                = 0x00000002u32
+priv const INVALID_HANDLE_VALUE: u64              = 0xFFFFFFFFFFFFFFFFu64
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+
+priv const SYSTEM_INFO_SIZE: u64                  = 48u64
+priv const MEMORYSTATUSEX_SIZE: u32               = 64u32
+priv const PROCESS_MEMORY_COUNTERS_EX_SIZE: u32   = 80u32
+priv const PROCESSENTRY32W_SIZE: u32              = 568u32
+priv const IMAGE_PATH_BUF_CAP: u64                = 1024u64
+
+priv const PDH_FMT_DOUBLE: u32                    = 0x00000200u32
+priv const PDH_CSTATUS_VALID_DATA: u32            = 0x00000000u32
+priv const PDH_CSTATUS_NEW_DATA: u32              = 0x00000001u32
+priv const PDH_ERROR_SUCCESS: i32                 = 0i32
+
+// ---- FFI Services ----
+pub extern service TaskMgrWin32 {
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn GetTickCount64() -> u64 = "GetTickCount64";
+    fn GetSystemInfo(@ptr mut buf: [u8]) = "GetSystemInfo";
+    fn GlobalMemoryStatusEx(@ptr mut buf: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn Process32FirstW(snap: u64, mut pe: PROCESSENTRY32W) -> i32 = "Process32FirstW";
+    fn Process32NextW(snap: u64, mut pe: PROCESSENTRY32W) -> i32 = "Process32NextW";
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn GetProcessTimes(
+        h: u64,
+        @ptr mut creation: [u8],
+        @ptr mut exit_t: [u8],
+        @ptr mut kernel: [u8],
+        @ptr mut user: [u8],
+    ) -> i32 = "GetProcessTimes";
+    fn K32GetProcessMemoryInfo(h: u64, @ptr mut buf: [u8], cb: u32) -> i32 = "K32GetProcessMemoryInfo";
+    fn GetProcessHandleCount(h: u64, @ptr mut out_count: [u8]) -> i32 = "GetProcessHandleCount";
+    fn QueryFullProcessImageNameW(
+        h: u64,
+        flags: u32,
+        @ptr mut exe_name: [u16],
+        mut size: u32,
+    ) -> i32 = "QueryFullProcessImageNameW";
+}
+
+pub extern service TaskMgrPdh {
+    fn PdhOpenQueryW(data_source: u64, user_data: u64, @ptr mut ph_query: [u8]) -> i32 = "PdhOpenQueryW";
+    fn PdhAddEnglishCounterW(
+        h_query: u64,
+        @ptr counter_path: [u16],
+        user_data: u64,
+        @ptr mut ph_counter: [u8],
+    ) -> i32 = "PdhAddEnglishCounterW";
+    fn PdhCollectQueryData(h_query: u64) -> i32 = "PdhCollectQueryData";
+    fn PdhGetFormattedCounterValue(
+        h_counter: u64,
+        dw_format: u32,
+        lpdw_type: u64,
+        mut p_value: PDH_FMT_COUNTERVALUE_DOUBLE,
+    ) -> i32 = "PdhGetFormattedCounterValue";
+    fn PdhCloseQuery(h_query: u64) -> i32 = "PdhCloseQuery";
+}
+
+// ---- Win64 C-ABI Structs ----
+@repr(C)
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32
+    pub cntUsage: u32
+    pub th32ProcessID: u32
+    pub th32DefaultHeapID: u64
+    pub th32ModuleID: u32
+    pub cntThreads: u32
+    pub th32ParentProcessID: u32
+    pub pcPriClassBase: i32
+    pub dwFlags: u32
+    pub szExeFile: [u16; 260]
+}
+
+@repr(C)
+pub struct PDH_FMT_COUNTERVALUE_DOUBLE {
+    pub CStatus: u32
+    pub pad: u32
+    pub doubleValue: f64
+}
+
+// ---- Public Telemetry Cache Types ----
+@derive(Copy)
+pub struct ProcTimeKey {
+    pub pid: u32
+    pub kernel_time: u64
+    pub user_time: u64
+}
+
+pub struct ProcSampleCache {
+    pub prev_times: Vec<ProcTimeKey>
+    pub prev_tick_100ns: u64
+    pub pdh_query: u64
+    pub pdh_cpu_counter: u64
+    pub pdh_ready: bool
+}
+
+// ---- Private Byte / UTF-16 Helpers ----
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn write_u32_le(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((val >> 8) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((val >> 16) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((val >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    let sub = cp - 0x10000u32
+                    out.push((0xD800u32 + (sub >> 10)).to_u16())
+                    out.push((0xDC00u32 + (sub & 0x3FFu32)).to_u16())
+                } else {
+                    out.push(0xFFFDu16)
+                }
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn utf16_slice_to_str(buf: [u16]) -> str {
+    let n = buf.len()
+    let end: u64 = 0u64
+    while end < n && buf[end] != 0u16 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let out = Vec.with_capacity<u8>(end)
+    let i: u64 = 0u64
+    while i < end {
+        let u = buf[i].to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < end {
+            let u2 = buf[i + 1u64].to_u32()
+            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + (((u - 0xD800u32) << 10) | (u2 - 0xDC00u32))
+                push_utf8_cp(mut out, cp)
+                i += 2u64
+            } else {
+                push_utf8_cp(mut out, 0xFFFDu32)
+                i += 1u64
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+            i += 1u64
+        } else {
+            push_utf8_cp(mut out, u)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+priv fn find_prev_times(prev: [ProcTimeKey], pid: u32) -> (bool, u64, u64) {
+    for i in 0..prev.len() {
+        if prev[i].pid == pid {
+            return (true, prev[i].kernel_time, prev[i].user_time)
+        }
+    }
+    (false, 0u64, 0u64)
+}
+
+priv fn get_logical_cpu_count() -> u32 needs { TaskMgrWin32 } {
+    let buf = Vec.filled<u8>(SYSTEM_INFO_SIZE, 0u8)
+    TaskMgrWin32.GetSystemInfo(mut buf.items.slice_mut(0u64, SYSTEM_INFO_SIZE))
+    let cores = read_u32_le(buf.view_of(), 32u64)
+    if cores == 0u32 { 1u32 } else { cores }
+}
+
+priv fn query_image_path_w(h: u64) -> str needs { TaskMgrWin32 } {
+    let buf = Vec.filled<u16>(IMAGE_PATH_BUF_CAP, 0u16)
+    let sz: u32 = IMAGE_PATH_BUF_CAP.to_u32()
+    let ok = TaskMgrWin32.QueryFullProcessImageNameW(
+        h,
+        0u32,
+        mut buf.items.slice_mut(0u64, IMAGE_PATH_BUF_CAP),
+        mut sz,
+    )
+    if ok == 0i32 || sz == 0u32 {
+        return ""
+    }
+    let lim = if sz.to_u64() < IMAGE_PATH_BUF_CAP { sz.to_u64() } else { IMAGE_PATH_BUF_CAP }
+    utf16_slice_to_str(buf.view_of()[0..lim])
+}
+
+// ---- Public API ----
+pub fn new_sample_cache() -> ProcSampleCache {
+    ProcSampleCache {
+        prev_times: Vec.new<ProcTimeKey>(),
+        prev_tick_100ns: 0u64,
+        pdh_query: 0u64,
+        pdh_cpu_counter: 0u64,
+        pdh_ready: false,
+    }
+}
+
+pub fn init_pdh(mut cache: ProcSampleCache) needs { TaskMgrPdh } {
+    if cache.pdh_ready {
+        return
+    }
+    let q_buf = Vec.filled<u8>(8u64, 0u8)
+    let rc_open = TaskMgrPdh.PdhOpenQueryW(0u64, 0u64, mut q_buf.items.slice_mut(0u64, 8u64))
+    if rc_open != PDH_ERROR_SUCCESS {
+        return
+    }
+    let h_query = read_u64_le(q_buf.view_of(), 0u64)
+    if h_query == 0u64 {
+        return
+    }
+
+    let counter_path_w = utf8_to_utf16_vec("\\Processor(_Total)\\% Processor Time")
+    defer keep_u16(counter_path_w)
+    let c_buf = Vec.filled<u8>(8u64, 0u8)
+    let rc_add = TaskMgrPdh.PdhAddEnglishCounterW(
+        h_query,
+        counter_path_w.view_of(),
+        0u64,
+        mut c_buf.items.slice_mut(0u64, 8u64),
+    )
+    if rc_add != PDH_ERROR_SUCCESS {
+        let _ = TaskMgrPdh.PdhCloseQuery(h_query)
+        return
+    }
+    let h_counter = read_u64_le(c_buf.view_of(), 0u64)
+    if h_counter == 0u64 {
+        let _ = TaskMgrPdh.PdhCloseQuery(h_query)
+        return
+    }
+
+    // Prime baseline sample (rate counters require two collections).
+    let _ = TaskMgrPdh.PdhCollectQueryData(h_query)
+
+    cache.pdh_query = h_query
+    cache.pdh_cpu_counter = h_counter
+    cache.pdh_ready = true
+}
+
+pub fn close_pdh(mut cache: ProcSampleCache) needs { TaskMgrPdh } {
+    if cache.pdh_query != 0u64 {
+        let _ = TaskMgrPdh.PdhCloseQuery(cache.pdh_query)
+    }
+    cache.pdh_query = 0u64
+    cache.pdh_cpu_counter = 0u64
+    cache.pdh_ready = false
+}
+
+pub fn query_pdh_cpu_x100(cache: ProcSampleCache) -> u32 needs { TaskMgrPdh } {
+    if !cache.pdh_ready || cache.pdh_query == 0u64 || cache.pdh_cpu_counter == 0u64 {
+        return 0u32
+    }
+    let rc_col = TaskMgrPdh.PdhCollectQueryData(cache.pdh_query)
+    if rc_col != PDH_ERROR_SUCCESS {
+        return 0u32
+    }
+    let val = PDH_FMT_COUNTERVALUE_DOUBLE {
+        CStatus: 0u32,
+        pad: 0u32,
+        doubleValue: 0.0,
+    }
+    let rc_val = TaskMgrPdh.PdhGetFormattedCounterValue(
+        cache.pdh_cpu_counter,
+        PDH_FMT_DOUBLE,
+        0u64,
+        mut val,
+    )
+    if rc_val != PDH_ERROR_SUCCESS {
+        return 0u32
+    }
+    if val.CStatus != PDH_CSTATUS_VALID_DATA && val.CStatus != PDH_CSTATUS_NEW_DATA {
+        return 0u32
+    }
+    let d = val.doubleValue
+    if d <= 0.0 {
+        return 0u32
+    }
+    if d >= 100.0 {
+        return 10000u32
+    }
+    (d * 100.0).to_u32()
+}
+
+pub fn get_self_pid() -> u32 needs { TaskMgrWin32 } {
+    TaskMgrWin32.GetCurrentProcessId()
+}
+
+pub fn snapshot_system_and_processes(mut cache: ProcSampleCache) -> (blood_task_mgr.metrics.SystemSummary, Vec<blood_task_mgr.metrics.ProcessEntry>) needs {
+    TaskMgrWin32,
+    TaskMgrPdh,
+    blood_task_mgr.gpu_proc.GpuProcWin32,
+    blood_task_mgr.gpu_proc.GpuProcIndirect,
+} {
+    let self_pid = TaskMgrWin32.GetCurrentProcessId()
+    let cpu_count = get_logical_cpu_count()
+    let now_tick_100ns = TaskMgrWin32.GetTickCount64() * 10000u64
+    let has_prev = cache.prev_tick_100ns > 0u64 && now_tick_100ns > cache.prev_tick_100ns
+    let elapsed_100ns = if has_prev {
+        now_tick_100ns - cache.prev_tick_100ns
+    } else {
+        0u64
+    }
+
+    // System memory summary
+    let mem_stat = Vec.filled<u8>(MEMORYSTATUSEX_SIZE.to_u64(), 0u8)
+    write_u32_le(mut mem_stat.items.slice_mut(0u64, MEMORYSTATUSEX_SIZE.to_u64()), 0u64, MEMORYSTATUSEX_SIZE)
+    let mem_load_pct: u32 = 0u32
+    let total_mem_bytes: u64 = 0u64
+    let avail_mem_bytes: u64 = 0u64
+    if TaskMgrWin32.GlobalMemoryStatusEx(mut mem_stat.items.slice_mut(0u64, MEMORYSTATUSEX_SIZE.to_u64())) != 0i32 {
+        let mv = mem_stat.view_of()
+        mem_load_pct = read_u32_le(mv, 4u64)
+        total_mem_bytes = read_u64_le(mv, 8u64)
+        avail_mem_bytes = read_u64_le(mv, 16u64)
+    }
+    let used_mem_bytes = if total_mem_bytes >= avail_mem_bytes {
+        total_mem_bytes - avail_mem_bytes
+    } else {
+        0u64
+    }
+
+    // Process enumeration
+    let entries: Vec<blood_task_mgr.metrics.ProcessEntry> = Vec.new<blood_task_mgr.metrics.ProcessEntry>()
+    let next_times: Vec<ProcTimeKey> = Vec.new<ProcTimeKey>()
+    let total_threads: u32 = 0u32
+    let total_handles: u32 = 0u32
+    let sum_cpu_x100: u32 = 0u32
+
+    let snap = TaskMgrWin32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u32)
+    if snap != 0u64 && snap != INVALID_HANDLE_VALUE {
+        defer { let _ = TaskMgrWin32.CloseHandle(snap) }
+
+        let pe = PROCESSENTRY32W {
+            dwSize: PROCESSENTRY32W_SIZE,
+            cntUsage: 0u32,
+            th32ProcessID: 0u32,
+            th32DefaultHeapID: 0u64,
+            th32ModuleID: 0u32,
+            cntThreads: 0u32,
+            th32ParentProcessID: 0u32,
+            pcPriClassBase: 0i32,
+            dwFlags: 0u32,
+            szExeFile: [0u16; 260],
+        }
+
+        let creation = Vec.filled<u8>(8u64, 0u8)
+        let exit_t = Vec.filled<u8>(8u64, 0u8)
+        let kernel = Vec.filled<u8>(8u64, 0u8)
+        let user = Vec.filled<u8>(8u64, 0u8)
+        let pmc = Vec.filled<u8>(PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64(), 0u8)
+        let handle_buf = Vec.filled<u8>(4u64, 0u8)
+
+        let ok = TaskMgrWin32.Process32FirstW(snap, mut pe)
+        while ok != 0i32 {
+            let pid = pe.th32ProcessID
+            let ppid = pe.th32ParentProcessID
+            let threads = pe.cntThreads
+            let name = utf16_slice_to_str(pe.szExeFile[0..260])
+            let exe_path = ""
+            let handles: u32 = 0u32
+            let ws_bytes: u64 = 0u64
+            let priv_bytes: u64 = 0u64
+            let pf_bytes: u64 = 0u64
+            let k_time: u64 = 0u64
+            let u_time: u64 = 0u64
+            let cpu_pct_x100: u32 = 0u32
+
+            if pid != 0u32 {
+                let hp = TaskMgrWin32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+                if hp != 0u64 {
+                    if TaskMgrWin32.GetProcessTimes(
+                        hp,
+                        mut creation.items.slice_mut(0u64, 8u64),
+                        mut exit_t.items.slice_mut(0u64, 8u64),
+                        mut kernel.items.slice_mut(0u64, 8u64),
+                        mut user.items.slice_mut(0u64, 8u64),
+                    ) != 0i32 {
+                        k_time = read_u64_le(kernel.view_of(), 0u64)
+                        u_time = read_u64_le(user.view_of(), 0u64)
+                    }
+
+                    write_u32_le(
+                        mut pmc.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+                        0u64,
+                        PROCESS_MEMORY_COUNTERS_EX_SIZE,
+                    )
+                    if TaskMgrWin32.K32GetProcessMemoryInfo(
+                        hp,
+                        mut pmc.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+                        PROCESS_MEMORY_COUNTERS_EX_SIZE,
+                    ) != 0i32 {
+                        let pv = pmc.view_of()
+                        ws_bytes = read_u64_le(pv, 16u64)
+                        pf_bytes = read_u64_le(pv, 56u64)
+                        priv_bytes = read_u64_le(pv, 72u64)
+                    }
+
+                    if TaskMgrWin32.GetProcessHandleCount(hp, mut handle_buf.items.slice_mut(0u64, 4u64)) != 0i32 {
+                        handles = read_u32_le(handle_buf.view_of(), 0u64)
+                    }
+
+                    exe_path = query_image_path_w(hp)
+                    let _ = TaskMgrWin32.CloseHandle(hp)
+                }
+
+                if has_prev {
+                    let (found, prev_k, prev_u) = find_prev_times(cache.prev_times.view_of(), pid)
+                    if found {
+                        cpu_pct_x100 = blood_task_mgr.metrics.compute_cpu_delta_x100(prev_k, prev_u, k_time, u_time, elapsed_100ns, cpu_count)
+                    }
+                }
+                next_times.push(ProcTimeKey {
+                    pid: pid,
+                    kernel_time: k_time,
+                    user_time: u_time,
+                })
+            }
+
+            let critical = blood_task_mgr.safety.is_critical_process(pid, self_pid, name, exe_path)
+            let status = if pid == 0u32 {
+                "System Idle"
+            } else if critical {
+                "Protected"
+            } else if handles == 0u32 && exe_path.is_empty() {
+                "Access Limited"
+            } else {
+                "Running"
+            }
+
+            total_threads += threads
+            total_handles += handles
+            sum_cpu_x100 += cpu_pct_x100
+
+            entries.push(blood_task_mgr.metrics.ProcessEntry {
+                pid: pid,
+                ppid: ppid,
+                name: name,
+                exe_path: exe_path,
+                threads: threads,
+                handles: handles,
+                working_set_bytes: ws_bytes,
+                private_bytes: priv_bytes,
+                pagefile_bytes: pf_bytes,
+                kernel_time_100ns: k_time,
+                user_time_100ns: u_time,
+                cpu_pct_x100: cpu_pct_x100,
+                is_critical: critical,
+                status: status,
+            })
+
+            pe.dwSize = PROCESSENTRY32W_SIZE
+            ok = TaskMgrWin32.Process32NextW(snap, mut pe)
+        }
+    }
+
+    cache.prev_times = next_times
+    cache.prev_tick_100ns = now_tick_100ns
+
+    let sys_cpu_pct_x100 = if cache.pdh_ready {
+        query_pdh_cpu_x100(cache)
+    } else if sum_cpu_x100 > 10000u32 {
+        10000u32
+    } else {
+        sum_cpu_x100
+    }
+
+    // Optional NVML GPU telemetry (graceful fallback)
+    let gpu_api = blood_task_mgr.gpu_proc.nvml_empty_api()
+    let gpu_util_pct: u32 = 0u32
+    let gpu_name: str = ""
+    let gpu_mem_used_mb: u64 = 0u64
+    let gpu_mem_total_mb: u64 = 0u64
+    match blood_task_mgr.gpu_proc.nvml_query_all_devices(mut gpu_api) {
+        .Ok(devs) => {
+            if devs.len() > 0u64 {
+                gpu_util_pct = devs[0].gpu_util_pct
+                gpu_name = devs[0].name.clone()
+                gpu_mem_used_mb = devs[0].mem_used_bytes / (1024u64 * 1024u64)
+                gpu_mem_total_mb = devs[0].mem_total_bytes / (1024u64 * 1024u64)
+            }
+        }
+        .Err(_) => ()
+    }
+    blood_task_mgr.gpu_proc.nvml_shutdown(mut gpu_api)
+
+    let summary = blood_task_mgr.metrics.SystemSummary {
+        total_mem_bytes: total_mem_bytes,
+        avail_mem_bytes: avail_mem_bytes,
+        used_mem_bytes: used_mem_bytes,
+        mem_load_pct: mem_load_pct,
+        cpu_count: cpu_count,
+        process_count: entries.len().to_u32(),
+        thread_count: total_threads,
+        handle_count: total_handles,
+        sys_cpu_pct_x100: sys_cpu_pct_x100,
+        gpu_util_pct: gpu_util_pct,
+        gpu_name: gpu_name,
+        gpu_mem_used_mb: gpu_mem_used_mb,
+        gpu_mem_total_mb: gpu_mem_total_mb,
+    }
+    (summary, entries)
+}

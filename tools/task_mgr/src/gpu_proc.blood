@@ -1,0 +1,715 @@
+namespace blood_task_mgr.gpu_proc
+
+// ============================================================================
+// gpu_proc.blood — Self-contained NVML GPU telemetry & NTDLL process control
+// ============================================================================
+// Zero external dependencies, zero UI coupling.
+// Gracefully degrades on non-NVIDIA systems via structured GpuProcError.
+
+// ---- Module-Scoped Constants ----
+pub const GPU_PROC_LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800u32
+pub const GPU_PROC_HEAP_ZERO_MEMORY: u32             = 0x00000008u32
+pub const GPU_PROC_PROCESS_SUSPEND_RESUME: u32       = 0x0800u32
+
+pub const GPU_PROC_SYSTEM_IDLE_PID: u32              = 0u32
+pub const GPU_PROC_SYSTEM_PID: u32                   = 4u32
+
+pub const NVML_SUCCESS: i32                          = 0i32
+pub const NVML_ERROR_INSUFFICIENT_SIZE: i32          = 7i32
+pub const NVML_TEMPERATURE_GPU: u64                  = 0u64
+
+pub const NVML_STATE_UNINIT: i32                     = 0i32
+pub const NVML_STATE_READY: i32                      = 1i32
+pub const NVML_STATE_UNAVAILABLE: i32                = -1i32
+
+pub const NVML_UNKNOWN_VRAM_SENTINEL: u64            = 0xFFFFFFFFFFFFFFFFu64
+pub const NVML_PROC_INFO_SIZE: u64                   = 16u64
+pub const NVML_DEVICE_NAME_BUF_SIZE: u64             = 96u64
+pub const NVML_MEMORY_STRUCT_SIZE: u64               = 24u64
+pub const NVML_UTIL_STRUCT_SIZE: u64                 = 8u64
+pub const NVML_DEFAULT_PROC_BUF_CAP: u64             = 256u64
+
+// ---- Module-Scoped FFI Services ----
+pub extern service GpuProcWin32 {
+    fn LoadLibraryExW(@ptr name: [u16], hfile: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn FreeLibrary(hmod: u64) -> i32 = "FreeLibrary";
+    fn GetModuleHandleW(@ptr name: [u16]) -> u64 = "GetModuleHandleW";
+    fn GetProcAddress(hmod: u64, @ptr proc_name: [u8]) -> u64 = "GetProcAddress";
+    fn GetProcessHeap() -> u64 = "GetProcessHeap";
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+    fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn GetLastError() -> u32 = "GetLastError";
+    fn copy_from_addr(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy";
+    fn copy_to_addr(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy";
+}
+
+pub extern service GpuProcIndirect {
+    @indirect fn call0(fp: u64) -> i32;
+    @indirect fn call1(fp: u64, a0: u64) -> i32;
+    @indirect fn call2(fp: u64, a0: u64, a1: u64) -> i32;
+    @indirect fn call3(fp: u64, a0: u64, a1: u64, a2: u64) -> i32;
+}
+
+// ---- Structured Error Type ----
+pub enum GpuProcError {
+    NvmlUnavailable
+    NvmlCallFailed(i32)
+    InvalidDeviceIndex
+    AllocFailed
+    NtdllUnavailable
+    InvalidPid
+    ProtectedPid
+    OpenProcessFailed(u32)
+    NtStatusFailed(i32)
+}
+
+// ---- Data Types ----
+@derive(Copy)
+pub struct NvmlApi {
+    pub dll: u64
+    pub state: i32
+    pub fn_shutdown: u64
+    pub fn_dev_count: u64
+    pub fn_dev_handle: u64
+    pub fn_dev_name: u64
+    pub fn_dev_util: u64
+    pub fn_dev_temp: u64
+    pub fn_dev_mem: u64
+    pub fn_dev_power: u64
+    pub fn_gfx_procs: u64
+}
+
+pub struct NvmlDeviceTelemetry {
+    pub index: u32
+    pub name: str
+    pub gpu_util_pct: u32
+    pub mem_util_pct: u32
+    pub temp_c: u32
+    pub mem_total_bytes: u64
+    pub mem_free_bytes: u64
+    pub mem_used_bytes: u64
+    pub power_mw: u32
+}
+
+pub struct NvmlPidSample {
+    pub pid: u32
+    pub vram_bytes: u64
+    pub valid: bool
+}
+
+@derive(Copy)
+pub struct NtdllProcApi {
+    pub module_handle: u64
+    pub fn_suspend: u64
+    pub fn_resume: u64
+}
+
+// ---- Private Helpers (String / Memory) ----
+priv fn gp_keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
+
+priv fn gp_keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn gp_to_cstr_vec(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len() + 1u64)
+    for i in 0..raw.len() {
+        out.push(raw[i])
+    }
+    out.push(0u8)
+    out
+}
+
+priv fn gp_utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    let sub = cp - 0x10000u32
+                    out.push((0xD800u32 + (sub >> 10)).to_u16())
+                    out.push((0xDC00u32 + (sub & 0x3FFu32)).to_u16())
+                } else {
+                    out.push(0xFFFDu16)
+                }
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn gp_cstr_bytes_to_str(buf: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < buf.len() && buf[end] != 0u8 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let clean = Vec.with_capacity<u8>(end)
+    for i in 0..end {
+        let b = buf[i]
+        if b < 0x80u8 {
+            clean.push(b)
+        } else {
+            clean.push('?')
+        }
+    }
+    std.text.from_utf8(clean) catch { _ => "" }
+}
+
+priv fn gp_read_u32_raw(addr: u64) -> u32 needs { GpuProcWin32 } {
+    let tmp = Vec.filled<u8>(4u64, 0u8)
+    let _ = GpuProcWin32.copy_from_addr(mut tmp.items.slice_mut(0u64, 4u64), addr, 4u64)
+    tmp[0].to_u32()
+        | (tmp[1].to_u32() << 8)
+        | (tmp[2].to_u32() << 16)
+        | (tmp[3].to_u32() << 24)
+}
+
+priv fn gp_read_u64_raw(addr: u64) -> u64 needs { GpuProcWin32 } {
+    let lo = gp_read_u32_raw(addr).to_u64()
+    let hi = gp_read_u32_raw(addr + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn gp_write_u32_raw(addr: u64, v: u32) needs { GpuProcWin32 } {
+    let tmp = Vec.with_capacity<u8>(4u64)
+    tmp.push((v & 0xFFu32).to_u8())
+    tmp.push(((v >> 8) & 0xFFu32).to_u8())
+    tmp.push(((v >> 16) & 0xFFu32).to_u8())
+    tmp.push(((v >> 24) & 0xFFu32).to_u8())
+    let _ = GpuProcWin32.copy_to_addr(addr, tmp.view_of(), 4u64)
+}
+
+priv fn gp_write_u64_raw(addr: u64, v: u64) needs { GpuProcWin32 } {
+    gp_write_u32_raw(addr, (v & 0xFFFFFFFFu64).to_u32())
+    gp_write_u32_raw(addr + 4u64, (v >> 32).to_u32())
+}
+
+priv fn gp_get_proc(dll: u64, name: str) -> u64 needs { GpuProcWin32 } {
+    let c = gp_to_cstr_vec(name)
+    defer gp_keep_u8(c)
+    GpuProcWin32.GetProcAddress(dll, c.view_of())
+}
+
+priv fn gp_get_proc_fallback(dll: u64, primary: str, fallback: str) -> u64 needs { GpuProcWin32 } {
+    let p = gp_get_proc(dll, primary)
+    if p != 0u64 {
+        return p
+    }
+    gp_get_proc(dll, fallback)
+}
+
+// ---- NVML Lifecycle ----
+pub fn nvml_empty_api() -> NvmlApi {
+    NvmlApi {
+        dll: 0u64,
+        state: NVML_STATE_UNINIT,
+        fn_shutdown: 0u64,
+        fn_dev_count: 0u64,
+        fn_dev_handle: 0u64,
+        fn_dev_name: 0u64,
+        fn_dev_util: 0u64,
+        fn_dev_temp: 0u64,
+        fn_dev_mem: 0u64,
+        fn_dev_power: 0u64,
+        fn_gfx_procs: 0u64,
+    }
+}
+
+pub fn nvml_is_ready(api: NvmlApi) -> bool {
+    api.state == NVML_STATE_READY && api.dll != 0u64 && api.fn_dev_handle != 0u64
+}
+
+pub fn nvml_init(mut api: NvmlApi) -> Result<(), GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    if api.state == NVML_STATE_READY {
+        return .Ok(())
+    }
+    if api.state == NVML_STATE_UNAVAILABLE {
+        return .Err(.NvmlUnavailable)
+    }
+
+    let name_w = gp_utf8_to_utf16_vec("nvml.dll")
+    defer gp_keep_u16(name_w)
+    let dll = GpuProcWin32.LoadLibraryExW(name_w.view_of(), 0u64, GPU_PROC_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if dll == 0u64 {
+        api.state = NVML_STATE_UNAVAILABLE
+        return .Err(.NvmlUnavailable)
+    }
+
+    let fn_init = gp_get_proc_fallback(dll, "nvmlInit_v2", "nvmlInit")
+    let fn_shutdown = gp_get_proc(dll, "nvmlShutdown")
+    let fn_dev_count = gp_get_proc_fallback(dll, "nvmlDeviceGetCount_v2", "nvmlDeviceGetCount")
+    let fn_dev_handle = gp_get_proc_fallback(dll, "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex")
+    let fn_dev_name = gp_get_proc(dll, "nvmlDeviceGetName")
+    let fn_dev_util = gp_get_proc(dll, "nvmlDeviceGetUtilizationRates")
+    let fn_dev_temp = gp_get_proc(dll, "nvmlDeviceGetTemperature")
+    let fn_dev_mem = gp_get_proc(dll, "nvmlDeviceGetMemoryInfo")
+    let fn_dev_power = gp_get_proc(dll, "nvmlDeviceGetPowerUsage")
+    let fn_gfx_procs = gp_get_proc(dll, "nvmlDeviceGetGraphicsRunningProcesses")
+
+    if fn_init == 0u64 || fn_dev_handle == 0u64 {
+        let _ = GpuProcWin32.FreeLibrary(dll)
+        api.state = NVML_STATE_UNAVAILABLE
+        return .Err(.NvmlUnavailable)
+    }
+
+    let rc = GpuProcIndirect.call0(fn_init)
+    if rc != NVML_SUCCESS {
+        let _ = GpuProcWin32.FreeLibrary(dll)
+        api.state = NVML_STATE_UNAVAILABLE
+        return .Err(.NvmlCallFailed(rc))
+    }
+
+    api.dll = dll
+    api.fn_shutdown = fn_shutdown
+    api.fn_dev_count = fn_dev_count
+    api.fn_dev_handle = fn_dev_handle
+    api.fn_dev_name = fn_dev_name
+    api.fn_dev_util = fn_dev_util
+    api.fn_dev_temp = fn_dev_temp
+    api.fn_dev_mem = fn_dev_mem
+    api.fn_dev_power = fn_dev_power
+    api.fn_gfx_procs = fn_gfx_procs
+    api.state = NVML_STATE_READY
+    .Ok(())
+}
+
+pub fn nvml_shutdown(mut api: NvmlApi) needs { GpuProcWin32, GpuProcIndirect } {
+    if api.state == NVML_STATE_READY && api.fn_shutdown != 0u64 {
+        let _ = GpuProcIndirect.call0(api.fn_shutdown)
+    }
+    if api.dll != 0u64 {
+        let _ = GpuProcWin32.FreeLibrary(api.dll)
+    }
+    api.dll = 0u64
+    api.state = NVML_STATE_UNINIT
+    api.fn_shutdown = 0u64
+    api.fn_dev_count = 0u64
+    api.fn_dev_handle = 0u64
+    api.fn_dev_name = 0u64
+    api.fn_dev_util = 0u64
+    api.fn_dev_temp = 0u64
+    api.fn_dev_mem = 0u64
+    api.fn_dev_power = 0u64
+    api.fn_gfx_procs = 0u64
+}
+
+// ---- NVML Device Enumeration & Telemetry ----
+pub fn nvml_device_count(mut api: NvmlApi) -> Result<u32, GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    match nvml_init(mut api) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    if api.fn_dev_count == 0u64 {
+        return .Err(.NvmlUnavailable)
+    }
+    let heap = GpuProcWin32.GetProcessHeap()
+    let slot = GpuProcWin32.HeapAlloc(heap, GPU_PROC_HEAP_ZERO_MEMORY, 8u64)
+    if slot == 0u64 {
+        return .Err(.AllocFailed)
+    }
+    defer { let _ = GpuProcWin32.HeapFree(heap, 0u32, slot) }
+    let rc = GpuProcIndirect.call1(api.fn_dev_count, slot)
+    if rc != NVML_SUCCESS {
+        return .Err(.NvmlCallFailed(rc))
+    }
+    .Ok(gp_read_u32_raw(slot))
+}
+
+pub fn nvml_query_device(mut api: NvmlApi, index: u32) -> Result<NvmlDeviceTelemetry, GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    match nvml_init(mut api) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+
+    let count = match nvml_device_count(mut api) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if index >= count {
+        return .Err(.InvalidDeviceIndex)
+    }
+
+    let heap = GpuProcWin32.GetProcessHeap()
+    // Layout: dev(8) + val(8) + util(8) + mem(24) + name(96) = 144 bytes
+    let scratch = GpuProcWin32.HeapAlloc(heap, GPU_PROC_HEAP_ZERO_MEMORY, 144u64)
+    if scratch == 0u64 {
+        return .Err(.AllocFailed)
+    }
+    defer { let _ = GpuProcWin32.HeapFree(heap, 0u32, scratch) }
+
+    let dev_slot = scratch
+    let val_slot = scratch + 8u64
+    let util_slot = scratch + 16u64
+    let mem_slot = scratch + 24u64
+    let name_slot = scratch + 48u64
+
+    let rc_h = GpuProcIndirect.call2(api.fn_dev_handle, index.to_u64(), dev_slot)
+    if rc_h != NVML_SUCCESS {
+        return .Err(.NvmlCallFailed(rc_h))
+    }
+    let dev = gp_read_u64_raw(dev_slot)
+    if dev == 0u64 {
+        return .Err(.InvalidDeviceIndex)
+    }
+
+    let name = ""
+    if api.fn_dev_name != 0u64 {
+        let rc_n = GpuProcIndirect.call3(api.fn_dev_name, dev, name_slot, NVML_DEVICE_NAME_BUF_SIZE)
+        if rc_n == NVML_SUCCESS {
+            let name_buf = Vec.filled<u8>(NVML_DEVICE_NAME_BUF_SIZE, 0u8)
+            let _ = GpuProcWin32.copy_from_addr(
+                mut name_buf.items.slice_mut(0u64, NVML_DEVICE_NAME_BUF_SIZE),
+                name_slot,
+                NVML_DEVICE_NAME_BUF_SIZE,
+            )
+            name = gp_cstr_bytes_to_str(name_buf.view_of())
+        }
+    }
+
+    let gpu_util_pct: u32 = 0u32
+    let mem_util_pct: u32 = 0u32
+    if api.fn_dev_util != 0u64 {
+        let rc_u = GpuProcIndirect.call2(api.fn_dev_util, dev, util_slot)
+        if rc_u == NVML_SUCCESS {
+            gpu_util_pct = gp_read_u32_raw(util_slot)
+            mem_util_pct = gp_read_u32_raw(util_slot + 4u64)
+        }
+    }
+
+    let temp_c: u32 = 0u32
+    if api.fn_dev_temp != 0u64 {
+        gp_write_u32_raw(val_slot, 0u32)
+        let rc_t = GpuProcIndirect.call3(api.fn_dev_temp, dev, NVML_TEMPERATURE_GPU, val_slot)
+        if rc_t == NVML_SUCCESS {
+            temp_c = gp_read_u32_raw(val_slot)
+        }
+    }
+
+    let mem_total: u64 = 0u64
+    let mem_free: u64 = 0u64
+    let mem_used: u64 = 0u64
+    if api.fn_dev_mem != 0u64 {
+        let rc_m = GpuProcIndirect.call2(api.fn_dev_mem, dev, mem_slot)
+        if rc_m == NVML_SUCCESS {
+            mem_total = gp_read_u64_raw(mem_slot)
+            mem_free = gp_read_u64_raw(mem_slot + 8u64)
+            mem_used = gp_read_u64_raw(mem_slot + 16u64)
+        }
+    }
+
+    let power_mw: u32 = 0u32
+    if api.fn_dev_power != 0u64 {
+        gp_write_u32_raw(val_slot, 0u32)
+        let rc_p = GpuProcIndirect.call2(api.fn_dev_power, dev, val_slot)
+        if rc_p == NVML_SUCCESS {
+            power_mw = gp_read_u32_raw(val_slot)
+        }
+    }
+
+    .Ok(NvmlDeviceTelemetry {
+        index: index,
+        name: name,
+        gpu_util_pct: gpu_util_pct,
+        mem_util_pct: mem_util_pct,
+        temp_c: temp_c,
+        mem_total_bytes: mem_total,
+        mem_free_bytes: mem_free,
+        mem_used_bytes: mem_used,
+        power_mw: power_mw,
+    })
+}
+
+pub fn nvml_query_all_devices(mut api: NvmlApi) -> Result<Vec<NvmlDeviceTelemetry>, GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    let count = match nvml_device_count(mut api) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<NvmlDeviceTelemetry> = []
+    for i in 0u32..count {
+        match nvml_query_device(mut api, i) {
+            .Ok(info) => out.push(info)
+            .Err(_) => continue
+        }
+    }
+    .Ok(out)
+}
+
+// ---- Pure VRAM Math & Merging Helpers ----
+pub fn nvml_merge_vram_sample(mut samples: Vec<NvmlPidSample>, pid: u32, raw_used_bytes: u64) {
+    let valid = raw_used_bytes != NVML_UNKNOWN_VRAM_SENTINEL
+    let bytes = if valid { raw_used_bytes } else { 0u64 }
+    for k in 0..samples.len() {
+        if samples[k].pid == pid {
+            if valid {
+                let cur = samples[k].vram_bytes
+                samples[k].vram_bytes = if cur > 0xFFFFFFFFFFFFFFFFu64 - bytes {
+                    0xFFFFFFFFFFFFFFFFu64
+                } else {
+                    cur + bytes
+                }
+                samples[k].valid = true
+            }
+            return
+        }
+    }
+    samples.push(NvmlPidSample { pid: pid, vram_bytes: bytes, valid: valid })
+}
+
+pub fn nvml_sum_vram_for_pids(pids: [u32], samples: [NvmlPidSample]) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0..pids.len() {
+        for s in 0..samples.len() {
+            if samples[s].pid == pids[i] && samples[s].valid {
+                let bytes = samples[s].vram_bytes
+                sum = if sum > 0xFFFFFFFFFFFFFFFFu64 - bytes {
+                    0xFFFFFFFFFFFFFFFFu64
+                } else {
+                    sum + bytes
+                }
+                break
+            }
+        }
+    }
+    sum
+}
+
+pub fn bytes_to_mb(bytes: u64) -> u64 {
+    bytes / (1024u64 * 1024u64)
+}
+
+pub fn compute_reclaimed_vram_mb(before_bytes: u64, after_bytes: u64) -> u64 {
+    if before_bytes > after_bytes {
+        (before_bytes - after_bytes) / (1024u64 * 1024u64)
+    } else {
+        0u64
+    }
+}
+
+// ---- Per-Process VRAM Sampling ----
+pub fn nvml_sample_graphics_processes(mut api: NvmlApi) -> Result<Vec<NvmlPidSample>, GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    match nvml_init(mut api) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    if api.fn_gfx_procs == 0u64 {
+        return .Err(.NvmlUnavailable)
+    }
+
+    let count = match nvml_device_count(mut api) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+
+    let heap = GpuProcWin32.GetProcessHeap()
+    let scratch = GpuProcWin32.HeapAlloc(heap, GPU_PROC_HEAP_ZERO_MEMORY, 24u64)
+    if scratch == 0u64 {
+        return .Err(.AllocFailed)
+    }
+    defer { let _ = GpuProcWin32.HeapFree(heap, 0u32, scratch) }
+
+    let infos_cap: u64 = NVML_DEFAULT_PROC_BUF_CAP
+    let infos = GpuProcWin32.HeapAlloc(heap, GPU_PROC_HEAP_ZERO_MEMORY, infos_cap * NVML_PROC_INFO_SIZE)
+    if infos == 0u64 {
+        return .Err(.AllocFailed)
+    }
+
+    let dev_slot = scratch
+    let cnt_slot = scratch + 8u64
+    let out: Vec<NvmlPidSample> = []
+
+    for d in 0u32..count {
+        gp_write_u64_raw(dev_slot, 0u64)
+        let rc_h = GpuProcIndirect.call2(api.fn_dev_handle, d.to_u64(), dev_slot)
+        let dev = gp_read_u64_raw(dev_slot)
+        if rc_h != NVML_SUCCESS || dev == 0u64 {
+            continue
+        }
+
+        let rc_p: i32 = -1i32
+        loop {
+            gp_write_u32_raw(cnt_slot, infos_cap.to_u32())
+            rc_p = GpuProcIndirect.call3(api.fn_gfx_procs, dev, cnt_slot, infos)
+            if rc_p != NVML_ERROR_INSUFFICIENT_SIZE {
+                break
+            }
+            let reported = gp_read_u32_raw(cnt_slot).to_u64()
+            let max_u64 = 0xFFFFFFFFFFFFFFFFu64
+            let target_cap = if reported > infos_cap {
+                reported
+            } else if infos_cap <= max_u64 / 2u64 {
+                infos_cap * 2u64
+            } else {
+                break
+            }
+            if target_cap <= infos_cap || target_cap > max_u64 / NVML_PROC_INFO_SIZE {
+                break
+            }
+            let next_infos = GpuProcWin32.HeapAlloc(heap, GPU_PROC_HEAP_ZERO_MEMORY, target_cap * NVML_PROC_INFO_SIZE)
+            if next_infos == 0u64 {
+                break
+            }
+            let _ = GpuProcWin32.HeapFree(heap, 0u32, infos)
+            infos = next_infos
+            infos_cap = target_cap
+        }
+        if rc_p != NVML_SUCCESS {
+            continue
+        }
+
+        let proc_cnt = gp_read_u32_raw(cnt_slot).to_u64()
+        if proc_cnt > infos_cap {
+            proc_cnt = infos_cap
+        }
+        for i in 0..proc_cnt {
+            let entry = infos + i * NVML_PROC_INFO_SIZE
+            let pid = gp_read_u32_raw(entry)
+            let used = gp_read_u64_raw(entry + 8u64)
+            nvml_merge_vram_sample(mut out, pid, used)
+        }
+    }
+
+    let _ = GpuProcWin32.HeapFree(heap, 0u32, infos)
+    .Ok(out)
+}
+
+// ---- NTDLL Process Suspend / Resume ----
+pub fn ntdll_empty_proc_api() -> NtdllProcApi {
+    NtdllProcApi {
+        module_handle: 0u64,
+        fn_suspend: 0u64,
+        fn_resume: 0u64,
+    }
+}
+
+pub fn ntdll_proc_api_ready(api: NtdllProcApi) -> bool {
+    api.module_handle != 0u64 && api.fn_suspend != 0u64 && api.fn_resume != 0u64
+}
+
+pub fn ntdll_load_proc_api() -> Result<NtdllProcApi, GpuProcError> needs { GpuProcWin32 } {
+    let mod_w = gp_utf8_to_utf16_vec("ntdll.dll")
+    defer gp_keep_u16(mod_w)
+    let h = GpuProcWin32.GetModuleHandleW(mod_w.view_of())
+    if h == 0u64 {
+        return .Err(.NtdllUnavailable)
+    }
+    let fn_s = gp_get_proc(h, "NtSuspendProcess")
+    let fn_r = gp_get_proc(h, "NtResumeProcess")
+    if fn_s == 0u64 || fn_r == 0u64 {
+        return .Err(.NtdllUnavailable)
+    }
+    .Ok(NtdllProcApi {
+        module_handle: h,
+        fn_suspend: fn_s,
+        fn_resume: fn_r,
+    })
+}
+
+pub fn validate_target_pid(pid: u32, self_pid: u32) -> Result<u32, GpuProcError> {
+    if pid == GPU_PROC_SYSTEM_IDLE_PID {
+        return .Err(.InvalidPid)
+    }
+    if pid == GPU_PROC_SYSTEM_PID || pid == self_pid {
+        return .Err(.ProtectedPid)
+    }
+    .Ok(pid)
+}
+
+pub fn is_safe_target_pid(pid: u32, self_pid: u32) -> bool {
+    validate_target_pid(pid, self_pid).is_ok()
+}
+
+pub fn suspend_process(api: NtdllProcApi, pid: u32) -> Result<(), GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    if !ntdll_proc_api_ready(api) {
+        return .Err(.NtdllUnavailable)
+    }
+    let self_pid = GpuProcWin32.GetCurrentProcessId()
+    match validate_target_pid(pid, self_pid) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    let h = GpuProcWin32.OpenProcess(GPU_PROC_PROCESS_SUSPEND_RESUME, 0i32, pid)
+    if h == 0u64 {
+        return .Err(.OpenProcessFailed(GpuProcWin32.GetLastError()))
+    }
+    defer { let _ = GpuProcWin32.CloseHandle(h) }
+    let st = GpuProcIndirect.call1(api.fn_suspend, h)
+    if st < 0i32 {
+        return .Err(.NtStatusFailed(st))
+    }
+    .Ok(())
+}
+
+pub fn resume_process(api: NtdllProcApi, pid: u32) -> Result<(), GpuProcError> needs { GpuProcWin32, GpuProcIndirect } {
+    if !ntdll_proc_api_ready(api) {
+        return .Err(.NtdllUnavailable)
+    }
+    let self_pid = GpuProcWin32.GetCurrentProcessId()
+    match validate_target_pid(pid, self_pid) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    let h = GpuProcWin32.OpenProcess(GPU_PROC_PROCESS_SUSPEND_RESUME, 0i32, pid)
+    if h == 0u64 {
+        return .Err(.OpenProcessFailed(GpuProcWin32.GetLastError()))
+    }
+    defer { let _ = GpuProcWin32.CloseHandle(h) }
+    let st = GpuProcIndirect.call1(api.fn_resume, h)
+    if st < 0i32 {
+        return .Err(.NtStatusFailed(st))
+    }
+    .Ok(())
+}

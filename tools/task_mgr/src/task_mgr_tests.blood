@@ -1,0 +1,459 @@
+namespace blood_task_mgr.task_mgr_tests
+
+// ============================================================================
+// task_mgr_tests.blood — Unit & behavioral tests for blood_task_mgr
+// ============================================================================
+// SAFETY:
+// - Critical-process deny-list and confirmation-gate tests are pure logic.
+// - Live terminate/graceful-close test spawns a throwaway dummy subprocess
+//   (`cmd.exe /c ping -n 20 127.0.0.1 >nul` with CREATE_NO_WINDOW), ALWAYS
+//   terminates and closes its handles in cleanup, and NEVER targets any real
+//   user or system process.
+
+const CREATE_NO_WINDOW: u32 = 0x08000000u32
+const WAIT_OBJECT_0: u32 = 0x00000000u32
+
+@repr(C)
+priv struct TestStartupInfoW {
+    cb: u32
+    lpReserved: u64
+    lpDesktop: u64
+    lpTitle: u64
+    dwX: u32
+    dwY: u32
+    dwXSize: u32
+    dwYSize: u32
+    dwXCountChars: u32
+    dwYCountChars: u32
+    dwFillAttribute: u32
+    dwFlags: u32
+    wShowWindow: u16
+    cbReserved2: u16
+    lpReserved2: u64
+    hStdInput: u64
+    hStdOutput: u64
+    hStdError: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct TestProcessInfo {
+    hProcess: u64
+    hThread: u64
+    dwProcessId: u32
+    dwThreadId: u32
+}
+
+priv extern service TestProcWin32 {
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn CreateProcessW(
+        app: u64,
+        @ptr mut cmdline: [u16],
+        proc_attr: u64,
+        thread_attr: u64,
+        inherit: i32,
+        flags: u32,
+        env: u64,
+        cwd: u64,
+        si: TestStartupInfoW,
+        mut pi: TestProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn TerminateProcess(proc: u64, code: u32) -> i32 = "TerminateProcess";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+}
+
+priv fn test_utf8_to_utf16(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFF {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn make_proc(
+    pid: u32,
+    name: str,
+    ws_bytes: u64,
+    priv_bytes: u64,
+    threads: u32,
+    cpu_x100: u32,
+) -> blood_task_mgr.metrics.ProcessEntry {
+    blood_task_mgr.metrics.ProcessEntry {
+        pid: pid,
+        ppid: 100u32,
+        name: name.clone(),
+        exe_path: "C:\\Apps\\${name}",
+        threads: threads,
+        handles: 10u32,
+        working_set_bytes: ws_bytes,
+        private_bytes: priv_bytes,
+        pagefile_bytes: priv_bytes,
+        kernel_time_100ns: 0u64,
+        user_time_100ns: 0u64,
+        cpu_pct_x100: cpu_x100,
+        is_critical: false,
+        status: "Running",
+    }
+}
+
+// ---- 1. Critical-process deny-list ----
+
+test "safety critical pid deny-list" {
+    let self_pid = 4242u32
+    assert blood_task_mgr.safety.is_critical_process(0u32, self_pid, "dummy.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(4u32, self_pid, "dummy.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(self_pid, self_pid, "dummy.exe", "")
+
+    let r0 = blood_task_mgr.safety.validate_termination(0u32, self_pid, "dummy.exe", "", true)
+    assert match r0 { .Err(.ProtectedPid) => true, _ => false }
+
+    let r4 = blood_task_mgr.safety.validate_termination(4u32, self_pid, "dummy.exe", "", true)
+    assert match r4 { .Err(.ProtectedPid) => true, _ => false }
+
+    let rs = blood_task_mgr.safety.validate_termination(self_pid, self_pid, "dummy.exe", "", true)
+    assert match rs { .Err(.SelfProcess) => true, _ => false }
+}
+
+test "safety critical process names and paths" {
+    let self_pid = 9000u32
+    let pid = 1234u32
+
+    // Lowercase basenames
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "system", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "registry", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "memory compression", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "idle", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "smss.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "csrss.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "wininit.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "services.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "lsass.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "winlogon.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "dwm.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "fontdrvhost.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "sihost.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "lsaiso.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "svchost.exe", "")
+
+    // UPPERCASE and mixed-case variants
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "SYSTEM", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "Registry", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "Memory Compression", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "IDLE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "SMSS.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "CsRsS.eXe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "WININIT.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "Services.Exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "LSASS.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "WinLogon.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "DWM.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "FontDrvHost.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "SIHOST.EXE", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "LsaIso.exe", "")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "SvcHost.EXE", "")
+
+    // Full Windows path prefixes (name benign, exe_path critical)
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "worker.exe", "C:\\Windows\\System32\\csrss.exe")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "worker.exe", "C:\\WINDOWS\\SYSTEM32\\LSASS.EXE")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "worker.exe", "C:\\Windows\\System32\\svchost.exe")
+    assert blood_task_mgr.safety.is_critical_process(pid, self_pid, "C:\\Windows\\System32\\dwm.exe", "")
+    assert blood_task_mgr.safety.extract_basename_lower("C:\\Windows\\System32\\Csrss.EXE") == "csrss.exe"
+
+    // validate_termination rejects critical process even with confirmed = true
+    let rc = blood_task_mgr.safety.validate_termination(
+        pid,
+        self_pid,
+        "csrss.exe",
+        "C:\\Windows\\System32\\csrss.exe",
+        true,
+    )
+    assert match rc { .Err(.CriticalProcess) => true, _ => false }
+}
+
+// ---- 2. Non-critical process allowed ----
+
+test "safety non-critical process allowed when confirmed" {
+    let self_pid = 9000u32
+    assert !blood_task_mgr.safety.is_critical_process(2222u32, self_pid, "notepad.exe", "C:\\Windows\\System32\\notepad.exe")
+    assert !blood_task_mgr.safety.is_critical_process(3333u32, self_pid, "dummy.exe", "C:\\Temp\\dummy.exe")
+
+    let r1 = blood_task_mgr.safety.validate_termination(2222u32, self_pid, "notepad.exe", "C:\\Windows\\System32\\notepad.exe", true)
+    assert r1.is_ok()
+
+    let r2 = blood_task_mgr.safety.validate_termination(3333u32, self_pid, "dummy.exe", "C:\\Temp\\dummy.exe", true)
+    assert r2.is_ok()
+}
+
+// ---- 3. Confirmation-gate enforcement ----
+
+test "safety confirmation gate required" {
+    let self_pid = 9000u32
+    let r = blood_task_mgr.safety.validate_termination(2222u32, self_pid, "notepad.exe", "C:\\Windows\\System32\\notepad.exe", false)
+    assert match r { .Err(.ConfirmationRequired) => true, _ => false }
+
+    let msg = blood_task_mgr.safety.safety_error_message(.ConfirmationRequired)
+    assert msg.len() > 0u64
+}
+
+// ---- 4. CPU delta math ----
+
+test "metrics compute_cpu_delta_x100" {
+    // Normal delta: 2500 out of 10000 elapsed on 1 CPU = 25.00% = 2500
+    let normal_1 = blood_task_mgr.metrics.compute_cpu_delta_x100(1000u64, 500u64, 2500u64, 1500u64, 10000u64, 1u32)
+    assert normal_1 == 2500u32
+
+    // Normal delta across 4 CPUs: 5000 / (10000 * 4) = 12.50% = 1250
+    let normal_4 = blood_task_mgr.metrics.compute_cpu_delta_x100(0u64, 0u64, 3000u64, 2000u64, 10000u64, 4u32)
+    assert normal_4 == 1250u32
+
+    // Zero elapsed returns 0 (no divide-by-zero)
+    let zero_elapsed = blood_task_mgr.metrics.compute_cpu_delta_x100(0u64, 0u64, 5000u64, 5000u64, 0u64, 4u32)
+    assert zero_elapsed == 0u32
+
+    // Backwards clock (cur < prev) returns 0
+    let backwards = blood_task_mgr.metrics.compute_cpu_delta_x100(5000u64, 5000u64, 4000u64, 4000u64, 10000u64, 2u32)
+    assert backwards == 0u32
+
+    // Clamped at 10000 (100.00%)
+    let clamped = blood_task_mgr.metrics.compute_cpu_delta_x100(0u64, 0u64, 90000u64, 90000u64, 10000u64, 1u32)
+    assert clamped == 10000u32
+}
+
+// ---- 5. Formatting & JSON escaping ----
+
+test "metrics format_mb_x10 format_pct_x100 json_escape" {
+    assert blood_task_mgr.metrics.format_mb_x10(0u64) == "0.0"
+    assert blood_task_mgr.metrics.format_mb_x10(1048576u64) == "1.0"
+    assert blood_task_mgr.metrics.format_mb_x10(10485760u64) == "10.0"
+    assert blood_task_mgr.metrics.format_mb_x10(1572864u64) == "1.5"
+
+    assert blood_task_mgr.metrics.format_pct_x100(0u32) == "0.00"
+    assert blood_task_mgr.metrics.format_pct_x100(1234u32) == "12.34"
+    assert blood_task_mgr.metrics.format_pct_x100(10000u32) == "100.00"
+
+    let escaped = blood_task_mgr.metrics.json_escape("a\"b\\c\nd\te")
+    assert escaped == "a\\\"b\\\\c\\nd\\te"
+    assert blood_task_mgr.metrics.json_escape("plain") == "plain"
+}
+
+// ---- 6. filter_processes ----
+
+test "metrics filter_processes" {
+    let items: Vec<blood_task_mgr.metrics.ProcessEntry> = Vec.new<blood_task_mgr.metrics.ProcessEntry>()
+    items.push(make_proc(10u32, "Alpha.exe", 10485760u64, 5242880u64, 4u32, 100u32))
+    items.push(make_proc(20u32, "beta.exe", 20971520u64, 10485760u64, 8u32, 500u32))
+    items.push(make_proc(30u32, "GammaApp.exe", 31457280u64, 15728640u64, 2u32, 250u32))
+
+    // Empty query returns all
+    let all = blood_task_mgr.metrics.filter_processes(items.view_of(), "")
+    assert all.len() == 3u64
+
+    // Case-insensitive match
+    let matched = blood_task_mgr.metrics.filter_processes(items.view_of(), "ALPHA")
+    assert matched.len() == 1u64
+    assert matched[0].pid == 10u32
+
+    let matched2 = blood_task_mgr.metrics.filter_processes(items.view_of(), "gamma")
+    assert matched2.len() == 1u64
+    assert matched2[0].pid == 30u32
+
+    // Non-matching query returns empty
+    let none = blood_task_mgr.metrics.filter_processes(items.view_of(), "does_not_exist_xyz")
+    assert none.len() == 0u64
+}
+
+// ---- 7. sort_processes ----
+
+test "metrics sort_processes" {
+    let items: Vec<blood_task_mgr.metrics.ProcessEntry> = Vec.new<blood_task_mgr.metrics.ProcessEntry>()
+    items.push(make_proc(30u32, "charlie.exe", 10485760u64, 1000u64, 2u32, 200u32))
+    items.push(make_proc(10u32, "alpha.exe", 31457280u64, 3000u64, 6u32, 50u32))
+    items.push(make_proc(20u32, "bravo.exe", 20971520u64, 2000u64, 4u32, 800u32))
+
+    // Pid Asc
+    blood_task_mgr.metrics.sort_processes(mut items, .Pid, .Asc)
+    assert items[0].pid == 10u32
+    assert items[1].pid == 20u32
+    assert items[2].pid == 30u32
+
+    // Pid Desc
+    blood_task_mgr.metrics.sort_processes(mut items, .Pid, .Desc)
+    assert items[0].pid == 30u32
+    assert items[1].pid == 20u32
+    assert items[2].pid == 10u32
+
+    // Name Asc
+    blood_task_mgr.metrics.sort_processes(mut items, .Name, .Asc)
+    assert items[0].name == "alpha.exe"
+    assert items[1].name == "bravo.exe"
+    assert items[2].name == "charlie.exe"
+
+    // Name Desc
+    blood_task_mgr.metrics.sort_processes(mut items, .Name, .Desc)
+    assert items[0].name == "charlie.exe"
+    assert items[1].name == "bravo.exe"
+    assert items[2].name == "alpha.exe"
+
+    // WorkingSetMb Desc
+    blood_task_mgr.metrics.sort_processes(mut items, .WorkingSetMb, .Desc)
+    assert items[0].pid == 10u32
+    assert items[1].pid == 20u32
+    assert items[2].pid == 30u32
+
+    // Cpu Desc
+    blood_task_mgr.metrics.sort_processes(mut items, .Cpu, .Desc)
+    assert items[0].pid == 20u32
+    assert items[1].pid == 30u32
+    assert items[2].pid == 10u32
+}
+
+// ---- 8. snapshot_to_json ----
+
+test "metrics snapshot_to_json contains expected keys" {
+    let summary = blood_task_mgr.metrics.SystemSummary {
+        total_mem_bytes: 17179869184u64,
+        avail_mem_bytes: 8589934592u64,
+        used_mem_bytes: 8589934592u64,
+        mem_load_pct: 50u32,
+        cpu_count: 8u32,
+        process_count: 1u32,
+        thread_count: 4u32,
+        handle_count: 10u32,
+        sys_cpu_pct_x100: 1234u32,
+        gpu_util_pct: 5u32,
+        gpu_name: "Test GPU",
+        gpu_mem_used_mb: 128u64,
+        gpu_mem_total_mb: 4096u64,
+    }
+    let items: Vec<blood_task_mgr.metrics.ProcessEntry> = Vec.new<blood_task_mgr.metrics.ProcessEntry>()
+    items.push(make_proc(555u32, "sample.exe", 10485760u64, 5242880u64, 4u32, 321u32))
+
+    let json = blood_task_mgr.metrics.snapshot_to_json(summary, items.view_of())
+    assert json.starts_with("{")
+    assert json.ends_with("}")
+    assert json.contains("\"system\"")
+    assert json.contains("\"processes\"")
+    assert json.contains("\"pid\"")
+    assert json.contains("\"name\"")
+    assert json.contains("555")
+    assert json.contains("sample.exe")
+}
+
+// ---- 9. Graceful-close / terminate flow STRICTLY on throwaway dummy ----
+
+test "safety graceful close and terminate on throwaway dummy" {
+    provide { TestProcWin32 } {
+        let self_pid = TestProcWin32.GetCurrentProcessId()
+        assert self_pid > 4u32
+
+        let cmd = test_utf8_to_utf16("cmd.exe /c ping -n 20 127.0.0.1 >nul")
+        let si = TestStartupInfoW {
+            cb: 104u32,
+            lpReserved: 0u64,
+            lpDesktop: 0u64,
+            lpTitle: 0u64,
+            dwX: 0u32,
+            dwY: 0u32,
+            dwXSize: 0u32,
+            dwYSize: 0u32,
+            dwXCountChars: 0u32,
+            dwYCountChars: 0u32,
+            dwFillAttribute: 0u32,
+            dwFlags: 0u32,
+            wShowWindow: 0u16,
+            cbReserved2: 0u16,
+            lpReserved2: 0u64,
+            hStdInput: 0u64,
+            hStdOutput: 0u64,
+            hStdError: 0u64,
+        }
+        let pi = TestProcessInfo {
+            hProcess: 0u64,
+            hThread: 0u64,
+            dwProcessId: 0u32,
+            dwThreadId: 0u32,
+        }
+
+        let created = TestProcWin32.CreateProcessW(
+            0u64,
+            mut cmd.items.slice_mut(0, cmd.len()),
+            0u64,
+            0u64,
+            0i32,
+            CREATE_NO_WINDOW,
+            0u64,
+            0u64,
+            si,
+            mut pi,
+        )
+        assert created != 0i32
+        assert pi.hProcess != 0u64
+        assert pi.dwProcessId > 4u32
+        assert pi.dwProcessId != self_pid
+
+        let dummy_pid = pi.dwProcessId
+
+        // Track checks in locals so cleanup ALWAYS executes before any assert
+        let not_critical = !blood_task_mgr.safety.is_critical_process(dummy_pid, self_pid, "cmd.exe", "")
+        let unconfirmed_err = match blood_task_mgr.safety.validate_termination(dummy_pid, self_pid, "cmd.exe", "", false) {
+            .Err(.ConfirmationRequired) => true,
+            _ => false,
+        }
+
+        let refused_ok = false
+        let graceful_no_crash = true
+        let forced_ok = false
+        let exited_ok = false
+
+        provide { blood_task_mgr.safety.SafetyWin32, blood_task_mgr.safety.SafetyCbSyms } {
+            let refused = blood_task_mgr.safety.force_terminate_pid(dummy_pid, self_pid, "cmd.exe", "", false)
+            refused_ok = match refused {
+                .Refused(.ConfirmationRequired) => true,
+                _ => false,
+            }
+
+            // Console process has no top-level window; call must return cleanly without hanging
+            let _ = blood_task_mgr.safety.graceful_close_pid(dummy_pid, 150u32)
+
+            // Confirmed force-terminate on OUR throwaway dummy only
+            let outcome = blood_task_mgr.safety.force_terminate_pid(dummy_pid, self_pid, "cmd.exe", "", true)
+            forced_ok = match outcome {
+                .TerminatedForced => true,
+                .ClosedGracefully => true,
+                _ => false,
+            }
+        }
+
+        // Always wait & ensure dummy is dead, then close handles
+        let wr = TestProcWin32.WaitForSingleObject(pi.hProcess, 2000u32)
+        if wr != WAIT_OBJECT_0 {
+            let _ = TestProcWin32.TerminateProcess(pi.hProcess, 1u32)
+            let wr2 = TestProcWin32.WaitForSingleObject(pi.hProcess, 2000u32)
+            exited_ok = wr2 == WAIT_OBJECT_0
+        } else {
+            exited_ok = true
+        }
+        if pi.hThread != 0u64 {
+            let _ = TestProcWin32.CloseHandle(pi.hThread)
+        }
+        if pi.hProcess != 0u64 {
+            let _ = TestProcWin32.CloseHandle(pi.hProcess)
+        }
+
+        assert not_critical
+        assert unconfirmed_err
+        assert refused_ok
+        assert graceful_no_crash
+        assert forced_ok
+        assert exited_ok
+    }
+}

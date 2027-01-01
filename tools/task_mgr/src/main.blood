@@ -1,0 +1,1459 @@
+/// Blood Task Manager — Pure Blood 0.0.26 Win64 single-EXE process monitor & CLI tool.
+///
+/// Key architectural invariants:
+///   - Single-EXE WndProc via `@export("task_mgr_wnd_proc")` + `extern service` `@c_symbol` + `CFn.raw()`
+///     (NEVER calls `com_callback_alloc_from_exports`).
+///   - Defensive guards against `#7593` (trapped `@export` returns `0`).
+///   - Zero busy-spin: `GetMessageA` sleeps until Win32 input or 1500ms `WM_TIMER`.
+///   - Double-buffered offscreen backbuffer blit on `WM_PAINT` for zero-flicker rendering.
+///   - Mailbox-driven event relay between `@export` WndProc and `main()` event loop:
+///     zero Blood heap allocations or struct aliasing inside the `@export` callback.
+///   - Mandatory `MessageBoxW` confirmation modal and `validate_termination` / `is_critical_process`
+///     guard before EVERY close or force-terminate action.
+namespace blood_task_mgr.main
+
+// ---- Local Constants ----
+pub const APP_VERSION: str = "blood-task-mgr 0.1.0"
+pub const APP_TITLE: str = "Blood Task Manager"
+pub const TIMER_REFRESH_ID: u64 = 1u64
+pub const TIMER_REFRESH_MS: u32 = 1500u32
+pub const JSON_SAMPLE_SLEEP_MS: u32 = 150u32
+pub const GRACEFUL_TIMEOUT_MS: u32 = 3000u32
+
+pub const ID_SEARCH_EDIT: u64 = 1001u64
+pub const ID_BTN_GRACEFUL: u64 = 1002u64
+pub const ID_BTN_FORCE: u64 = 1003u64
+pub const ID_BTN_REFRESH: u64 = 1004u64
+
+pub const EN_CHANGE: u64 = 0x0300u64
+
+pub const MB_OK: u32 = 0x00000000u32
+pub const MB_YESNO: u32 = 0x00000004u32
+pub const MB_ICONERROR: u32 = 0x00000010u32
+pub const MB_ICONWARNING: u32 = 0x00000030u32
+pub const MB_ICONINFORMATION: u32 = 0x00000040u32
+pub const MB_DEFBUTTON2: u32 = 0x00000100u32
+pub const IDYES: i32 = 6i32
+
+pub const VK_UP: u64 = 0x26u64
+pub const VK_DOWN: u64 = 0x28u64
+pub const VK_PRIOR: u64 = 0x21u64
+pub const VK_NEXT: u64 = 0x22u64
+pub const VK_HOME: u64 = 0x24u64
+pub const VK_END: u64 = 0x23u64
+pub const VK_F5: u64 = 0x74u64
+pub const VK_DELETE: u64 = 0x2Eu64
+
+// ---- Mailbox Layout (HeapAlloc zeroed block stored in GWLP_USERDATA) ----
+// Using fixed u64 slots avoids any GC/lifetime aliasing inside the @export WndProc.
+const MAILBOX_BYTES: u64 = 16u64 * 8u64
+const MAILBOX_MAGIC: u64 = 0x424C544D00000001u64
+
+const MB_FONT_UI: u64 = 0u64
+const MB_EDIT_BRUSH: u64 = 8u64
+const MB_BACK_DC: u64 = 16u64
+const MB_CLIENT_W: u64 = 24u64
+const MB_CLIENT_H: u64 = 32u64
+const MB_EV_FLAGS: u64 = 40u64
+const MB_EV_CMD_ID: u64 = 48u64
+const MB_EV_CLICK_X: u64 = 56u64
+const MB_EV_CLICK_Y: u64 = 64u64
+const MB_EV_WHEEL: u64 = 72u64
+const MB_EV_KEY: u64 = 80u64
+const MB_EV_DPI: u64 = 88u64
+const MB_EDIT_HWND: u64 = 96u64
+const MB_MIN_W: u64 = 104u64
+const MB_MIN_H: u64 = 112u64
+const MB_MAGIC: u64 = 120u64
+
+const EV_RESIZE: u64 = 1u64
+const EV_TIMER: u64 = 2u64
+const EV_CLICK: u64 = 4u64
+const EV_WHEEL: u64 = 8u64
+const EV_KEY: u64 = 16u64
+const EV_DPI: u64 = 32u64
+const EV_CMD: u64 = 64u64
+const EV_SEARCH: u64 = 128u64
+
+// ---- Extra Win32 Imports Not Already in blood_task_mgr.ui_kit.Win32 ----
+extern service TaskMgrCliWin32 {
+    fn Sleep(ms: u32) = "Sleep";
+    fn GetCommandLineW() -> u64 = "GetCommandLineW";
+    fn CommandLineToArgvW(cmdline: u64, mut num_args: i32) -> u64 = "CommandLineToArgvW";
+    fn LocalFree(hmem: u64) -> u64 = "LocalFree";
+    fn MessageBoxW(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], u_type: u32) -> i32 = "MessageBoxW";
+    fn SendMessageW_u16(hwnd: u64, msg: u32, wp: u64, @ptr lp: [u16]) -> i64 = "SendMessageW";
+    fn GetClientRect_cb(hwnd: u64, mut rc: blood_task_mgr.ui_kit.RECT) -> i32 = "GetClientRect";
+}
+
+// ---- Single-EXE Safe WndProc Export + @c_symbol Link-Time Binding ----
+// Guard against #7593: validate hwnd, mailbox pointer, and magic before touching memory.
+
+@export("task_mgr_wnd_proc")
+pub fn task_mgr_wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    if hwnd == 0u64 {
+        return 0i64
+    }
+    provide { std.Unsafe } {
+        provide { blood_task_mgr.ui_kit.Win32 } {
+            if msg == blood_task_mgr.ui_kit.WM_DESTROY {
+                let _ = blood_task_mgr.ui_kit.Win32.KillTimer(hwnd, TIMER_REFRESH_ID)
+                blood_task_mgr.ui_kit.Win32.PostQuitMessage(0i32)
+                return 0i64
+            }
+            if msg == blood_task_mgr.ui_kit.WM_ERASEBKGND {
+                return 1i64
+            }
+            let mb = blood_task_mgr.ui_kit.Win32.GetWindowLongPtrA(hwnd, blood_task_mgr.ui_kit.GWLP_USERDATA)
+            let valid = mb != 0u64 && blood_task_mgr.ui_kit.read_u64_raw(mb + MB_MAGIC) == MAILBOX_MAGIC
+            if !valid {
+                return blood_task_mgr.ui_kit.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_GETMINMAXINFO {
+                if lp != 0i64 {
+                    let base = lp.to_u64()
+                    let min_w = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_MIN_W).to_i32()
+                    let min_h = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_MIN_H).to_i32()
+                    if min_w > 0i32 { blood_task_mgr.ui_kit.write_i32_raw(base + 24u64, min_w) }
+                    if min_h > 0i32 { blood_task_mgr.ui_kit.write_i32_raw(base + 28u64, min_h) }
+                }
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_PAINT {
+                let ps = blood_task_mgr.ui_kit.PAINTSTRUCT {
+                    hdc: 0u64,
+                    fErase: 0i32,
+                    rcPaint: blood_task_mgr.ui_kit.RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 },
+                    fRestore: 0i32,
+                    fIncUpdate: 0i32,
+                    rgbReserved: [0u8; 32],
+                }
+                let hdc = blood_task_mgr.ui_kit.Win32.BeginPaint(hwnd, mut ps)
+                if hdc != 0u64 {
+                    let back_dc = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_BACK_DC)
+                    let cw = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_CLIENT_W).to_i32()
+                    let ch = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_CLIENT_H).to_i32()
+                    if back_dc != 0u64 && cw > 0i32 && ch > 0i32 {
+                        let _ = blood_task_mgr.ui_kit.Win32.BitBlt(hdc, 0i32, 0i32, cw, ch, back_dc, 0i32, 0i32, blood_task_mgr.ui_kit.SRCCOPY)
+                    } else {
+                        let rc = blood_task_mgr.ui_kit.RECT {
+                            left: 0i32,
+                            top: 0i32,
+                            right: if cw > 0i32 { cw } else { 1i32 },
+                            bottom: if ch > 0i32 { ch } else { 1i32 },
+                        }
+                        let br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(blood_task_mgr.ui_kit.COL_BG)
+                        let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, rc, br)
+                        let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(br)
+                    }
+                    let _ = blood_task_mgr.ui_kit.Win32.EndPaint(hwnd, ps)
+                }
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_DRAWITEM {
+                if lp != 0i64 {
+                    let base = lp.to_u64()
+                    let ctl_type = blood_task_mgr.ui_kit.read_u32_raw(base)
+                    if ctl_type == blood_task_mgr.ui_kit.ODT_BUTTON {
+                        let ctl_id = blood_task_mgr.ui_kit.read_u32_raw(base + 4u64)
+                        let item_id = blood_task_mgr.ui_kit.read_u32_raw(base + 8u64)
+                        let item_action = blood_task_mgr.ui_kit.read_u32_raw(base + 12u64)
+                        let item_state = blood_task_mgr.ui_kit.read_u32_raw(base + 16u64)
+                        let hwnd_item = blood_task_mgr.ui_kit.read_u64_raw(base + 24u64)
+                        let h_dc = blood_task_mgr.ui_kit.read_u64_raw(base + 32u64)
+                        let rc_left = blood_task_mgr.ui_kit.read_i32_raw(base + 40u64)
+                        let rc_top = blood_task_mgr.ui_kit.read_i32_raw(base + 44u64)
+                        let rc_right = blood_task_mgr.ui_kit.read_i32_raw(base + 48u64)
+                        let rc_bottom = blood_task_mgr.ui_kit.read_i32_raw(base + 52u64)
+                        let item_data = blood_task_mgr.ui_kit.read_u64_raw(base + 56u64)
+                        let dis = blood_task_mgr.ui_kit.DRAWITEMSTRUCT {
+                            CtlType: ctl_type,
+                            CtlID: ctl_id,
+                            itemID: item_id,
+                            itemAction: item_action,
+                            itemState: item_state,
+                            hwndItem: hwnd_item,
+                            hDC: h_dc,
+                            rcItem: blood_task_mgr.ui_kit.RECT { left: rc_left, top: rc_top, right: rc_right, bottom: rc_bottom },
+                            itemData: item_data,
+                        }
+                        let font_ui = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_FONT_UI)
+                        let cid = ctl_id.to_u64()
+                        if cid == ID_BTN_FORCE {
+                            blood_task_mgr.ui_kit.draw_solid_button(dis, font_ui, 0x26173Bu32, blood_task_mgr.ui_kit.COL_DANGER, blood_task_mgr.ui_kit.COL_TEXT)
+                        } else if cid == ID_BTN_GRACEFUL {
+                            blood_task_mgr.ui_kit.draw_solid_button(dis, font_ui, 0x16293Au32, blood_task_mgr.ui_kit.COL_WARNING, blood_task_mgr.ui_kit.COL_TEXT)
+                        } else {
+                            blood_task_mgr.ui_kit.draw_solid_button(dis, font_ui, blood_task_mgr.ui_kit.COL_BTN, blood_task_mgr.ui_kit.COL_BORDER, blood_task_mgr.ui_kit.COL_TEXT)
+                        }
+                        return 1i64
+                    }
+                }
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_CTLCOLOREDIT {
+                let edit_hwnd = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EDIT_HWND)
+                let ctl_hwnd = lp.to_u64()
+                if edit_hwnd == 0u64 || ctl_hwnd == edit_hwnd {
+                    let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(wp, blood_task_mgr.ui_kit.COL_TEXT)
+                    let _ = blood_task_mgr.ui_kit.Win32.SetBkColor(wp, blood_task_mgr.ui_kit.COL_SUBPANEL)
+                    let br = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EDIT_BRUSH)
+                    if br != 0u64 {
+                        return br.to_i64()
+                    }
+                }
+                return blood_task_mgr.ui_kit.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_CTLCOLORSTATIC {
+                let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(wp, blood_task_mgr.ui_kit.COL_MUTED)
+                let _ = blood_task_mgr.ui_kit.Win32.SetBkColor(wp, blood_task_mgr.ui_kit.COL_BG)
+                let br = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EDIT_BRUSH)
+                if br != 0u64 {
+                    return br.to_i64()
+                }
+                return blood_task_mgr.ui_kit.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_SIZE {
+                let cw = lp.to_u64() & 0xFFFFu64
+                let ch = (lp.to_u64() >> 16) & 0xFFFFu64
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_CLIENT_W, cw)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_CLIENT_H, ch)
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_RESIZE)
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_TIMER {
+                if wp == TIMER_REFRESH_ID {
+                    let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_TIMER)
+                }
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_COMMAND {
+                let id = wp & 0xFFFFu64
+                let code = (wp >> 16) & 0xFFFFu64
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                if id == ID_SEARCH_EDIT && code == EN_CHANGE {
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_SEARCH)
+                    return 0i64
+                }
+                if id == ID_BTN_GRACEFUL || id == ID_BTN_FORCE || id == ID_BTN_REFRESH {
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_CMD_ID, id)
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_CMD)
+                    return 0i64
+                }
+                return blood_task_mgr.ui_kit.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_LBUTTONDOWN {
+                let raw_x = (lp.to_u64() & 0xFFFFu64).to_u16().to_i16().to_i64()
+                let raw_y = ((lp.to_u64() >> 16) & 0xFFFFu64).to_u16().to_i16().to_i64()
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_CLICK_X, raw_x.to_u64())
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_CLICK_Y, raw_y.to_u64())
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_CLICK)
+                let _ = blood_task_mgr.ui_kit.Win32.SetFocus(hwnd)
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_MOUSEWHEEL {
+                let delta = ((wp >> 16) & 0xFFFFu64).to_u16().to_i16().to_i64()
+                let prev = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_WHEEL).to_i64()
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_WHEEL, (prev + delta).to_u64())
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_WHEEL)
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_KEYDOWN {
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_KEY, wp)
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_KEY)
+                return 0i64
+            }
+
+            if msg == blood_task_mgr.ui_kit.WM_DPICHANGED {
+                let dpi = wp & 0xFFFFu64
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_DPI, if dpi == 0u64 { 96u64 } else { dpi })
+                let _ = blood_task_mgr.ui_kit.apply_dpi_changed(hwnd, wp, lp)
+                let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, flags | EV_DPI)
+                return 0i64
+            }
+
+            blood_task_mgr.ui_kit.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+extern service TaskMgrWndProcSym {
+    @c_symbol("task_mgr_wnd_proc")
+    fn get_wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+// ---- CLI Helpers ----
+
+fn println_stdout(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) catch { e => std.sys.Stdio.eprintln("stdout err: $e") }
+}
+
+fn read_utf16_cstr_ptr(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 { return "" }
+    let buf = Vec.with_capacity<u16>(64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let ch = std.ffi.Ptr.read<u16>(std.ffi.Ptr.from_raw<u16>(ptr + i * 2u64))
+        if ch == 0u16 { break }
+        buf.push(ch)
+        i += 1u64
+    }
+    blood_task_mgr.ui_kit.utf16_slice_to_str(buf.view_of())
+}
+
+fn parse_cli_args() -> Vec<str> needs { TaskMgrCliWin32, std.Unsafe } {
+    let out = Vec.new<str>()
+    let cmd = TaskMgrCliWin32.GetCommandLineW()
+    if cmd == 0u64 { return out }
+    let argc: i32 = 0i32
+    let argv = TaskMgrCliWin32.CommandLineToArgvW(cmd, mut argc)
+    if argv == 0u64 { return out }
+    let i: i32 = 0i32
+    while i < argc {
+        let p = blood_task_mgr.ui_kit.read_u64_raw(argv + i.to_u64() * 8u64)
+        out.push(read_utf16_cstr_ptr(p))
+        i += 1i32
+    }
+    let _ = TaskMgrCliWin32.LocalFree(argv)
+    out
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    println_stdout("Blood Task Manager ($APP_VERSION)")
+    println_stdout("Usage: blood_task_mgr [OPTIONS]")
+    println_stdout("")
+    println_stdout("Options:")
+    println_stdout("  -h, --help      Show this help message and exit")
+    println_stdout("  -v, --version   Show version information and exit")
+    println_stdout("      --json      Capture a process/system snapshot as JSON and exit")
+    println_stdout("")
+    println_stdout("Without flags, launches the dark-themed Win32 Task Manager GUI.")
+}
+
+// ---- GUI Layout & State ----
+
+struct LayoutMetrics {
+    pub cw: i32
+    pub ch: i32
+    pub pad: i32
+    pub toolbar_y: i32
+    pub toolbar_h: i32
+    pub table_top: i32
+    pub header_h: i32
+    pub row_h: i32
+    pub status_h: i32
+    pub table_bottom: i32
+    pub visible_rows: i32
+    pub col_x: [i32; 7]
+    pub col_w: [i32; 7]
+}
+
+fn compute_layout(cw: i32, ch: i32, dpi: u32) -> LayoutMetrics {
+    let pad = blood_task_mgr.ui_kit.scale_dpi(12i32, dpi)
+    let toolbar_y = blood_task_mgr.ui_kit.scale_dpi(12i32, dpi)
+    let toolbar_h = blood_task_mgr.ui_kit.scale_dpi(32i32, dpi)
+    let table_top = toolbar_y + toolbar_h + blood_task_mgr.ui_kit.scale_dpi(10i32, dpi)
+    let header_h = blood_task_mgr.ui_kit.scale_dpi(28i32, dpi)
+    let row_h = blood_task_mgr.ui_kit.scale_dpi(24i32, dpi)
+    let status_h = blood_task_mgr.ui_kit.scale_dpi(30i32, dpi)
+    let table_bottom = ch - status_h - blood_task_mgr.ui_kit.scale_dpi(8i32, dpi)
+    let body_h = table_bottom - (table_top + header_h)
+    let visible_rows = if body_h > 0i32 && row_h > 0i32 { body_h / row_h } else { 0i32 }
+
+    let total_w = cw - pad * 2i32
+    let w_pid = blood_task_mgr.ui_kit.scale_dpi(72i32, dpi)
+    let w_cpu = blood_task_mgr.ui_kit.scale_dpi(76i32, dpi)
+    let w_priv = blood_task_mgr.ui_kit.scale_dpi(104i32, dpi)
+    let w_ws = blood_task_mgr.ui_kit.scale_dpi(112i32, dpi)
+    let w_thr = blood_task_mgr.ui_kit.scale_dpi(72i32, dpi)
+    let w_stat = blood_task_mgr.ui_kit.scale_dpi(96i32, dpi)
+    let fixed = w_pid + w_cpu + w_priv + w_ws + w_thr + w_stat
+    let w_name_raw = total_w - fixed
+    let w_name = if w_name_raw < blood_task_mgr.ui_kit.scale_dpi(140i32, dpi) {
+        blood_task_mgr.ui_kit.scale_dpi(140i32, dpi)
+    } else {
+        w_name_raw
+    }
+
+    let x0 = pad
+    let x1 = x0 + w_name
+    let x2 = x1 + w_pid
+    let x3 = x2 + w_cpu
+    let x4 = x3 + w_priv
+    let x5 = x4 + w_ws
+    let x6 = x5 + w_thr
+
+    LayoutMetrics {
+        cw: cw,
+        ch: ch,
+        pad: pad,
+        toolbar_y: toolbar_y,
+        toolbar_h: toolbar_h,
+        table_top: table_top,
+        header_h: header_h,
+        row_h: row_h,
+        status_h: status_h,
+        table_bottom: table_bottom,
+        visible_rows: visible_rows,
+        col_x: [x0, x1, x2, x3, x4, x5, x6],
+        col_w: [w_name, w_pid, w_cpu, w_priv, w_ws, w_thr, w_stat],
+    }
+}
+
+fn col_from_index(idx: i32) -> blood_task_mgr.metrics.SortColumn {
+    if idx == 0i32 { .Name }
+    else if idx == 1i32 { .Pid }
+    else if idx == 2i32 { .Cpu }
+    else if idx == 3i32 { .PrivateMb }
+    else if idx == 4i32 { .WorkingSetMb }
+    else if idx == 5i32 { .Threads }
+    else { .Status }
+}
+
+fn col_index(col: blood_task_mgr.metrics.SortColumn) -> i32 {
+    match col {
+        .Name => 0i32,
+        .Pid => 1i32,
+        .Cpu => 2i32,
+        .PrivateMb => 3i32,
+        .WorkingSetMb => 4i32,
+        .Threads => 5i32,
+        .Status => 6i32,
+    }
+}
+
+fn col_title(idx: i32) -> str {
+    if idx == 0i32 { "Name" }
+    else if idx == 1i32 { "PID" }
+    else if idx == 2i32 { "CPU %" }
+    else if idx == 3i32 { "Private MB" }
+    else if idx == 4i32 { "Working Set MB" }
+    else if idx == 5i32 { "Threads" }
+    else { "Status" }
+}
+
+fn col_align(idx: i32) -> u32 {
+    if idx == 0i32 || idx == 6i32 {
+        blood_task_mgr.ui_kit.DT_LEFT
+    } else {
+        blood_task_mgr.ui_kit.DT_RIGHT
+    }
+}
+
+fn sort_col_eq(a: blood_task_mgr.metrics.SortColumn, b: blood_task_mgr.metrics.SortColumn) -> bool {
+    col_index(a) == col_index(b)
+}
+
+struct AppState {
+    pub hwnd: u64
+    pub mailbox: u64
+    pub search_hwnd: u64
+    pub btn_graceful: u64
+    pub btn_force: u64
+    pub btn_refresh: u64
+    pub font_ui: u64
+    pub font_bold: u64
+    pub font_mono: u64
+    pub edit_brush: u64
+    pub back_dc: u64
+    pub back_bmp: u64
+    pub back_old_bmp: u64
+    pub back_w: i32
+    pub back_h: i32
+    pub dpi: u32
+    pub self_pid: u32
+    pub palette: blood_task_mgr.ui_kit.UiPalette
+    pub cache: blood_task_mgr.win32_proc.ProcSampleCache
+    pub summary: blood_task_mgr.metrics.SystemSummary
+    pub all_procs: Vec<blood_task_mgr.metrics.ProcessEntry>
+    pub view_procs: Vec<blood_task_mgr.metrics.ProcessEntry>
+    pub search_query: str
+    pub sort_col: blood_task_mgr.metrics.SortColumn
+    pub sort_dir: blood_task_mgr.metrics.SortDir
+    pub selected_pid: u32
+    pub scroll_row: i32
+    pub status_msg: str
+}
+
+fn empty_summary() -> blood_task_mgr.metrics.SystemSummary {
+    blood_task_mgr.metrics.SystemSummary {
+        total_mem_bytes: 0u64,
+        avail_mem_bytes: 0u64,
+        used_mem_bytes: 0u64,
+        mem_load_pct: 0u32,
+        cpu_count: 1u32,
+        process_count: 0u32,
+        thread_count: 0u32,
+        handle_count: 0u32,
+        sys_cpu_pct_x100: 0u32,
+        gpu_util_pct: 0u32,
+        gpu_name: "",
+        gpu_mem_used_mb: 0u64,
+        gpu_mem_total_mb: 0u64,
+    }
+}
+
+fn find_selected_index(view: [blood_task_mgr.metrics.ProcessEntry], pid: u32) -> i32 {
+    if pid == 0u32 { return -1i32 }
+    let i: u64 = 0u64
+    while i < view.len() {
+        if view[i].pid == pid {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+fn clamp_scroll(mut state: AppState, lay: LayoutMetrics) {
+    let total = state.view_procs.len().to_i32()
+    let max_scroll = if total > lay.visible_rows { total - lay.visible_rows } else { 0i32 }
+    if state.scroll_row > max_scroll { state.scroll_row = max_scroll }
+    if state.scroll_row < 0i32 { state.scroll_row = 0i32 }
+}
+
+fn ensure_selected_visible(mut state: AppState, lay: LayoutMetrics) {
+    let idx = find_selected_index(state.view_procs.view_of(), state.selected_pid)
+    if idx < 0i32 { return }
+    if idx < state.scroll_row {
+        state.scroll_row = idx
+    } else if lay.visible_rows > 0i32 && idx >= state.scroll_row + lay.visible_rows {
+        state.scroll_row = idx - lay.visible_rows + 1i32
+    }
+    clamp_scroll(mut state, lay)
+}
+
+fn rebuild_view(mut state: AppState) {
+    let filtered = blood_task_mgr.metrics.filter_processes(state.all_procs.view_of(), state.search_query)
+    blood_task_mgr.metrics.sort_processes(mut filtered, state.sort_col, state.sort_dir)
+    state.view_procs = filtered
+    if state.selected_pid != 0u32 && find_selected_index(state.view_procs.view_of(), state.selected_pid) < 0i32 {
+        state.selected_pid = 0u32
+    }
+}
+
+fn read_search_text(state: AppState) -> str needs { blood_task_mgr.ui_kit.Win32 } {
+    if state.search_hwnd == 0u64 { return "" }
+    let buf = Vec.filled<u16>(256, 0u16)
+    let n = blood_task_mgr.ui_kit.Win32.GetWindowTextW(state.search_hwnd, mut buf.items.slice_mut(0, 256), 256i32)
+    if n <= 0i32 { return "" }
+    blood_task_mgr.ui_kit.utf16_slice_to_str(buf.view_of())
+}
+
+fn show_msgbox(hwnd: u64, title: str, body: str, flags: u32) -> i32 needs { TaskMgrCliWin32 } {
+    let w_body = blood_task_mgr.ui_kit.utf8_to_utf16_vec(body)
+    let w_title = blood_task_mgr.ui_kit.utf8_to_utf16_vec(title)
+    defer blood_task_mgr.ui_kit.keep(w_body)
+    defer blood_task_mgr.ui_kit.keep(w_title)
+    TaskMgrCliWin32.MessageBoxW(hwnd, w_body.view_of(), w_title.view_of(), flags)
+}
+
+fn destroy_backbuffer(mut state: AppState) needs { blood_task_mgr.ui_kit.Win32 } {
+    if state.back_dc != 0u64 {
+        if state.back_old_bmp != 0u64 {
+            let _ = blood_task_mgr.ui_kit.Win32.SelectObject(state.back_dc, state.back_old_bmp)
+            state.back_old_bmp = 0u64
+        }
+        if state.back_bmp != 0u64 {
+            let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.back_bmp)
+            state.back_bmp = 0u64
+        }
+        let _ = blood_task_mgr.ui_kit.Win32.DeleteDC(state.back_dc)
+        state.back_dc = 0u64
+    }
+    state.back_w = 0i32
+    state.back_h = 0i32
+}
+
+fn ensure_backbuffer(mut state: AppState, cw: i32, ch: i32) needs { blood_task_mgr.ui_kit.Win32, std.Unsafe } {
+    if cw <= 0i32 || ch <= 0i32 { return }
+    if state.back_dc != 0u64 && state.back_w == cw && state.back_h == ch {
+        return
+    }
+    destroy_backbuffer(mut state)
+    let wdc = blood_task_mgr.ui_kit.Win32.GetDC(state.hwnd)
+    if wdc == 0u64 { return }
+    let mdc = blood_task_mgr.ui_kit.Win32.CreateCompatibleDC(wdc)
+    let bmp = blood_task_mgr.ui_kit.Win32.CreateCompatibleBitmap(wdc, cw, ch)
+    let _ = blood_task_mgr.ui_kit.Win32.ReleaseDC(state.hwnd, wdc)
+    if mdc == 0u64 || bmp == 0u64 {
+        if bmp != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(bmp) }
+        if mdc != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteDC(mdc) }
+        return
+    }
+    let old = blood_task_mgr.ui_kit.Win32.SelectObject(mdc, bmp)
+    state.back_dc = mdc
+    state.back_bmp = bmp
+    state.back_old_bmp = old
+    state.back_w = cw
+    state.back_h = ch
+    blood_task_mgr.ui_kit.write_u64_raw(state.mailbox + MB_BACK_DC, mdc)
+}
+
+fn layout_child_controls(state: AppState, cw: i32, ch: i32) needs { blood_task_mgr.ui_kit.Win32 } {
+    let d = state.dpi
+    let pad = blood_task_mgr.ui_kit.scale_dpi(12i32, d)
+    let y = blood_task_mgr.ui_kit.scale_dpi(12i32, d)
+    let h = blood_task_mgr.ui_kit.scale_dpi(32i32, d)
+    let gap = blood_task_mgr.ui_kit.scale_dpi(8i32, d)
+    let w_refresh = blood_task_mgr.ui_kit.scale_dpi(88i32, d)
+    let w_force = blood_task_mgr.ui_kit.scale_dpi(132i32, d)
+    let w_grace = blood_task_mgr.ui_kit.scale_dpi(156i32, d)
+
+    let x_refresh = cw - pad - w_refresh
+    let x_force = x_refresh - gap - w_force
+    let x_grace = x_force - gap - w_grace
+    let search_w_raw = x_grace - gap - pad
+    let search_w = if search_w_raw < blood_task_mgr.ui_kit.scale_dpi(140i32, d) {
+        blood_task_mgr.ui_kit.scale_dpi(140i32, d)
+    } else {
+        search_w_raw
+    }
+
+    let _ = ch
+    let _ = blood_task_mgr.ui_kit.Win32.MoveWindow(state.search_hwnd, pad, y + blood_task_mgr.ui_kit.scale_dpi(2i32, d), search_w, h - blood_task_mgr.ui_kit.scale_dpi(4i32, d), 1i32)
+    let _ = blood_task_mgr.ui_kit.Win32.MoveWindow(state.btn_graceful, x_grace, y, w_grace, h, 1i32)
+    let _ = blood_task_mgr.ui_kit.Win32.MoveWindow(state.btn_force, x_force, y, w_force, h, 1i32)
+    let _ = blood_task_mgr.ui_kit.Win32.MoveWindow(state.btn_refresh, x_refresh, y, w_refresh, h, 1i32)
+}
+
+fn recreate_fonts(mut state: AppState) needs { blood_task_mgr.ui_kit.Win32, std.Unsafe } {
+    let d = state.dpi
+    if state.font_ui != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_ui) }
+    if state.font_bold != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_bold) }
+    if state.font_mono != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_mono) }
+    let h_ui = -blood_task_mgr.ui_kit.scale_dpi(13i32, d)
+    let h_mono = -blood_task_mgr.ui_kit.scale_dpi(12i32, d)
+    state.font_ui = blood_task_mgr.ui_kit.create_ui_font(h_ui, blood_task_mgr.ui_kit.FW_NORMAL, false)
+    state.font_bold = blood_task_mgr.ui_kit.create_ui_font(h_ui, blood_task_mgr.ui_kit.FW_SEMIBOLD, false)
+    state.font_mono = blood_task_mgr.ui_kit.create_ui_font(h_mono, blood_task_mgr.ui_kit.FW_NORMAL, true)
+    blood_task_mgr.ui_kit.write_u64_raw(state.mailbox + MB_FONT_UI, state.font_ui)
+    if state.search_hwnd != 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.SendMessageA(state.search_hwnd, blood_task_mgr.ui_kit.WM_SETFONT, state.font_ui, 1i64)
+    }
+    if state.btn_graceful != 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.SendMessageA(state.btn_graceful, blood_task_mgr.ui_kit.WM_SETFONT, state.font_bold, 1i64)
+    }
+    if state.btn_force != 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.SendMessageA(state.btn_force, blood_task_mgr.ui_kit.WM_SETFONT, state.font_bold, 1i64)
+    }
+    if state.btn_refresh != 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.SendMessageA(state.btn_refresh, blood_task_mgr.ui_kit.WM_SETFONT, state.font_ui, 1i64)
+    }
+}
+
+fn render_backbuffer(mut state: AppState) needs { blood_task_mgr.ui_kit.Win32, std.Unsafe } {
+    let cw = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_W).to_i32()
+    let ch = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_H).to_i32()
+    if cw <= 0i32 || ch <= 0i32 { return }
+    ensure_backbuffer(mut state, cw, ch)
+    let hdc = state.back_dc
+    if hdc == 0u64 { return }
+
+    let pal = state.palette
+    let lay = compute_layout(cw, ch, state.dpi)
+    clamp_scroll(mut state, lay)
+
+    // Clear background
+    let bg_br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(pal.bg)
+    let full_rc = blood_task_mgr.ui_kit.RECT { left: 0i32, top: 0i32, right: cw, bottom: ch }
+    let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, full_rc, bg_br)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(bg_br)
+
+    // Search input border frame
+    let pad = lay.pad
+    let w_refresh = blood_task_mgr.ui_kit.scale_dpi(88i32, state.dpi)
+    let w_force = blood_task_mgr.ui_kit.scale_dpi(132i32, state.dpi)
+    let w_grace = blood_task_mgr.ui_kit.scale_dpi(156i32, state.dpi)
+    let gap = blood_task_mgr.ui_kit.scale_dpi(8i32, state.dpi)
+    let search_r = cw - pad - w_refresh - gap - w_force - gap - w_grace - gap
+    let frame_rc = blood_task_mgr.ui_kit.RECT {
+        left: pad - 2i32,
+        top: lay.toolbar_y,
+        right: if search_r > pad + 40i32 { search_r } else { pad + 40i32 },
+        bottom: lay.toolbar_y + lay.toolbar_h,
+    }
+    blood_task_mgr.ui_kit.draw_round_box(hdc, frame_rc, pal.subpanel, pal.border, 6i32)
+
+    // Table panel background & border
+    let table_rc = blood_task_mgr.ui_kit.RECT {
+        left: pad,
+        top: lay.table_top,
+        right: cw - pad,
+        bottom: if lay.table_bottom > lay.table_top + lay.header_h { lay.table_bottom } else { lay.table_top + lay.header_h },
+    }
+    blood_task_mgr.ui_kit.draw_round_box(hdc, table_rc, pal.surface, pal.border, 6i32)
+
+    // Header row fill
+    let hdr_rc = blood_task_mgr.ui_kit.RECT {
+        left: table_rc.left + 1i32,
+        top: table_rc.top + 1i32,
+        right: table_rc.right - 1i32,
+        bottom: table_rc.top + lay.header_h,
+    }
+    let hdr_br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(pal.subpanel)
+    let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, hdr_rc, hdr_br)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(hdr_br)
+
+    // Header separator line
+    let sep_pen = blood_task_mgr.ui_kit.Win32.CreatePen(blood_task_mgr.ui_kit.PS_SOLID, 1i32, pal.border)
+    let old_pen = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, sep_pen)
+    let _ = blood_task_mgr.ui_kit.Win32.MoveToEx(hdc, table_rc.left, hdr_rc.bottom, 0u64)
+    let _ = blood_task_mgr.ui_kit.Win32.LineTo(hdc, table_rc.right, hdr_rc.bottom)
+    let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, old_pen)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(sep_pen)
+
+    // Column headers with active sort indicator
+    let _ = blood_task_mgr.ui_kit.Win32.SetBkMode(hdc, blood_task_mgr.ui_kit.TRANSPARENT_BK)
+    let active_idx = col_index(state.sort_col)
+    let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, state.font_bold)
+    let c: i32 = 0i32
+    while c < 7i32 {
+        let base_title = col_title(c)
+        let label = if c == active_idx {
+            let arrow = match state.sort_dir { .Asc => " ^", .Desc => " v" }
+            "$base_title$arrow"
+        } else {
+            base_title
+        }
+        let col_color = if c == active_idx { pal.accent } else { pal.muted }
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, col_color)
+        let crc = blood_task_mgr.ui_kit.RECT {
+            left: lay.col_x[c.to_u64()] + 8i32,
+            top: hdr_rc.top,
+            right: lay.col_x[c.to_u64()] + lay.col_w[c.to_u64()] - 8i32,
+            bottom: hdr_rc.bottom,
+        }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc,
+            crc,
+            label,
+            col_align(c) | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_END_ELLIPSIS | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+        c += 1i32
+    }
+
+    // Rows
+    let sel_br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(pal.accent_bg)
+    let alt_br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(blood_task_mgr.ui_kit.COL_BG)
+    let row_y = hdr_rc.bottom + 1i32
+    let drawn: i32 = 0i32
+    let total = state.view_procs.len().to_i32()
+    while drawn < lay.visible_rows && (state.scroll_row + drawn) < total {
+        let idx = (state.scroll_row + drawn).to_u64()
+        let entry = state.view_procs[idx]
+        let is_sel = entry.pid == state.selected_pid && state.selected_pid != 0u32
+        let r_top = row_y + drawn * lay.row_h
+        let r_bot = r_top + lay.row_h
+        let row_rc = blood_task_mgr.ui_kit.RECT { left: table_rc.left + 1i32, top: r_top, right: table_rc.right - 1i32, bottom: r_bot }
+        if is_sel {
+            let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, row_rc, sel_br)
+            let accent_bar = blood_task_mgr.ui_kit.RECT { left: row_rc.left, top: row_rc.top, right: row_rc.left + 3i32, bottom: row_rc.bottom }
+            let ab = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(pal.accent)
+            let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, accent_bar, ab)
+            let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(ab)
+        } else if (drawn & 1i32) == 1i32 {
+            let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, row_rc, alt_br)
+        }
+
+        let name_col = if entry.is_critical { blood_task_mgr.ui_kit.COL_WARNING } else { pal.text }
+        let status_col = if entry.is_critical { blood_task_mgr.ui_kit.COL_WARNING } else { blood_task_mgr.ui_kit.COL_SUCCESS }
+        let num_col = if is_sel { pal.text } else { pal.muted }
+
+        let pid_str = "${entry.pid}"
+        let cpu_str = "${blood_task_mgr.metrics.format_pct_x100(entry.cpu_pct_x100)}%"
+        let priv_str = "${blood_task_mgr.metrics.format_mb_x10(entry.private_bytes)}"
+        let ws_str = "${blood_task_mgr.metrics.format_mb_x10(entry.working_set_bytes)}"
+        let thr_str = "${entry.threads}"
+        let stat_str = if entry.is_critical { "Protected" } else { entry.status }
+
+        // Col 0: Name
+        let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, if is_sel { state.font_bold } else { state.font_ui })
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, name_col)
+        let r0 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[0] + 10i32, top: r_top, right: lay.col_x[0] + lay.col_w[0] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r0, entry.name,
+            blood_task_mgr.ui_kit.DT_LEFT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_END_ELLIPSIS | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        // Numeric cols in monospace
+        let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, state.font_mono)
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, num_col)
+        let r1 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[1] + 6i32, top: r_top, right: lay.col_x[1] + lay.col_w[1] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r1, pid_str,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        let cpu_col = if entry.cpu_pct_x100 >= 5000u32 {
+            blood_task_mgr.ui_kit.COL_DANGER
+        } else if entry.cpu_pct_x100 >= 1500u32 {
+            blood_task_mgr.ui_kit.COL_WARNING
+        } else {
+            num_col
+        }
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, cpu_col)
+        let r2 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[2] + 6i32, top: r_top, right: lay.col_x[2] + lay.col_w[2] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r2, cpu_str,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, num_col)
+        let r3 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[3] + 6i32, top: r_top, right: lay.col_x[3] + lay.col_w[3] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r3, priv_str,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        let r4 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[4] + 6i32, top: r_top, right: lay.col_x[4] + lay.col_w[4] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r4, ws_str,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        let r5 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[5] + 6i32, top: r_top, right: lay.col_x[5] + lay.col_w[5] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r5, thr_str,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        // Col 6: Status
+        let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, state.font_ui)
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, status_col)
+        let r6 = blood_task_mgr.ui_kit.RECT { left: lay.col_x[6] + 8i32, top: r_top, right: lay.col_x[6] + lay.col_w[6] - 8i32, bottom: r_bot }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, r6, stat_str,
+            blood_task_mgr.ui_kit.DT_LEFT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_END_ELLIPSIS | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+
+        drawn += 1i32
+    }
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(sel_br)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(alt_br)
+
+    // Empty state
+    if total == 0i32 {
+        let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, state.font_ui)
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, pal.dim)
+        let erc = blood_task_mgr.ui_kit.RECT { left: table_rc.left + 16i32, top: hdr_rc.bottom + 12i32, right: table_rc.right - 16i32, bottom: hdr_rc.bottom + 40i32 }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, erc, "No processes match the current filter.",
+            blood_task_mgr.ui_kit.DT_LEFT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+    }
+
+    // Status bar
+    let sb_top = ch - lay.status_h
+    let sb_rc = blood_task_mgr.ui_kit.RECT { left: 0i32, top: sb_top, right: cw, bottom: ch }
+    let sb_br = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(pal.surface)
+    let _ = blood_task_mgr.ui_kit.Win32.FillRect(hdc, sb_rc, sb_br)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(sb_br)
+
+    let sb_pen = blood_task_mgr.ui_kit.Win32.CreatePen(blood_task_mgr.ui_kit.PS_SOLID, 1i32, pal.border)
+    let sb_op = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, sb_pen)
+    let _ = blood_task_mgr.ui_kit.Win32.MoveToEx(hdc, 0i32, sb_top, 0u64)
+    let _ = blood_task_mgr.ui_kit.Win32.LineTo(hdc, cw, sb_top)
+    let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, sb_op)
+    let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(sb_pen)
+
+    let s = state.summary
+    let cpu_s = blood_task_mgr.metrics.format_pct_x100(s.sys_cpu_pct_x100)
+    let used_mb = blood_task_mgr.metrics.format_mb_x10(s.used_mem_bytes)
+    let total_mb = blood_task_mgr.metrics.format_mb_x10(s.total_mem_bytes)
+    let gpu_part = if s.gpu_mem_total_mb > 0u64 {
+        "  |  GPU: ${s.gpu_util_pct}% (${s.gpu_mem_used_mb}/${s.gpu_mem_total_mb} MB)"
+    } else if s.gpu_name != "" {
+        "  |  GPU: ${s.gpu_util_pct}% (${s.gpu_name})"
+    } else {
+        "  |  GPU: N/A"
+    }
+    let summary_text = "CPU: ${cpu_s}% (${s.cpu_count} cores)  |  RAM: ${s.mem_load_pct}% (${used_mb} / ${total_mb} MB)${gpu_part}  |  Showing ${state.view_procs.len()}/${s.process_count} procs"
+    let _ = blood_task_mgr.ui_kit.Win32.SelectObject(hdc, state.font_ui)
+    let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, pal.muted)
+    let left_rc = blood_task_mgr.ui_kit.RECT { left: pad, top: sb_top, right: cw - blood_task_mgr.ui_kit.scale_dpi(260i32, state.dpi), bottom: ch }
+    blood_task_mgr.ui_kit.draw_text_utf8(
+        hdc, left_rc, summary_text,
+        blood_task_mgr.ui_kit.DT_LEFT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_END_ELLIPSIS | blood_task_mgr.ui_kit.DT_NOPREFIX,
+    )
+
+    if state.status_msg != "" {
+        let _ = blood_task_mgr.ui_kit.Win32.SetTextColor(hdc, pal.accent)
+        let right_rc = blood_task_mgr.ui_kit.RECT { left: cw - blood_task_mgr.ui_kit.scale_dpi(252i32, state.dpi), top: sb_top, right: cw - pad, bottom: ch }
+        blood_task_mgr.ui_kit.draw_text_utf8(
+            hdc, right_rc, state.status_msg,
+            blood_task_mgr.ui_kit.DT_RIGHT | blood_task_mgr.ui_kit.DT_VCENTER | blood_task_mgr.ui_kit.DT_SINGLELINE | blood_task_mgr.ui_kit.DT_END_ELLIPSIS | blood_task_mgr.ui_kit.DT_NOPREFIX,
+        )
+    }
+
+    let _ = blood_task_mgr.ui_kit.Win32.InvalidateRect(state.hwnd, 0u64, 0i32)
+}
+
+fn refresh_snapshot(mut state: AppState) needs {
+    blood_task_mgr.win32_proc.TaskMgrWin32,
+    blood_task_mgr.win32_proc.TaskMgrPdh,
+    blood_task_mgr.gpu_proc.GpuProcWin32,
+    blood_task_mgr.gpu_proc.GpuProcIndirect,
+    std.Unsafe,
+} {
+    let (summary, procs) = blood_task_mgr.win32_proc.snapshot_system_and_processes(mut state.cache)
+    state.summary = summary
+    state.all_procs = procs
+    rebuild_view(mut state)
+}
+
+fn handle_terminate_action(mut state: AppState, force: bool) needs {
+    TaskMgrCliWin32,
+    blood_task_mgr.safety.SafetyWin32,
+    blood_task_mgr.safety.SafetyCbSyms,
+    blood_task_mgr.win32_proc.TaskMgrWin32,
+    blood_task_mgr.win32_proc.TaskMgrPdh,
+    blood_task_mgr.gpu_proc.GpuProcWin32,
+    blood_task_mgr.gpu_proc.GpuProcIndirect,
+    std.Unsafe,
+} {
+    let idx = find_selected_index(state.view_procs.view_of(), state.selected_pid)
+    if idx < 0i32 {
+        state.status_msg = "Select a process first."
+        let _ = show_msgbox(state.hwnd, APP_TITLE, "Please select a process from the list first.", MB_OK | MB_ICONINFORMATION)
+        return
+    }
+    let entry = state.view_procs[idx.to_u64()]
+
+    // Refuse critical/protected/self processes immediately before prompting.
+    if blood_task_mgr.safety.is_critical_process(entry.pid, state.self_pid, entry.name, entry.exe_path) || entry.is_critical {
+        let msg = "Refused: '${entry.name}' (PID ${entry.pid}) is a protected critical system process or this Task Manager itself."
+        state.status_msg = "Protected process refused"
+        let _ = show_msgbox(state.hwnd, "Action Refused - Protected Process", msg, MB_OK | MB_ICONERROR)
+        return
+    }
+
+    // ALWAYS show MessageBoxW confirmation modal with name + PID + graceful vs force warning.
+    let (caption, prompt, icon) = if force {
+        (
+            "Confirm Force Terminate",
+            "FORCE TERMINATE process?\n\nName: ${entry.name}\nPID: ${entry.pid}\n\nWARNING: Force termination kills the process immediately via TerminateProcess. Unsaved data WILL be lost.\n\nProceed?",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    } else {
+        (
+            "Confirm End Task (Graceful)",
+            "Send graceful close request (WM_CLOSE)?\n\nName: ${entry.name}\nPID: ${entry.pid}\n\nThe application will be asked to close cleanly and may prompt to save work.\n\nProceed?",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    }
+
+    let choice = show_msgbox(state.hwnd, caption, prompt, icon)
+    if choice != IDYES {
+        state.status_msg = "Action cancelled"
+        return
+    }
+
+    // Re-validate with confirmed=true through safety gate.
+    match blood_task_mgr.safety.validate_termination(entry.pid, state.self_pid, entry.name, entry.exe_path, true) {
+        .Err(err) => {
+            let reason = blood_task_mgr.safety.safety_error_message(err)
+            state.status_msg = reason.clone()
+            let _ = show_msgbox(state.hwnd, "Action Refused", reason, MB_OK | MB_ICONERROR)
+            return
+        }
+        .Ok(_) => {}
+    }
+
+    if force {
+        match blood_task_mgr.safety.force_terminate_pid(entry.pid, state.self_pid, entry.name, entry.exe_path, true) {
+            .TerminatedForced => {
+                state.status_msg = "Terminated PID ${entry.pid}"
+            }
+            .ClosedGracefully => {
+                state.status_msg = "Closed PID ${entry.pid}"
+            }
+            .Refused(err) => {
+                let reason = blood_task_mgr.safety.safety_error_message(err)
+                state.status_msg = reason.clone()
+                let _ = show_msgbox(state.hwnd, "Force Terminate Refused", reason, MB_OK | MB_ICONERROR)
+            }
+            .StillRunning => {
+                state.status_msg = "PID ${entry.pid} still running"
+            }
+            .Failed(code) => {
+                state.status_msg = "Terminate failed (err $code)"
+                let _ = show_msgbox(state.hwnd, "Force Terminate Failed", "Failed to terminate '${entry.name}' (PID ${entry.pid}). Win32 error: $code", MB_OK | MB_ICONERROR)
+            }
+        }
+    } else {
+        let closed = blood_task_mgr.safety.graceful_close_pid(entry.pid, GRACEFUL_TIMEOUT_MS)
+        if closed {
+            state.status_msg = "Closed PID ${entry.pid}"
+        } else {
+            state.status_msg = "PID ${entry.pid} did not close"
+            let _ = show_msgbox(
+                state.hwnd,
+                "Process Still Running",
+                "'${entry.name}' (PID ${entry.pid}) did not exit within the graceful timeout. It may be waiting for input, have no top-level window, or require Force Terminate.",
+                MB_OK | MB_ICONINFORMATION,
+            )
+        }
+    }
+
+    refresh_snapshot(mut state)
+}
+
+fn handle_click(mut state: AppState, x: i32, y: i32) needs { std.Unsafe } {
+    let cw = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_W).to_i32()
+    let ch = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_H).to_i32()
+    let lay = compute_layout(cw, ch, state.dpi)
+
+    if x < lay.pad || x >= cw - lay.pad { return }
+
+    // Clickable header sorting
+    if y >= lay.table_top && y < lay.table_top + lay.header_h {
+        let c: i32 = 0i32
+        while c < 7i32 {
+            let cx = lay.col_x[c.to_u64()]
+            let cw_col = lay.col_w[c.to_u64()]
+            if x >= cx && x < cx + cw_col {
+                let clicked_col = col_from_index(c)
+                if sort_col_eq(state.sort_col, clicked_col) {
+                    state.sort_dir = match state.sort_dir { .Asc => .Desc, .Desc => .Asc }
+                } else {
+                    state.sort_col = clicked_col
+                    state.sort_dir = match clicked_col {
+                        .Name => .Asc,
+                        .Pid => .Asc,
+                        .Status => .Asc,
+                        _ => .Desc,
+                    }
+                }
+                rebuild_view(mut state)
+                state.scroll_row = 0i32
+                return
+            }
+            c += 1i32
+        }
+        return
+    }
+
+    // Row selection
+    let body_top = lay.table_top + lay.header_h + 1i32
+    if y >= body_top && y < lay.table_bottom && lay.row_h > 0i32 {
+        let rel = (y - body_top) / lay.row_h
+        let idx = state.scroll_row + rel
+        if idx >= 0i32 && idx < state.view_procs.len().to_i32() {
+            state.selected_pid = state.view_procs[idx.to_u64()].pid
+        }
+    }
+}
+
+fn handle_keydown(mut state: AppState, vk: u64) needs {
+    TaskMgrCliWin32,
+    blood_task_mgr.safety.SafetyWin32,
+    blood_task_mgr.safety.SafetyCbSyms,
+    blood_task_mgr.win32_proc.TaskMgrWin32,
+    blood_task_mgr.win32_proc.TaskMgrPdh,
+    blood_task_mgr.gpu_proc.GpuProcWin32,
+    blood_task_mgr.gpu_proc.GpuProcIndirect,
+    std.Unsafe,
+} {
+    let cw = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_W).to_i32()
+    let ch = blood_task_mgr.ui_kit.read_u64_raw(state.mailbox + MB_CLIENT_H).to_i32()
+    let lay = compute_layout(cw, ch, state.dpi)
+    let total = state.view_procs.len().to_i32()
+
+    if vk == VK_F5 {
+        refresh_snapshot(mut state)
+        state.status_msg = "Refreshed"
+        return
+    }
+    if vk == VK_DELETE {
+        handle_terminate_action(mut state, false)
+        return
+    }
+    if total <= 0i32 { return }
+
+    let cur = find_selected_index(state.view_procs.view_of(), state.selected_pid)
+    let next_idx = if vk == VK_UP {
+        if cur <= 0i32 { 0i32 } else { cur - 1i32 }
+    } else if vk == VK_DOWN {
+        if cur < 0i32 { 0i32 } else if cur + 1i32 >= total { total - 1i32 } else { cur + 1i32 }
+    } else if vk == VK_PRIOR {
+        let step = if lay.visible_rows > 1i32 { lay.visible_rows - 1i32 } else { 1i32 }
+        if cur - step < 0i32 { 0i32 } else { cur - step }
+    } else if vk == VK_NEXT {
+        let step = if lay.visible_rows > 1i32 { lay.visible_rows - 1i32 } else { 1i32 }
+        if cur + step >= total { total - 1i32 } else { cur + step }
+    } else if vk == VK_HOME {
+        0i32
+    } else if vk == VK_END {
+        total - 1i32
+    } else {
+        return
+    }
+    state.selected_pid = state.view_procs[next_idx.to_u64()].pid
+    ensure_selected_visible(mut state, lay)
+}
+
+fn alloc_cstr_heap(s: str) -> u64 needs { blood_task_mgr.ui_kit.Win32, std.Unsafe } {
+    let bytes = blood_task_mgr.ui_kit.to_cstr_vec(s)
+    let n = bytes.len()
+    let heap = blood_task_mgr.ui_kit.Win32.GetProcessHeap()
+    let p = blood_task_mgr.ui_kit.Win32.HeapAlloc(heap, blood_task_mgr.ui_kit.HEAP_ZERO_MEMORY, n)
+    if p == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < n {
+        blood_task_mgr.ui_kit.write_u8_raw(p + i, bytes[i])
+        i += 1u64
+    }
+    p
+}
+
+fn run_gui_inner() -> u8 needs {
+    blood_task_mgr.ui_kit.Win32,
+    blood_task_mgr.ui_kit.Win32DynCall,
+    TaskMgrCliWin32,
+    TaskMgrWndProcSym,
+    blood_task_mgr.safety.SafetyWin32,
+    blood_task_mgr.safety.SafetyCbSyms,
+    blood_task_mgr.win32_proc.TaskMgrWin32,
+    blood_task_mgr.win32_proc.TaskMgrPdh,
+    blood_task_mgr.gpu_proc.GpuProcWin32,
+    blood_task_mgr.gpu_proc.GpuProcIndirect,
+    std.Unsafe,
+} {
+    blood_task_mgr.ui_kit.enable_per_monitor_dpi_v2()
+
+    let hinst = blood_task_mgr.ui_kit.Win32.GetModuleHandleA(0u64)
+    let cls_name = blood_task_mgr.ui_kit.to_cstr_vec("BloodTaskMgrWnd")
+    let title_c = blood_task_mgr.ui_kit.to_cstr_vec(APP_TITLE)
+    let cls_ptr = alloc_cstr_heap("BloodTaskMgrWnd")
+    if cls_ptr == 0u64 { return 1u8 }
+    defer blood_task_mgr.ui_kit.keep(cls_name)
+    defer blood_task_mgr.ui_kit.keep(title_c)
+
+    let wc = blood_task_mgr.ui_kit.WNDCLASSEXA {
+        cbSize: 80u32,
+        style: blood_task_mgr.ui_kit.CS_HREDRAW | blood_task_mgr.ui_kit.CS_VREDRAW,
+        lpfnWndProc: TaskMgrWndProcSym.get_wnd_proc().raw(),
+        cbClsExtra: 0i32,
+        cbWndExtra: 0i32,
+        hInstance: hinst,
+        hIcon: blood_task_mgr.ui_kit.Win32.LoadIconA(0u64, blood_task_mgr.ui_kit.IDI_APPLICATION),
+        hCursor: blood_task_mgr.ui_kit.Win32.LoadCursorA(0u64, blood_task_mgr.ui_kit.IDC_ARROW),
+        hbrBackground: 0u64,
+        lpszMenuName: 0u64,
+        lpszClassName: cls_ptr,
+        hIconSm: 0u64,
+    }
+    let _ = blood_task_mgr.ui_kit.Win32.RegisterClassExA(wc)
+
+    let heap = blood_task_mgr.ui_kit.Win32.GetProcessHeap()
+    let mb = blood_task_mgr.ui_kit.Win32.HeapAlloc(heap, blood_task_mgr.ui_kit.HEAP_ZERO_MEMORY, MAILBOX_BYTES)
+    if mb == 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.HeapFree(heap, 0u32, cls_ptr)
+        return 1u8
+    }
+
+    let edit_brush = blood_task_mgr.ui_kit.Win32.CreateSolidBrush(blood_task_mgr.ui_kit.COL_SUBPANEL)
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EDIT_BRUSH, edit_brush)
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_W, 760u64)
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_H, 440u64)
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MAGIC, MAILBOX_MAGIC)
+
+    let hwnd = blood_task_mgr.ui_kit.Win32.CreateWindowExA(
+        0u32,
+        cls_name.view_of(),
+        title_c.view_of(),
+        blood_task_mgr.ui_kit.WS_OVERLAPPEDWINDOW | blood_task_mgr.ui_kit.WS_CLIPCHILDREN,
+        120i32,
+        90i32,
+        1040i32,
+        660i32,
+        0u64,
+        0u64,
+        hinst,
+        0u64,
+    )
+    if hwnd == 0u64 {
+        let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(edit_brush)
+        let _ = blood_task_mgr.ui_kit.Win32.HeapFree(heap, 0u32, mb)
+        let _ = blood_task_mgr.ui_kit.Win32.HeapFree(heap, 0u32, cls_ptr)
+        return 1u8
+    }
+
+    let _ = blood_task_mgr.ui_kit.Win32.SetWindowLongPtrA(hwnd, blood_task_mgr.ui_kit.GWLP_USERDATA, mb)
+    blood_task_mgr.ui_kit.enable_dark_titlebar(hwnd)
+
+    let dpi = blood_task_mgr.ui_kit.query_window_dpi(hwnd)
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_W, blood_task_mgr.ui_kit.scale_dpi(760i32, dpi).to_u64())
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_H, blood_task_mgr.ui_kit.scale_dpi(440i32, dpi).to_u64())
+
+    // Child controls
+    let edit_cls = blood_task_mgr.ui_kit.to_cstr_vec("EDIT")
+    let btn_cls = blood_task_mgr.ui_kit.to_cstr_vec("BUTTON")
+    let empty_s = blood_task_mgr.ui_kit.to_cstr_vec("")
+    let lbl_grace = blood_task_mgr.ui_kit.to_cstr_vec("End Task (Graceful)")
+    let lbl_force = blood_task_mgr.ui_kit.to_cstr_vec("Force Terminate")
+    let lbl_refresh = blood_task_mgr.ui_kit.to_cstr_vec("Refresh")
+    defer blood_task_mgr.ui_kit.keep(edit_cls)
+    defer blood_task_mgr.ui_kit.keep(btn_cls)
+    defer blood_task_mgr.ui_kit.keep(empty_s)
+    defer blood_task_mgr.ui_kit.keep(lbl_grace)
+    defer blood_task_mgr.ui_kit.keep(lbl_force)
+    defer blood_task_mgr.ui_kit.keep(lbl_refresh)
+
+    let search_hwnd = blood_task_mgr.ui_kit.Win32.CreateWindowExA(
+        0u32,
+        edit_cls.view_of(),
+        empty_s.view_of(),
+        blood_task_mgr.ui_kit.WS_CHILD | blood_task_mgr.ui_kit.WS_VISIBLE | blood_task_mgr.ui_kit.WS_TABSTOP | blood_task_mgr.ui_kit.ES_LEFT | blood_task_mgr.ui_kit.ES_AUTOHSCROLL,
+        12i32, 14i32, 320i32, 28i32,
+        hwnd, ID_SEARCH_EDIT, hinst, 0u64,
+    )
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EDIT_HWND, search_hwnd)
+
+    // Cue banner placeholder text for search box
+    let cue = blood_task_mgr.ui_kit.utf8_to_utf16_vec("Filter processes by name or PID...")
+    defer blood_task_mgr.ui_kit.keep(cue)
+    let _ = TaskMgrCliWin32.SendMessageW_u16(search_hwnd, blood_task_mgr.ui_kit.EM_SETCUEBANNER, 1u64, cue.view_of())
+
+    let btn_graceful = blood_task_mgr.ui_kit.Win32.CreateWindowExA(
+        0u32, btn_cls.view_of(), lbl_grace.view_of(),
+        blood_task_mgr.ui_kit.WS_CHILD | blood_task_mgr.ui_kit.WS_VISIBLE | blood_task_mgr.ui_kit.WS_TABSTOP | blood_task_mgr.ui_kit.BS_OWNERDRAW,
+        0i32, 0i32, 156i32, 32i32,
+        hwnd, ID_BTN_GRACEFUL, hinst, 0u64,
+    )
+    let btn_force = blood_task_mgr.ui_kit.Win32.CreateWindowExA(
+        0u32, btn_cls.view_of(), lbl_force.view_of(),
+        blood_task_mgr.ui_kit.WS_CHILD | blood_task_mgr.ui_kit.WS_VISIBLE | blood_task_mgr.ui_kit.WS_TABSTOP | blood_task_mgr.ui_kit.BS_OWNERDRAW,
+        0i32, 0i32, 132i32, 32i32,
+        hwnd, ID_BTN_FORCE, hinst, 0u64,
+    )
+    let btn_refresh = blood_task_mgr.ui_kit.Win32.CreateWindowExA(
+        0u32, btn_cls.view_of(), lbl_refresh.view_of(),
+        blood_task_mgr.ui_kit.WS_CHILD | blood_task_mgr.ui_kit.WS_VISIBLE | blood_task_mgr.ui_kit.WS_TABSTOP | blood_task_mgr.ui_kit.BS_OWNERDRAW,
+        0i32, 0i32, 88i32, 32i32,
+        hwnd, ID_BTN_REFRESH, hinst, 0u64,
+    )
+
+    let cache = blood_task_mgr.win32_proc.new_sample_cache()
+    blood_task_mgr.win32_proc.init_pdh(mut cache)
+
+    let state = AppState {
+        hwnd: hwnd,
+        mailbox: mb,
+        search_hwnd: search_hwnd,
+        btn_graceful: btn_graceful,
+        btn_force: btn_force,
+        btn_refresh: btn_refresh,
+        font_ui: 0u64,
+        font_bold: 0u64,
+        font_mono: 0u64,
+        edit_brush: edit_brush,
+        back_dc: 0u64,
+        back_bmp: 0u64,
+        back_old_bmp: 0u64,
+        back_w: 0i32,
+        back_h: 0i32,
+        dpi: dpi,
+        self_pid: blood_task_mgr.win32_proc.get_self_pid(),
+        palette: blood_task_mgr.ui_kit.default_dark_palette(),
+        cache: cache,
+        summary: empty_summary(),
+        all_procs: Vec.new<blood_task_mgr.metrics.ProcessEntry>(),
+        view_procs: Vec.new<blood_task_mgr.metrics.ProcessEntry>(),
+        search_query: "",
+        sort_col: .Cpu,
+        sort_dir: .Desc,
+        selected_pid: 0u32,
+        scroll_row: 0i32,
+        status_msg: "Live (1.5s)",
+    }
+
+    recreate_fonts(mut state)
+
+    // Initial client rect
+    let cr = blood_task_mgr.ui_kit.RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    let _ = TaskMgrCliWin32.GetClientRect_cb(hwnd, mut cr)
+    let init_w = cr.right - cr.left
+    let init_h = cr.bottom - cr.top
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_CLIENT_W, init_w.to_u64())
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_CLIENT_H, init_h.to_u64())
+    layout_child_controls(state, init_w, init_h)
+
+    // Initial sample + short 150ms delta sample so CPU % is populated right away
+    let (_, _) = blood_task_mgr.win32_proc.snapshot_system_and_processes(mut state.cache)
+    TaskMgrCliWin32.Sleep(JSON_SAMPLE_SLEEP_MS)
+    refresh_snapshot(mut state)
+    render_backbuffer(mut state)
+
+    let _ = blood_task_mgr.ui_kit.Win32.ShowWindow(hwnd, blood_task_mgr.ui_kit.SW_SHOWNORMAL)
+    let _ = blood_task_mgr.ui_kit.Win32.UpdateWindow(hwnd)
+    let _ = blood_task_mgr.ui_kit.Win32.SetTimer(hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, 0u64)
+
+    // Zero busy-spin Win32 message loop
+    let msg = blood_task_mgr.ui_kit.MSG {
+        hwnd: 0u64,
+        message: 0u32,
+        wParam: 0u64,
+        lParam: 0i64,
+        time: 0u32,
+        pt: blood_task_mgr.ui_kit.POINT { x: 0i32, y: 0i32 },
+    }
+    while blood_task_mgr.ui_kit.Win32.GetMessageA(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        let _ = blood_task_mgr.ui_kit.Win32.TranslateMessage(msg)
+        let _ = blood_task_mgr.ui_kit.Win32.DispatchMessageA(msg)
+
+        let flags = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_FLAGS)
+        if flags != 0u64 {
+            blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_FLAGS, 0u64)
+            let need_render = false
+
+            if (flags & EV_DPI) != 0u64 {
+                let new_dpi = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_DPI).to_u32()
+                if new_dpi != 0u32 {
+                    state.dpi = new_dpi
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_W, blood_task_mgr.ui_kit.scale_dpi(760i32, new_dpi).to_u64())
+                    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MIN_H, blood_task_mgr.ui_kit.scale_dpi(440i32, new_dpi).to_u64())
+                    recreate_fonts(mut state)
+                }
+                need_render = true
+            }
+
+            if (flags & EV_RESIZE) != 0u64 || (flags & EV_DPI) != 0u64 {
+                let cw = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_CLIENT_W).to_i32()
+                let ch = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_CLIENT_H).to_i32()
+                layout_child_controls(state, cw, ch)
+                need_render = true
+            }
+
+            if (flags & EV_SEARCH) != 0u64 {
+                state.search_query = read_search_text(state)
+                rebuild_view(mut state)
+                state.scroll_row = 0i32
+                need_render = true
+            }
+
+            if (flags & EV_TIMER) != 0u64 {
+                refresh_snapshot(mut state)
+                need_render = true
+            }
+
+            if (flags & EV_WHEEL) != 0u64 {
+                let delta = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_WHEEL).to_i64()
+                blood_task_mgr.ui_kit.write_u64_raw(mb + MB_EV_WHEEL, 0u64)
+                let lines = -(delta / 120i64) * 3i64
+                if lines != 0i64 {
+                    state.scroll_row += lines.to_i32()
+                    need_render = true
+                }
+            }
+
+            if (flags & EV_CLICK) != 0u64 {
+                let cx = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_CLICK_X).to_i64().to_i32()
+                let cy = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_CLICK_Y).to_i64().to_i32()
+                handle_click(mut state, cx, cy)
+                need_render = true
+            }
+
+            if (flags & EV_KEY) != 0u64 {
+                let vk = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_KEY)
+                handle_keydown(mut state, vk)
+                need_render = true
+            }
+
+            if (flags & EV_CMD) != 0u64 {
+                let cmd_id = blood_task_mgr.ui_kit.read_u64_raw(mb + MB_EV_CMD_ID)
+                if cmd_id == ID_BTN_REFRESH {
+                    refresh_snapshot(mut state)
+                    state.status_msg = "Refreshed"
+                } else if cmd_id == ID_BTN_GRACEFUL {
+                    handle_terminate_action(mut state, false)
+                } else if cmd_id == ID_BTN_FORCE {
+                    handle_terminate_action(mut state, true)
+                }
+                need_render = true
+            }
+
+            if need_render {
+                render_backbuffer(mut state)
+                let _ = blood_task_mgr.ui_kit.Win32.UpdateWindow(hwnd)
+            }
+        }
+    }
+
+    // Cleanup
+    blood_task_mgr.win32_proc.close_pdh(mut state.cache)
+    destroy_backbuffer(mut state)
+    if state.font_ui != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_ui) }
+    if state.font_bold != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_bold) }
+    if state.font_mono != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.font_mono) }
+    if state.edit_brush != 0u64 { let _ = blood_task_mgr.ui_kit.Win32.DeleteObject(state.edit_brush) }
+    blood_task_mgr.ui_kit.write_u64_raw(mb + MB_MAGIC, 0u64)
+    let _ = blood_task_mgr.ui_kit.Win32.HeapFree(heap, 0u32, mb)
+    let _ = blood_task_mgr.ui_kit.Win32.HeapFree(heap, 0u32, cls_ptr)
+    0u8
+}
+
+// ---- Entry Point ----
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide {
+            TaskMgrCliWin32,
+            blood_task_mgr.ui_kit.Win32,
+            blood_task_mgr.ui_kit.Win32DynCall,
+            TaskMgrWndProcSym,
+            blood_task_mgr.safety.SafetyWin32,
+            blood_task_mgr.safety.SafetyCbSyms,
+            blood_task_mgr.win32_proc.TaskMgrWin32,
+            blood_task_mgr.win32_proc.TaskMgrPdh,
+            blood_task_mgr.gpu_proc.GpuProcWin32,
+            blood_task_mgr.gpu_proc.GpuProcIndirect,
+        } {
+            let args = parse_cli_args()
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--help" || a == "-h" {
+                    print_usage()
+                    return 0u8
+                }
+                if a == "--version" || a == "-v" {
+                    println_stdout(APP_VERSION)
+                    return 0u8
+                }
+                if a == "--json" {
+                    let cache = blood_task_mgr.win32_proc.new_sample_cache()
+                    blood_task_mgr.win32_proc.init_pdh(mut cache)
+                    let (_, _) = blood_task_mgr.win32_proc.snapshot_system_and_processes(mut cache)
+                    TaskMgrCliWin32.Sleep(JSON_SAMPLE_SLEEP_MS)
+                    let (summary, items) = blood_task_mgr.win32_proc.snapshot_system_and_processes(mut cache)
+                    blood_task_mgr.win32_proc.close_pdh(mut cache)
+                    println_stdout(blood_task_mgr.metrics.snapshot_to_json(summary, items.view_of()))
+                    return 0u8
+                }
+                i += 1u64
+            }
+            run_gui_inner()
+        }
+    }
+}
