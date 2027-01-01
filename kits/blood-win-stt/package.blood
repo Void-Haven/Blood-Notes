@@ -1,8 +1,26 @@
 Package {
     name: "blood_win_stt",
     version: "0.1.0",
+    caps: [.Fs],
+    test_caps: [.Fs, .Random],
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ],
+    test_deps: [
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] },
+    ],
     ffi: Ffi {
-        symbols: ["*", "@indirect", "memset"],
+        symbols: [
+            "CloseHandle",
+            "CreateEventW",
+            "CreateFileW",
+            "memset",
+            "ReadFile",
+            "SetEvent",
+            "WaitForMultipleObjects",
+            "WriteFile",
+            "@indirect",
+        ],
         windows: Link {
             libs: [
                 "ole32",

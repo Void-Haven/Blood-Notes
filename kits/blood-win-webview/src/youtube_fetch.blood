@@ -301,7 +301,7 @@ pub fn youtube_thumb_cache_path(assets_dir: str, video_id: str) -> Result<str, s
 
 // ---- WinHTTP HTTPS GET ----
 
-priv fn winhttp_get_bytes(host: str, path: str) -> Result<std.bytes.Bytes, str> needs { std.Unsafe, YtWinHttp } {
+priv fn winhttp_get_bytes(host: str, path: str) -> Result<std.bytes.Bytes, str> needs { std.Unsafe, YtWinHttp, tls.Tls } {
     let w_ua = yt_alloc_utf16_z("BloodNotes/1.0")
     let w_host = yt_alloc_utf16_z(host)
     let w_verb = yt_alloc_utf16_z("GET")
@@ -390,6 +390,7 @@ priv fn winhttp_get_bytes(host: str, path: str) -> Result<std.bytes.Bytes, str> 
 pub fn youtube_fetch_meta_and_thumb_sync(video_id: str, assets_dir: str) -> YouTubeFetchedMeta needs {
     std.Unsafe,
     YtWinHttp,
+    tls.Tls,
     blood_win_storage.WinStorageIo,
     blood_win_storage.WinBCrypt
 } {
@@ -476,19 +477,21 @@ pub fn yt_fetch_thread_proc(param: u64) -> u32 {
         provide { YtWinHttp } {
             provide { blood_win_storage.WinStorageIo } {
                 provide { blood_win_storage.WinBCrypt } {
-                    if yt_rd_u64(param, YT_OFF_MAGIC) != YT_JOB_MAGIC {
-                        return 1u32
+                    provide { tls.awslc.Sys, tls.awslc.Live } {
+                        if yt_rd_u64(param, YT_OFF_MAGIC) != YT_JOB_MAGIC {
+                            return 1u32
+                        }
+                        let vid = yt_read_cstr(yt_rd_u64(param, YT_OFF_VID_PTR))
+                        let dir = yt_read_cstr(yt_rd_u64(param, YT_OFF_DIR_PTR))
+                        let meta = youtube_fetch_meta_and_thumb_sync(vid, dir)
+                        yt_wr_u64(param, YT_OFF_TITLE_PTR, yt_alloc_cstr(meta.title))
+                        yt_wr_u64(param, YT_OFF_AUTHOR_PTR, yt_alloc_cstr(meta.author))
+                        yt_wr_u64(param, YT_OFF_THUMB_PTR, yt_alloc_cstr(meta.thumb_path))
+                        yt_wr_u64(param, YT_OFF_ERR_PTR, yt_alloc_cstr(meta.error))
+                        yt_wr_u32(param, YT_OFF_OK, if meta.ok { 1u32 } else { 0u32 })
+                        yt_wr_u32(param, YT_OFF_DONE, 1u32)
+                        0u32
                     }
-                    let vid = yt_read_cstr(yt_rd_u64(param, YT_OFF_VID_PTR))
-                    let dir = yt_read_cstr(yt_rd_u64(param, YT_OFF_DIR_PTR))
-                    let meta = youtube_fetch_meta_and_thumb_sync(vid, dir)
-                    yt_wr_u64(param, YT_OFF_TITLE_PTR, yt_alloc_cstr(meta.title))
-                    yt_wr_u64(param, YT_OFF_AUTHOR_PTR, yt_alloc_cstr(meta.author))
-                    yt_wr_u64(param, YT_OFF_THUMB_PTR, yt_alloc_cstr(meta.thumb_path))
-                    yt_wr_u64(param, YT_OFF_ERR_PTR, yt_alloc_cstr(meta.error))
-                    yt_wr_u32(param, YT_OFF_OK, if meta.ok { 1u32 } else { 0u32 })
-                    yt_wr_u32(param, YT_OFF_DONE, 1u32)
-                    0u32
                 }
             }
         }
