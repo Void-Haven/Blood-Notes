@@ -1,0 +1,231 @@
+namespace blood_win_sysutils.recycle_bin
+
+// ---- Win32 Shell / File Attribute Constants ----
+pub const FO_DELETE: u32                    = 0x0003
+pub const FOF_SILENT: u16                   = 0x0004
+pub const FOF_NOCONFIRMATION: u16           = 0x0010
+pub const FOF_ALLOWUNDO: u16                = 0x0040
+pub const FOF_NOERRORUI: u16                = 0x0400
+
+pub const INVALID_FILE_ATTRIBUTES: u32      = 0xFFFFFFFF
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400
+
+// ---- Win32 x64 SHFILEOPSTRUCTW ----
+@repr(C) @derive(Copy)
+pub struct SHFILEOPSTRUCTW {
+    pub hwnd: u64
+    pub wFunc: u32
+    pub _pad0: u32
+    pub pFrom: u64
+    pub pTo: u64
+    pub fFlags: u16
+    pub _pad1: u16
+    pub fAnyOperationsAborted: i32
+    pub hNameMappings: u64
+    pub lpszProgressTitle: u64
+}
+
+// ---- Self-Contained Win32 Extern Service ----
+pub extern service RecycleBinWin {
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn SHFileOperationW(mut op: SHFILEOPSTRUCTW) -> i32 = "SHFileOperationW";
+    fn slice_addr_const(@ptr p: [u8], val: i32, n: u64) -> u64 = "memset";
+}
+
+// ---- Lifetime Keep Helpers ----
+priv fn keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
+
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+// ---- Flags & Attribute Helpers ----
+pub fn recycle_bin_flags() -> u16 {
+    FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+}
+
+pub fn is_reparse_point_attr(attr: u32) -> bool {
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+}
+
+pub fn can_delete_attr(attr: u32) -> bool {
+    attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0u32
+}
+
+// ---- UTF-8 -> UTF-16LE Encoding Helpers ----
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let out = Vec.with_capacity<u16>(n + 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1 = raw[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                    let sub = cp - 0x10000u32
+                    let hi = (0xD800u32 + (sub >> 10)).to_u16()
+                    let lo = (0xDC00u32 + (sub & 0x3FFu32)).to_u16()
+                    out.push(hi)
+                    out.push(lo)
+                } else {
+                    out.push(0xFFFDu16)
+                }
+                i += 4u64
+            } else {
+                out.push(0xFFFDu16)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu16)
+            i += 1u64
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn build_double_nul_utf16le_bytes(path: str) -> Vec<u8> {
+    let w = utf8_to_utf16_vec(path)
+    let out = Vec.with_capacity<u8>(w.len() * 2u64 + 2u64)
+    for i in 0u64..w.len() {
+        let ch = w[i]
+        out.push((ch & 0xFFu16).to_u8())
+        out.push(((ch >> 8) & 0xFFu16).to_u8())
+    }
+    // utf8_to_utf16_vec appends one 0u16; add a second 0u16 terminator.
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+// ---- Strict Path Safety Validator ----
+pub fn is_safe_recycle_path(path: str) -> bool {
+    let raw = std.bytes.of_str(path)
+    let len = raw.len()
+    if len == 0u64 {
+        return false
+    }
+
+    // Refuse control characters / NUL bytes and wildcard characters (*, ?).
+    for i in 0u64..len {
+        let b = raw[i]
+        if b < 32u8 || b == 42u8 || b == 63u8 {
+            return false
+        }
+    }
+
+    // Refuse UNC and device prefixes (\\..., //..., \\?\, \\.\).
+    if len >= 2u64 {
+        if (raw[0] == 92u8 && raw[1] == 92u8) || (raw[0] == 47u8 && raw[1] == 47u8) {
+            return false
+        }
+    }
+
+    // Require an absolute drive-letter prefix: [A-Za-z]:\ or [A-Za-z]:/.
+    if len <= 3u64 {
+        return false
+    }
+    let drive = raw[0]
+    let is_alpha = (drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)
+    if !is_alpha || raw[1] != 58u8 || (raw[2] != 92u8 && raw[2] != 47u8) {
+        return false
+    }
+
+    // Strip trailing slashes and refuse root drives (e.g. C:\, C:///, D:\).
+    let end = len
+    while end > 0u64 && (raw[end - 1u64] == 92u8 || raw[end - 1u64] == 47u8) {
+        end -= 1u64
+    }
+    if end <= 3u64 {
+        return false
+    }
+
+    // Ensure there is at least one non-slash path component after X:\ and
+    // refuse any ".." path traversal segment across both \ and / separators.
+    let has_component = false
+    let seg_start: u64 = 3u64
+    let i: u64 = 3u64
+    while i <= end {
+        if i == end || raw[i] == 92u8 || raw[i] == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len > 0u64 {
+                has_component = true
+                if seg_len == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+                    return false
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    has_component
+}
+
+// ---- Safe Windows Recycle Bin Deletion ----
+pub fn move_to_recycle_bin(path: str) -> bool needs { RecycleBinWin } {
+    if !is_safe_recycle_path(path) {
+        return false
+    }
+
+    // TOCTOU check right before deletion: reject missing entries and reparse points.
+    let wpath = utf8_to_utf16_vec(path)
+    let attr = RecycleBinWin.GetFileAttributesW(wpath.view_of())
+    keep_u16(wpath)
+    if !can_delete_attr(attr) {
+        return false
+    }
+
+    let pfrom_buf = build_double_nul_utf16le_bytes(path)
+    let op = SHFILEOPSTRUCTW {
+        hwnd: 0u64,
+        wFunc: FO_DELETE,
+        _pad0: 0u32,
+        pFrom: RecycleBinWin.slice_addr_const(pfrom_buf.view_of(), 0i32, 0u64),
+        pTo: 0u64,
+        fFlags: recycle_bin_flags(),
+        _pad1: 0u16,
+        fAnyOperationsAborted: 0i32,
+        hNameMappings: 0u64,
+        lpszProgressTitle: 0u64,
+    }
+    let rc = RecycleBinWin.SHFileOperationW(mut op)
+    keep_u8(pfrom_buf)
+    rc == 0i32 && op.fAnyOperationsAborted == 0i32
+}

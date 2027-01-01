@@ -1,0 +1,214 @@
+namespace blood_disk_viewer.safety
+
+// ---- Win32 MessageBoxW Constants ----
+pub const MB_YESNO: u32       = 0x00000004
+pub const MB_ICONWARNING: u32 = 0x00000030
+pub const MB_DEFBUTTON2: u32  = 0x00000100
+pub const IDYES: i32          = 6
+
+// ---- Win32 Extern Service for Confirmation Dialog ----
+pub extern service SafetyWin32 {
+    fn MessageBoxW(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], flags: u32) -> i32 = "MessageBoxW";
+}
+
+// ---- Lifetime Keep Helper ----
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+// ---- Re-exported / Wrapped Recycle Bin Helpers ----
+pub fn is_safe_recycle_path(path: str) -> bool {
+    blood_win_sysutils.recycle_bin.is_safe_recycle_path(path)
+}
+
+pub fn can_delete_attr(attr: u32) -> bool {
+    blood_win_sysutils.recycle_bin.can_delete_attr(attr)
+}
+
+pub fn is_reparse_point_attr(attr: u32) -> bool {
+    blood_win_sysutils.recycle_bin.is_reparse_point_attr(attr)
+}
+
+pub fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    blood_win_sysutils.recycle_bin.utf8_to_utf16_vec(s)
+}
+
+pub fn move_to_recycle_bin(path: str) -> bool needs { blood_win_sysutils.recycle_bin.RecycleBinWin } {
+    blood_win_sysutils.recycle_bin.move_to_recycle_bin(path)
+}
+
+// ---- Case-Insensitive ASCII Segment Comparison ----
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn segment_eq_ignore_ascii_case(raw: [u8], start: u64, end: u64, target: str) -> bool {
+    let t = std.bytes.of_str(target)
+    let seg_len = end - start
+    if seg_len != t.len() {
+        return false
+    }
+    for i in 0u64..seg_len {
+        if to_ascii_lower(raw[start + i]) != to_ascii_lower(t[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Critical OS Directory Deny-List ----
+// Rejects Windows system directories and anything directly equal to or inside:
+//   <drive>:\Windows (including System32, SysWOW64, etc.)
+//   <drive>:\Program Files
+//   <drive>:\Program Files (x86)
+//   <drive>:\ProgramData
+//   <drive>:\$Recycle.Bin
+//   <drive>:\System Volume Information
+//   <drive>:\Recovery
+//   <drive>:\Boot
+//   <drive>:\PerfLogs
+// Also rejects <drive>:\Users itself (root Users folder), while allowing
+// files/directories inside a user's profile unless otherwise blocked.
+pub fn is_critical_os_path(path: str) -> bool {
+    let raw = std.bytes.of_str(path)
+    let len = raw.len()
+    if len <= 3u64 {
+        return false
+    }
+
+    // Require drive-letter prefix [A-Za-z]:\ or [A-Za-z]:/
+    let drive = raw[0]
+    let is_alpha = (drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)
+    if !is_alpha || raw[1] != 58u8 || (raw[2] != 92u8 && raw[2] != 47u8) {
+        return false
+    }
+
+    // Strip trailing slashes
+    let end = len
+    while end > 3u64 && (raw[end - 1u64] == 92u8 || raw[end - 1u64] == 47u8) {
+        end -= 1u64
+    }
+
+    // Skip any leading slashes after "<drive>:"
+    let seg_start: u64 = 2u64
+    while seg_start < end && (raw[seg_start] == 92u8 || raw[seg_start] == 47u8) {
+        seg_start += 1u64
+    }
+    if seg_start >= end {
+        return false
+    }
+
+    // Find end of the first path component
+    let seg_end = seg_start
+    while seg_end < end && raw[seg_end] != 92u8 && raw[seg_end] != 47u8 {
+        seg_end += 1u64
+    }
+
+    // Reject if equal to or inside any critical root OS directory
+    if segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "windows")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "program files")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "program files (x86)")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "programdata")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "$$recycle.bin")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "system volume information")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "recovery")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "boot")
+        || segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "perflogs")
+    {
+        return true
+    }
+
+    // Reject <drive>:\Users itself (no further path segments), but allow children
+    if segment_eq_ignore_ascii_case(raw, seg_start, seg_end, "users") {
+        if seg_end == end {
+            return true
+        }
+    }
+
+    false
+}
+
+// ---- Combined Pure Validation ----
+pub struct DeleteValidation {
+    pub allowed: bool
+    pub reason: str
+}
+
+pub fn validate_delete_path(path: str, is_reparse: bool) -> DeleteValidation {
+    if is_reparse {
+        return DeleteValidation {
+            allowed: false,
+            reason: "Reparse points, symlinks, and junctions cannot be deleted",
+        }
+    }
+    if !blood_win_sysutils.recycle_bin.is_safe_recycle_path(path) {
+        return DeleteValidation {
+            allowed: false,
+            reason: "Unsafe path: drive root, UNC, traversal, or wildcard rejected",
+        }
+    }
+    if is_critical_os_path(path) {
+        return DeleteValidation {
+            allowed: false,
+            reason: "Protected Windows system directory cannot be deleted",
+        }
+    }
+    DeleteValidation {
+        allowed: true,
+        reason: "OK",
+    }
+}
+
+// ---- Confirmation Message Builder ----
+priv fn append_str_utf16(mut out: Vec<u16>, s: str) {
+    let w = blood_win_sysutils.recycle_bin.utf8_to_utf16_vec(s)
+    // utf8_to_utf16_vec appends a trailing 0u16; copy all code units except the NUL.
+    let n = w.len()
+    if n > 1u64 {
+        for i in 0u64..(n - 1u64) {
+            out.push(w[i])
+        }
+    }
+}
+
+priv fn build_confirm_message_utf16(path: str, allocated_str: str, logical_str: str) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    append_str_utf16(mut out, "Move to Recycle Bin?\n\nPath: ")
+    append_str_utf16(mut out, path)
+    append_str_utf16(mut out, "\nAllocated Size: ")
+    append_str_utf16(mut out, allocated_str)
+    append_str_utf16(mut out, "\nLogical Size: ")
+    append_str_utf16(mut out, logical_str)
+    out.push(0u16)
+    out
+}
+
+// ---- Explicit User Confirmation Modal & Safe Execution ----
+pub fn confirm_and_recycle(
+    hwnd: u64,
+    path: str,
+    allocated_str: str,
+    logical_str: str,
+    is_reparse: bool,
+) -> bool needs { SafetyWin32, blood_win_sysutils.recycle_bin.RecycleBinWin } {
+    let v = validate_delete_path(path, is_reparse)
+    if !v.allowed {
+        return false
+    }
+
+    let text_w = build_confirm_message_utf16(path, allocated_str, logical_str)
+    let caption_w = blood_win_sysutils.recycle_bin.utf8_to_utf16_vec("Confirm Move to Recycle Bin")
+    let flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+    let res = SafetyWin32.MessageBoxW(hwnd, text_w.view_of(), caption_w.view_of(), flags)
+    keep_u16(text_w)
+    keep_u16(caption_w)
+
+    if res == IDYES {
+        return blood_win_sysutils.recycle_bin.move_to_recycle_bin(path)
+    }
+    false
+}

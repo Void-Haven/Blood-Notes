@@ -1,0 +1,803 @@
+namespace blood_win_sysutils.cpu_prio
+
+// ---- Self-Contained Pure Blood 0.0.26 Win32 / NT Structures & FFI Services ----
+// Zero external dependencies, zero UI coupling, zero C shims, zero std.Unsafe.
+
+@repr(C) @derive(Copy)
+pub struct SystemInfo {
+    pub wProcessorArchitecture: u16
+    pub wReserved: u16
+    pub dwPageSize: u32
+    pub lpMinimumApplicationAddress: u64
+    pub lpMaximumApplicationAddress: u64
+    pub dwActiveProcessorMask: u64
+    pub dwNumberOfProcessors: u32
+    pub dwProcessorType: u32
+    pub dwAllocationGranularity: u32
+    pub wProcessorLevel: u16
+    pub wProcessorRevision: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct ProcessPowerThrottlingState {
+    pub Version: u32
+    pub ControlMask: u32
+    pub StateMask: u32
+}
+
+pub extern service CpuPrioWin32 {
+    // Kernel32 — CPU topology
+    fn GetSystemInfo(mut si: SystemInfo) = "GetSystemInfo";
+    fn GetLogicalProcessorInformationEx_size(
+        rel: u32,
+        @ptr buf: Option<[u8]>,
+        mut ret_len: u32
+    ) -> i32 = "GetLogicalProcessorInformationEx";
+    fn GetLogicalProcessorInformationEx(
+        rel: u32,
+        @ptr mut buf: [u8],
+        mut ret_len: u32
+    ) -> i32 = "GetLogicalProcessorInformationEx";
+    fn GetActiveProcessorGroupCount() -> u16 = "GetActiveProcessorGroupCount";
+    fn GetProcessGroupAffinity(
+        proc: u64,
+        mut group_count: u16,
+        @ptr mut group_array: [u16]
+    ) -> i32 = "GetProcessGroupAffinity";
+
+    // Kernel32 — Process handle, affinity, priority & EcoQoS
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess";
+    fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> u64 = "OpenProcess";
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+    fn GetProcessAffinityMask(proc: u64, mut proc_mask: u64, mut sys_mask: u64) -> i32 = "GetProcessAffinityMask";
+    fn SetProcessAffinityMask(proc: u64, mask: u64) -> i32 = "SetProcessAffinityMask";
+    fn GetPriorityClass(proc: u64) -> u32 = "GetPriorityClass";
+    fn SetPriorityClass(proc: u64, prio: u32) -> i32 = "SetPriorityClass";
+    fn SetProcessInformation(
+        proc: u64,
+        info_cls: u32,
+        mut info: ProcessPowerThrottlingState,
+        size: u32
+    ) -> i32 = "SetProcessInformation";
+
+    // Kernel32 — Dynamic module lookup for ntdll.dll
+    fn GetModuleHandleA(@ptr name: [u8]) -> u64 = "GetModuleHandleA";
+    fn GetProcAddress(hmod: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+
+    // Advapi32 — Registry CPU brand string (Zero CPUID)
+    fn RegGetValueW(
+        hkey: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        pdw_type: u64,
+        @ptr mut data: [u8],
+        mut pcb_data: u32
+    ) -> u32 = "RegGetValueW";
+}
+
+pub extern service CpuPrioNtCalls {
+    @indirect fn call4(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64;
+    @indirect fn call5(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64;
+}
+
+pub extern service CpuPrioMem {
+    fn slice_addr(@ptr mut p: [u8], val: i32, n: u64) -> u64 = "memset";
+}
+
+// ---- Public Constants ----
+pub const RELATION_PROCESSOR_CORE: u32 = 0u32
+pub const RELATION_CACHE: u32 = 2u32
+pub const RELATION_ALL: u32 = 0xFFFFu32
+
+pub const PROCESS_SET_INFORMATION: u32 = 0x0200u32
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400u32
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+
+pub const IDLE_PRIORITY_CLASS: u32 = 0x00000040u32
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000u32
+pub const NORMAL_PRIORITY_CLASS: u32 = 0x00000020u32
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x00008000u32
+pub const HIGH_PRIORITY_CLASS: u32 = 0x00000080u32
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x00000100u32
+
+pub const PROCESS_POWER_THROTTLING_CLASS: u32 = 4u32
+pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1u32
+pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1u32
+
+pub const PROCESS_IO_PRIORITY: u64 = 33u64
+pub const IO_PRIORITY_VERY_LOW: u32 = 0u32
+pub const IO_PRIORITY_LOW: u32 = 1u32
+pub const IO_PRIORITY_NORMAL: u32 = 2u32
+pub const IO_PRIORITY_HIGH: u32 = 3u32
+
+priv const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002u64
+priv const RRF_RT_REG_SZ: u32 = 0x00000002u32
+priv const MAX_TOPO_BUF_BYTES: u32 = 1048576u32
+priv const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// ---- Public Data Types ----
+pub struct CpuTopology {
+    pub logical_cpus: u32
+    pub physical_cores: u32
+    pub is_hybrid: bool
+    pub p_core_mask: u64
+    pub e_core_mask: u64
+    pub l3_ccd_count: u32
+    pub secondary_ccd_mask: u64
+    pub group_count: u16
+    pub multi_group: bool
+    pub bg_mask: u64
+    pub start_bit: u32
+    pub end_bit: u32
+    pub topo_tag: str
+}
+
+@derive(Copy)
+pub struct AffinityMaskPair {
+    pub process_mask: u64
+    pub system_mask: u64
+}
+
+@derive(Copy)
+pub struct NtProcessApi {
+    pub query_info_proc: u64
+    pub set_info_proc: u64
+}
+
+// ---- Private Encoding & Lifetime Helpers (Zero External Deps) ----
+priv fn keep_u8(v: Vec<u8>) {
+    let _ = v.len()
+}
+
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn to_cstr_vec(s: str) -> Vec<u8> {
+    let src = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(src.len() + 1)
+    for i in 0..src.len() {
+        let b = src[i]
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    out.push(0u8)
+    out
+}
+
+priv fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1)
+    for cp in s.chars() {
+        if cp == 0u32 { break }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push(hi.to_u16())
+            out.push(lo.to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte('?')
+    }
+}
+
+priv fn utf16le_bytes_to_str(buf: [u8], byte_len: u64) -> str {
+    let n = if byte_len > buf.len() { buf.len() } else { byte_len }
+    let out = std.bytes.Bytes.with_capacity(n / 2 + 1)
+    let i: u64 = 0
+    while i + 1 < n {
+        let code = read_u16_le(buf, i).to_u32()
+        if code == 0u32 { break }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if i + 3 < n {
+                let lo = read_u16_le(buf, i + 2).to_u32()
+                if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((code - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    push_utf8_scalar(mut out, cp)
+                    i += 4
+                    continue
+                }
+            }
+            out.push_byte('?')
+        } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            out.push_byte('?')
+        } else {
+            push_utf8_scalar(mut out, code)
+        }
+        i += 2
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u64() | (buf[off + 1].to_u64() << 8)).to_u16()
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64()
+        | (read_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+priv fn write_u32_le_buf(mut buf: [u8], v: u32) {
+    buf[0] = (v & 0xFFu32).to_u8()
+    buf[1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn trim_leading_ascii_spaces(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1
+    }
+    if i == 0 { return s.clone() }
+    s[i..raw.len()].clone()
+}
+
+// ---- Public Pure Formatting & Bitmask Helpers ----
+pub fn format_hex_u64(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits = "0123456789ABCDEF"
+    let db = std.bytes.of_str(digits)
+    let tmp = Vec.new<u8>()
+    let x = v
+    while x > 0 {
+        let idx = x & 0xFu64
+        tmp.push(db[idx])
+        x = x >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(tmp.len())
+    let i = tmp.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(tmp[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+pub fn format_hex_padded_u64(v: u64, width: u64) -> str {
+    let raw = format_hex_u64(v)
+    if raw.len() >= width { return raw }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let pad = width - raw.len()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(raw)
+    try { out.to_str()? } catch { std.Malformed { .. } => raw }
+}
+
+pub fn popcount_u64(mask: u64) -> u32 {
+    let cnt: u32 = 0u32
+    let x = mask
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        cnt += 1u32
+    }
+    cnt
+}
+
+pub fn mask_bit_bounds(mask: u64) -> (u32, u32) {
+    if mask == 0u64 { return (0u32, 0u32) }
+    let start_bit: u32 = 0u32
+    let end_bit: u32 = 0u32
+    let found = false
+    let b: u32 = 0u32
+    while b < 64u32 {
+        if (mask & (1u64 << b.to_u64())) != 0u64 {
+            if !found {
+                start_bit = b
+                found = true
+            }
+            end_bit = b
+        }
+        b += 1u32
+    }
+    (start_bit, end_bit)
+}
+
+pub fn full_mask_for_count(logical_cpus: u32) -> u64 {
+    if logical_cpus == 0u32 {
+        1u64
+    } else if logical_cpus >= 64u32 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << logical_cpus.to_u64()) - 1u64
+    }
+}
+
+/// Returns (bg_mask, start_bit, end_bit) selecting the top ~1/3 of available logical CPUs.
+pub fn compute_bg_mask(logical_cpus_in: u32, proc_mask_in: u64) -> (u64, u32, u32) {
+    let logical_cpus = if logical_cpus_in == 0u32 {
+        1u32
+    } else if logical_cpus_in > 64u32 {
+        64u32
+    } else {
+        logical_cpus_in
+    }
+    let proc_mask = if proc_mask_in == 0u64 {
+        full_mask_for_count(logical_cpus)
+    } else {
+        proc_mask_in
+    }
+
+    let avail_cnt = popcount_u64(proc_mask)
+    let top_cnt = if avail_cnt / 3u32 < 1u32 { 1u32 } else { avail_cnt / 3u32 }
+    let mask: u64 = 0u64
+    let picked: u32 = 0u32
+    let start_bit: u32 = 0u32
+    let end_bit: u32 = 0u32
+    let b: i32 = 63i32
+    while b >= 0i32 && picked < top_cnt {
+        let bit = 1u64 << b.to_u64()
+        if (proc_mask & bit) != 0u64 {
+            if picked == 0u32 {
+                end_bit = b.to_u32()
+            }
+            start_bit = b.to_u32()
+            mask = mask | bit
+            picked += 1u32
+        }
+        b -= 1i32
+    }
+
+    if mask == 0u64 {
+        if proc_mask == 0u64 {
+            return (1u64, 0u32, 0u32)
+        }
+        return (proc_mask, 0u32, 0u32)
+    }
+    (mask, start_bit, end_bit)
+}
+
+/// Builds a P-core affinity mask intersected with `sys_mask` (if non-zero).
+/// Falls back to all-cores mask if `p_core_mask` is empty.
+pub fn build_p_core_mask(topo: CpuTopology, sys_mask: u64) -> u64 {
+    let raw = if topo.p_core_mask != 0u64 {
+        topo.p_core_mask
+    } else {
+        build_all_cores_mask(topo, 0u64)
+    }
+    if sys_mask != 0u64 { raw & sys_mask } else { raw }
+}
+
+/// Builds an E-core affinity mask intersected with `sys_mask` (if non-zero).
+/// Returns 0 if the CPU has no distinct E-cores.
+pub fn build_e_core_mask(topo: CpuTopology, sys_mask: u64) -> u64 {
+    if topo.e_core_mask == 0u64 { return 0u64 }
+    if sys_mask != 0u64 { topo.e_core_mask & sys_mask } else { topo.e_core_mask }
+}
+
+/// Builds a mask covering all detected cores in group 0 intersected with `sys_mask` (if non-zero).
+pub fn build_all_cores_mask(topo: CpuTopology, sys_mask: u64) -> u64 {
+    let combined = topo.p_core_mask | topo.e_core_mask
+    let raw = if combined != 0u64 {
+        combined
+    } else {
+        full_mask_for_count(topo.logical_cpus)
+    }
+    if sys_mask != 0u64 { raw & sys_mask } else { raw }
+}
+
+pub fn format_mask_desc(mask: u64, start_bit: u32, end_bit: u32) -> str {
+    let hx = format_hex_u64(mask)
+    "0x${hx} (Threads ${start_bit}-${end_bit})"
+}
+
+pub fn format_cpu_desc(brand: str, logical_cpus: u32) -> str {
+    if !brand.is_empty() {
+        "${brand} (${logical_cpus} threads)"
+    } else {
+        "${logical_cpus} logical threads"
+    }
+}
+
+pub fn prio_short(p: u32) -> str {
+    if p == IDLE_PRIORITY_CLASS { "Idle" }
+    else if p == BELOW_NORMAL_PRIORITY_CLASS { "BelowNorm" }
+    else if p == NORMAL_PRIORITY_CLASS { "Normal" }
+    else if p == ABOVE_NORMAL_PRIORITY_CLASS { "AboveNorm" }
+    else if p == HIGH_PRIORITY_CLASS { "High" }
+    else if p == REALTIME_PRIORITY_CLASS { "Realtime" }
+    else { "?" }
+}
+
+pub fn io_short(io: u32) -> str {
+    if io == IO_PRIORITY_VERY_LOW { "VeryLow" }
+    else if io == IO_PRIORITY_LOW { "Low" }
+    else if io == IO_PRIORITY_NORMAL { "Normal" }
+    else if io == IO_PRIORITY_HIGH { "High" }
+    else { "?" }
+}
+
+// ---- Pure SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX Parser ----
+// Record layout (x64 Windows ABI):
+//   offset 0: Relationship (u32)
+//   offset 4: Size (u32)
+//   RelationProcessorCore (0):
+//     offset 8+1  (9):  EfficiencyClass (u8)
+//     offset 8+22 (30): GroupCount (u16)
+//     offset 8+24 (32): GroupMask[0].Mask (u64)
+//     offset 8+32 (40): GroupMask[0].Group (u16)
+//   RelationCache (2):
+//     offset 8+0  (8):  Level (u8)
+//     offset 8+24 (32): GroupMask.Mask (u64)
+//     offset 8+32 (40): GroupMask.Group (u16)
+pub fn parse_logical_processor_info_ex(buf: [u8], group_count: u16, proc_mask: u64) -> CpuTopology {
+    let eff_group_count = if group_count == 0u16 { 1u16 } else { group_count }
+    let multi_group = eff_group_count > 1u16
+
+    // Pass 1: discover min/max EfficiencyClass across group-0 processor cores.
+    let has_eff = false
+    let min_eff: u8 = 255u8
+    let max_eff: u8 = 0u8
+    let off: u64 = 0
+    while off + 8 <= buf.len() {
+        let rel = read_u32_le(buf, off)
+        let size = read_u32_le(buf, off + 4).to_u64()
+        if size < 8 || off + size > buf.len() { break }
+        if rel == RELATION_PROCESSOR_CORE && size >= 42 {
+            let eff = buf[off + 9]
+            let grp_cnt = read_u16_le(buf, off + 30)
+            let mask = read_u64_le(buf, off + 32)
+            let grp = read_u16_le(buf, off + 40)
+            if grp_cnt >= 1u16 && grp == 0u16 && mask != 0u64 {
+                if !has_eff {
+                    min_eff = eff
+                    max_eff = eff
+                    has_eff = true
+                } else {
+                    if eff < min_eff { min_eff = eff }
+                    if eff > max_eff { max_eff = eff }
+                }
+            }
+        }
+        off += size
+    }
+
+    // Pass 2: accumulate physical cores, hybrid P/E masks, and distinct L3 CCD masks.
+    let physical_cores: u32 = 0u32
+    let group0_core_mask: u64 = 0u64
+    let p_core_mask: u64 = 0u64
+    let e_core_mask: u64 = 0u64
+    let is_hybrid_eff = has_eff && max_eff > min_eff
+
+    let l3_masks = Vec.new<u64>()
+    let off2: u64 = 0
+    while off2 + 8 <= buf.len() {
+        let rel = read_u32_le(buf, off2)
+        let size = read_u32_le(buf, off2 + 4).to_u64()
+        if size < 8 || off2 + size > buf.len() { break }
+        if rel == RELATION_PROCESSOR_CORE && size >= 42 {
+            physical_cores += 1u32
+            let eff = buf[off2 + 9]
+            let grp_cnt = read_u16_le(buf, off2 + 30)
+            let mask = read_u64_le(buf, off2 + 32)
+            let grp = read_u16_le(buf, off2 + 40)
+            if grp_cnt >= 1u16 && grp == 0u16 && mask != 0u64 {
+                group0_core_mask = group0_core_mask | mask
+                if is_hybrid_eff {
+                    if eff == max_eff {
+                        p_core_mask = p_core_mask | mask
+                    } else {
+                        e_core_mask = e_core_mask | mask
+                    }
+                } else {
+                    p_core_mask = p_core_mask | mask
+                }
+            }
+        } else if rel == RELATION_CACHE && size >= 42 {
+            let level = buf[off2 + 8]
+            let mask = read_u64_le(buf, off2 + 32)
+            let grp = read_u16_le(buf, off2 + 40)
+            if level == 3u8 && grp == 0u16 && mask != 0u64 {
+                if !l3_masks.contains(mask) {
+                    l3_masks.push(mask)
+                }
+            }
+        }
+        off2 += size
+    }
+
+    let l3_ccd_count = l3_masks.len().to_u32()
+    let secondary_ccd_mask: u64 = 0u64
+    let best_high_bit: u32 = 0u32
+    if l3_ccd_count >= 2u32 {
+        for i in 0..l3_masks.len() {
+            let m = l3_masks[i]
+            let (_, hi) = mask_bit_bounds(m)
+            if secondary_ccd_mask == 0u64 || hi >= best_high_bit {
+                best_high_bit = hi
+                secondary_ccd_mask = m
+            }
+        }
+    }
+
+    let logical_cpus = popcount_u64(group0_core_mask)
+    let is_hybrid = is_hybrid_eff && e_core_mask != 0u64 && p_core_mask != 0u64
+    let eff_logical = if logical_cpus > 0u32 {
+        logical_cpus
+    } else if proc_mask != 0u64 {
+        popcount_u64(proc_mask)
+    } else {
+        1u32
+    }
+    let eff_proc_mask = if proc_mask != 0u64 {
+        proc_mask
+    } else if group0_core_mask != 0u64 {
+        group0_core_mask
+    } else {
+        full_mask_for_count(eff_logical)
+    }
+
+    let hybrid_bg = e_core_mask & eff_proc_mask
+    let ccd_bg = secondary_ccd_mask & eff_proc_mask
+
+    let (bg_mask, start_bit, end_bit, topo_tag) = if is_hybrid && hybrid_bg != 0u64 {
+        let (sb, eb) = mask_bit_bounds(hybrid_bg)
+        (hybrid_bg, sb, eb, "Hybrid E-cores")
+    } else if l3_ccd_count >= 2u32 && ccd_bg != 0u64 {
+        let (sb, eb) = mask_bit_bounds(ccd_bg)
+        (ccd_bg, sb, eb, "Dual-CCD")
+    } else {
+        let (m, sb, eb) = compute_bg_mask(eff_logical, eff_proc_mask)
+        (m, sb, eb, "Top-1/3")
+    }
+
+    CpuTopology {
+        logical_cpus: logical_cpus,
+        physical_cores: physical_cores,
+        is_hybrid: is_hybrid,
+        p_core_mask: p_core_mask,
+        e_core_mask: e_core_mask,
+        l3_ccd_count: l3_ccd_count,
+        secondary_ccd_mask: secondary_ccd_mask,
+        group_count: eff_group_count,
+        multi_group: multi_group,
+        bg_mask: bg_mask,
+        start_bit: start_bit,
+        end_bit: end_bit,
+        topo_tag: topo_tag,
+    }
+}
+
+// ---- Live Win32 CPU Topology & Brand Helpers ----
+pub fn read_cpu_brand() -> str needs { CpuPrioWin32 } {
+    let subkey_w = utf8_to_utf16_vec("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0")
+    let value_w = utf8_to_utf16_vec("ProcessorNameString")
+    defer keep_u16(subkey_w)
+    defer keep_u16(value_w)
+
+    let data = Vec.filled<u8>(512, 0u8)
+    let pcb_data: u32 = 512u32
+    let status = CpuPrioWin32.RegGetValueW(
+        HKEY_LOCAL_MACHINE,
+        subkey_w.view_of(),
+        value_w.view_of(),
+        RRF_RT_REG_SZ,
+        0u64,
+        mut data.items.slice_mut(0, 512),
+        mut pcb_data
+    )
+    if status != 0u32 || pcb_data < 2u32 {
+        return ""
+    }
+    let raw = utf16le_bytes_to_str(data.view_of(), pcb_data.to_u64())
+    trim_leading_ascii_spaces(raw)
+}
+
+pub fn query_topology() -> CpuTopology needs { CpuPrioWin32 } {
+    let si = SystemInfo {
+        wProcessorArchitecture: 0u16,
+        wReserved: 0u16,
+        dwPageSize: 0u32,
+        lpMinimumApplicationAddress: 0u64,
+        lpMaximumApplicationAddress: 0u64,
+        dwActiveProcessorMask: 0u64,
+        dwNumberOfProcessors: 0u32,
+        dwProcessorType: 0u32,
+        dwAllocationGranularity: 0u32,
+        wProcessorLevel: 0u16,
+        wProcessorRevision: 0u16,
+    }
+    CpuPrioWin32.GetSystemInfo(mut si)
+    let si_logical = if si.dwNumberOfProcessors == 0u32 { 1u32 } else { si.dwNumberOfProcessors }
+
+    let proc_mask: u64 = 0u64
+    let sys_mask: u64 = 0u64
+    let cur = CpuPrioWin32.GetCurrentProcess()
+    let got_mask = CpuPrioWin32.GetProcessAffinityMask(cur, mut proc_mask, mut sys_mask)
+    let eff_proc_mask = if got_mask != 0 && proc_mask != 0u64 { proc_mask } else { 0u64 }
+
+    let active_groups = CpuPrioWin32.GetActiveProcessorGroupCount()
+    let proc_group_count: u16 = 16u16
+    let group_arr = Vec.filled<u16>(16, 0u16)
+    let got_groups = CpuPrioWin32.GetProcessGroupAffinity(
+        cur,
+        mut proc_group_count,
+        mut group_arr.items.slice_mut(0, 16)
+    )
+    let eff_group_count = if got_groups != 0 && proc_group_count > 1u16 {
+        proc_group_count
+    } else if active_groups > 0u16 {
+        active_groups
+    } else {
+        1u16
+    }
+
+    let ret_len: u32 = 0u32
+    let _ = CpuPrioWin32.GetLogicalProcessorInformationEx_size(RELATION_ALL, .None, mut ret_len)
+    if ret_len > 0u32 && ret_len <= MAX_TOPO_BUF_BYTES {
+        let cap = ret_len.to_u64()
+        let buf = Vec.filled<u8>(cap, 0u8)
+        let ok = CpuPrioWin32.GetLogicalProcessorInformationEx(
+            RELATION_ALL,
+            mut buf.items.slice_mut(0, cap),
+            mut ret_len
+        )
+        if ok != 0 {
+            let used = if ret_len.to_u64() < cap { ret_len.to_u64() } else { cap }
+            let topo = parse_logical_processor_info_ex(buf.view_of()[0..used], eff_group_count, eff_proc_mask)
+            if topo.logical_cpus == 0u32 {
+                topo.logical_cpus = si_logical
+            }
+            return topo
+        }
+    }
+
+    let (m, sb, eb) = compute_bg_mask(si_logical, eff_proc_mask)
+    let fallback_mask = if eff_proc_mask != 0u64 { eff_proc_mask } else { full_mask_for_count(si_logical) }
+    CpuTopology {
+        logical_cpus: si_logical,
+        physical_cores: si_logical,
+        is_hybrid: false,
+        p_core_mask: fallback_mask,
+        e_core_mask: 0u64,
+        l3_ccd_count: 0u32,
+        secondary_ccd_mask: 0u64,
+        group_count: eff_group_count,
+        multi_group: eff_group_count > 1u16,
+        bg_mask: m,
+        start_bit: sb,
+        end_bit: eb,
+        topo_tag: "Top-1/3",
+    }
+}
+
+pub fn detect_cpu_topology() -> (u32, u64, str, str) needs { CpuPrioWin32 } {
+    let t = query_topology()
+    let base_mask_desc = format_mask_desc(t.bg_mask, t.start_bit, t.end_bit)
+    let mask_desc = if t.multi_group {
+        "${base_mask_desc} [${t.topo_tag}, ${t.group_count}g]"
+    } else {
+        "${base_mask_desc} [${t.topo_tag}]"
+    }
+    let brand = read_cpu_brand()
+    let cpu_desc = format_cpu_desc(brand, t.logical_cpus)
+    (t.logical_cpus, t.bg_mask, cpu_desc, mask_desc)
+}
+
+// ---- Live Process Affinity, Priority Class, EcoQoS & NT I/O Priority Helpers ----
+pub fn get_current_process() -> u64 needs { CpuPrioWin32 } {
+    CpuPrioWin32.GetCurrentProcess()
+}
+
+pub fn open_process_for_tuning(pid: u32) -> u64 needs { CpuPrioWin32 } {
+    CpuPrioWin32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0i32, pid)
+}
+
+pub fn close_process_handle(handle: u64) -> bool needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return false }
+    CpuPrioWin32.CloseHandle(handle) != 0
+}
+
+pub fn get_process_affinity_mask(handle: u64) -> Option<AffinityMaskPair> needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return .None }
+    let proc_mask: u64 = 0u64
+    let sys_mask: u64 = 0u64
+    if CpuPrioWin32.GetProcessAffinityMask(handle, mut proc_mask, mut sys_mask) == 0 {
+        return .None
+    }
+    .Some(AffinityMaskPair { process_mask: proc_mask, system_mask: sys_mask })
+}
+
+pub fn set_process_affinity_mask(handle: u64, mask: u64) -> bool needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE || mask == 0u64 { return false }
+    CpuPrioWin32.SetProcessAffinityMask(handle, mask) != 0
+}
+
+pub fn get_priority_class(handle: u64) -> u32 needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return 0u32 }
+    CpuPrioWin32.GetPriorityClass(handle)
+}
+
+pub fn set_priority_class(handle: u64, prio_class: u32) -> bool needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE || prio_class == 0u32 { return false }
+    CpuPrioWin32.SetPriorityClass(handle, prio_class) != 0
+}
+
+pub fn set_eco_qos(handle: u64, enabled: bool) -> bool needs { CpuPrioWin32 } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE { return false }
+    let pts = ProcessPowerThrottlingState {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0u32 },
+    }
+    CpuPrioWin32.SetProcessInformation(handle, PROCESS_POWER_THROTTLING_CLASS, mut pts, 12u32) != 0
+}
+
+pub fn resolve_nt_process_api() -> NtProcessApi needs { CpuPrioWin32 } {
+    let ntdll_c = to_cstr_vec("ntdll.dll")
+    defer keep_u8(ntdll_c)
+    let h_nt = CpuPrioWin32.GetModuleHandleA(ntdll_c.view_of())
+    if h_nt == 0u64 {
+        return NtProcessApi { query_info_proc: 0u64, set_info_proc: 0u64 }
+    }
+    let q_name = to_cstr_vec("NtQueryInformationProcess")
+    let s_name = to_cstr_vec("NtSetInformationProcess")
+    defer keep_u8(q_name)
+    defer keep_u8(s_name)
+    NtProcessApi {
+        query_info_proc: CpuPrioWin32.GetProcAddress(h_nt, q_name.view_of()),
+        set_info_proc: CpuPrioWin32.GetProcAddress(h_nt, s_name.view_of()),
+    }
+}
+
+pub fn get_process_io_priority(handle: u64, nt: NtProcessApi) -> Option<u32> needs { CpuPrioNtCalls, CpuPrioMem } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE || nt.query_info_proc == 0u64 {
+        return .None
+    }
+    let io_buf = Vec.filled<u8>(4, 0u8)
+    defer keep_u8(io_buf)
+    write_u32_le_buf(mut io_buf.items.slice_mut(0, 4), IO_PRIORITY_NORMAL)
+    let io_ptr = CpuPrioMem.slice_addr(mut io_buf.items.slice_mut(0, 4), 0i32, 0u64)
+    let status = CpuPrioNtCalls.call5(nt.query_info_proc, handle, PROCESS_IO_PRIORITY, io_ptr, 4u64, 0u64)
+    if (status & 0x80000000u64) != 0u64 {
+        return .None
+    }
+    let val = read_u32_le(io_buf.view_of(), 0u64)
+    if val <= 4u32 { .Some(val) } else { .None }
+}
+
+pub fn set_process_io_priority(handle: u64, io_prio: u32, nt: NtProcessApi) -> bool needs { CpuPrioNtCalls, CpuPrioMem } {
+    if handle == 0u64 || handle == INVALID_HANDLE_VALUE || nt.set_info_proc == 0u64 {
+        return false
+    }
+    let io_buf = Vec.filled<u8>(4, 0u8)
+    defer keep_u8(io_buf)
+    write_u32_le_buf(mut io_buf.items.slice_mut(0, 4), io_prio)
+    let io_ptr = CpuPrioMem.slice_addr(mut io_buf.items.slice_mut(0, 4), 0i32, 0u64)
+    let status = CpuPrioNtCalls.call4(nt.set_info_proc, handle, PROCESS_IO_PRIORITY, io_ptr, 4u64)
+    (status & 0x80000000u64) == 0u64
+}

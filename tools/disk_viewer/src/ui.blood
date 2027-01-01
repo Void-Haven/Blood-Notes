@@ -1,0 +1,1107 @@
+namespace blood_disk_viewer.ui
+
+// ---- Control IDs & Custom App Messages ----
+priv const ID_EDIT_PATH: u32   = 101u32
+priv const ID_BTN_SCAN: u32    = 102u32
+priv const ID_BTN_UP: u32      = 103u32
+priv const ID_BTN_MODE: u32    = 104u32
+priv const ID_BTN_DELETE: u32  = 105u32
+
+priv const WM_APP_CMD: u32     = 0x8001u32
+priv const WM_APP_RESIZE: u32  = 0x8002u32
+
+priv const VK_RETURN: u64      = 0x0Du64
+priv const VK_BACK: u64        = 0x08u64
+
+// ---- Shared C-ABI Bridge Stored in GWLP_USERDATA ----
+// Pure integer fields so @export WndProc never crosses Blood Vec/str boundaries.
+@repr(C) @derive(Copy)
+priv struct UiBridge {
+    pub mem_dc: u64
+    pub mem_w: i32
+    pub mem_h: i32
+    pub font_ui: u64
+    pub font_bold: u64
+    pub edit_bg_brush: u64
+    pub dpi: u32
+    pub use_allocated: u32
+    pub has_selection: u32
+    pub pad: u32
+}
+
+// ---- Single-EXE Safe WndProc (@export + @c_symbol + CFn.raw()) ----
+// Guarded against #7593: defensive pointer checks, never relies on traps.
+@export("disk_viewer_wndproc")
+pub fn disk_viewer_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    if hwnd == 0u64 {
+        return 0i64
+    }
+    provide { std.Unsafe } {
+        provide { blood_win_ui_http.Win32 } {
+            if msg == blood_win_ui_http.WM_DESTROY {
+                blood_win_ui_http.Win32.PostQuitMessage(0i32)
+                return 0i64
+            }
+            if msg == blood_win_ui_http.WM_ERASEBKGND {
+                return 1i64
+            }
+
+            let bridge_ptr = blood_win_ui_http.Win32.GetWindowLongPtrA(hwnd, blood_win_ui_http.GWLP_USERDATA)
+
+            if msg == blood_win_ui_http.WM_PAINT {
+                let ps = blood_win_ui_http.PAINTSTRUCT {
+                    hdc: 0u64,
+                    fErase: 0i32,
+                    rcPaint: blood_win_ui_http.RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 },
+                    fRestore: 0i32,
+                    fIncUpdate: 0i32,
+                    rgbReserved: [0u8; 32],
+                }
+                let hdc = blood_win_ui_http.Win32.BeginPaint(hwnd, mut ps)
+                if hdc != 0u64 {
+                    if bridge_ptr != 0u64 {
+                        let b = std.ffi.Ptr.read<UiBridge>(std.ffi.Ptr.from_raw<UiBridge>(bridge_ptr))
+                        if b.mem_dc != 0u64 && b.mem_w > 0i32 && b.mem_h > 0i32 {
+                            let _ = blood_win_ui_http.Win32.BitBlt(
+                                hdc,
+                                0i32,
+                                0i32,
+                                b.mem_w,
+                                b.mem_h,
+                                b.mem_dc,
+                                0i32,
+                                0i32,
+                                blood_win_ui_http.SRCCOPY
+                            )
+                        } else {
+                            let br = blood_win_ui_http.Win32.CreateSolidBrush(blood_win_ui_http.COL_BG)
+                            let _ = blood_win_ui_http.Win32.FillRect(hdc, ps.rcPaint, br)
+                            let _ = blood_win_ui_http.Win32.DeleteObject(br)
+                        }
+                    } else {
+                        let br = blood_win_ui_http.Win32.CreateSolidBrush(blood_win_ui_http.COL_BG)
+                        let _ = blood_win_ui_http.Win32.FillRect(hdc, ps.rcPaint, br)
+                        let _ = blood_win_ui_http.Win32.DeleteObject(br)
+                    }
+                    let _ = blood_win_ui_http.Win32.EndPaint(hwnd, ps)
+                }
+                return 0i64
+            }
+
+            if msg == blood_win_ui_http.WM_DRAWITEM {
+                if lp != 0i64 {
+                    let dis = std.ffi.Ptr.read<blood_win_ui_http.DRAWITEMSTRUCT>(
+                        std.ffi.Ptr.from_raw<blood_win_ui_http.DRAWITEMSTRUCT>(lp.to_u64())
+                    )
+                    if dis.CtlType == blood_win_ui_http.ODT_BUTTON && dis.hDC != 0u64 {
+                        let pal = blood_win_ui_http.default_dark_palette()
+                        let font = if bridge_ptr != 0u64 {
+                            let b = std.ffi.Ptr.read<UiBridge>(std.ffi.Ptr.from_raw<UiBridge>(bridge_ptr))
+                            b.font_bold
+                        } else {
+                            0u64
+                        }
+                        if dis.CtlID == ID_BTN_SCAN {
+                            blood_win_ui_http.draw_solid_button_on_bg(
+                                dis, font, pal.accent_bg, pal.accent_border, pal.text, pal.surface
+                            )
+                        } else if dis.CtlID == ID_BTN_DELETE {
+                            blood_win_ui_http.draw_solid_button_on_bg(
+                                dis, font, 0x201840u32, blood_win_ui_http.COL_DANGER, pal.text, pal.surface
+                            )
+                        } else {
+                            blood_win_ui_http.draw_solid_button_on_bg(
+                                dis, font, pal.btn_fill, pal.btn_border, pal.text, pal.surface
+                            )
+                        }
+                        return 1i64
+                    }
+                }
+                return 0i64
+            }
+
+            if msg == blood_win_ui_http.WM_CTLCOLOREDIT {
+                let hdc_edit = wp
+                if hdc_edit != 0u64 {
+                    let pal = blood_win_ui_http.default_dark_palette()
+                    let _ = blood_win_ui_http.Win32.SetTextColor(hdc_edit, pal.text)
+                    let _ = blood_win_ui_http.Win32.SetBkColor(hdc_edit, pal.subpanel)
+                    if bridge_ptr != 0u64 {
+                        let b = std.ffi.Ptr.read<UiBridge>(std.ffi.Ptr.from_raw<UiBridge>(bridge_ptr))
+                        if b.edit_bg_brush != 0u64 {
+                            return b.edit_bg_brush.to_i64()
+                        }
+                    }
+                }
+            }
+
+            if msg == blood_win_ui_http.WM_COMMAND {
+                let ctl_id = (wp & 0xFFFFu64).to_u32()
+                let notify = ((wp >> 16) & 0xFFFFu64).to_u32()
+                if notify == 0u32 && (ctl_id == ID_BTN_SCAN || ctl_id == ID_BTN_UP || ctl_id == ID_BTN_MODE || ctl_id == ID_BTN_DELETE) {
+                    let _ = blood_win_ui_http.Win32.PostMessageA(hwnd, WM_APP_CMD, ctl_id.to_u64(), 0i64)
+                    return 0i64
+                }
+            }
+
+            if msg == blood_win_ui_http.WM_SIZE {
+                let _ = blood_win_ui_http.Win32.PostMessageA(hwnd, WM_APP_RESIZE, 0u64, 0i64)
+                return 0i64
+            }
+
+            if msg == blood_win_ui_http.WM_DPICHANGED {
+                let new_dpi = blood_win_ui_http.apply_dpi_changed(hwnd, wp, lp)
+                if bridge_ptr != 0u64 {
+                    let b = std.ffi.Ptr.read<UiBridge>(std.ffi.Ptr.from_raw<UiBridge>(bridge_ptr))
+                    b.dpi = new_dpi
+                    std.ffi.MutPtr.write<UiBridge>(std.ffi.MutPtr.from_raw<UiBridge>(bridge_ptr), b)
+                }
+                let _ = blood_win_ui_http.Win32.PostMessageA(hwnd, WM_APP_RESIZE, new_dpi.to_u64(), 0i64)
+                return 0i64
+            }
+
+            blood_win_ui_http.Win32.DefWindowProcA(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+pub extern service DiskViewerWndProcSym {
+    @c_symbol("disk_viewer_wndproc")
+    fn get_wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+// ---- GUI Application State ----
+@derive(Copy)
+priv struct LayoutMetrics {
+    pub client_w: i32
+    pub client_h: i32
+    pub toolbar_h: i32
+    pub summary_y: i32
+    pub summary_h: i32
+    pub content_y: i32
+    pub content_h: i32
+    pub left_x: i32
+    pub left_w: i32
+    pub right_x: i32
+    pub right_w: i32
+    pub tooltip_y: i32
+    pub tooltip_h: i32
+    pub row_h: i32
+    pub header_h: i32
+}
+
+priv struct GuiApp {
+    pub hwnd: u64
+    pub hwnd_edit: u64
+    pub hwnd_btn_scan: u64
+    pub hwnd_btn_up: u64
+    pub hwnd_btn_mode: u64
+    pub hwnd_btn_delete: u64
+    pub bridge_ptr: u64
+    pub mem_dc: u64
+    pub mem_bmp: u64
+    pub mem_old_bmp: u64
+    pub mem_w: i32
+    pub mem_h: i32
+    pub font_ui: u64
+    pub font_bold: u64
+    pub font_mono: u64
+    pub edit_bg_brush: u64
+    pub dpi: u32
+    pub palette: blood_win_ui_http.UiPalette
+    pub use_allocated: bool
+    pub scan: blood_disk_viewer.scanner.ScanResult
+    pub current_dir: blood_disk_viewer.scanner.DirEntry
+    pub dir_stack: Vec<blood_disk_viewer.scanner.DirEntry>
+    pub treemap_rects: Vec<blood_disk_viewer.treemap.TreemapRect>
+    pub selected_idx: i32
+    pub hovered_rect_idx: i32
+    pub scroll_row: i32
+    pub status_note: str
+    pub layout: LayoutMetrics
+}
+
+// ---- Helper Functions ----
+priv fn compute_layout(w: i32, h: i32, dpi: u32) -> LayoutMetrics {
+    let pad = blood_win_ui_http.scale_dpi(10i32, dpi)
+    let toolbar_h = blood_win_ui_http.scale_dpi(48i32, dpi)
+    let summary_h = blood_win_ui_http.scale_dpi(30i32, dpi)
+    let tooltip_h = blood_win_ui_http.scale_dpi(28i32, dpi)
+    let row_h = blood_win_ui_http.scale_dpi(24i32, dpi)
+    let header_h = blood_win_ui_http.scale_dpi(26i32, dpi)
+
+    let summary_y = toolbar_h
+    let content_y = summary_y + summary_h + pad
+    let tooltip_y = if h > tooltip_h + pad { h - tooltip_h } else { content_y }
+    let content_h = if tooltip_y > content_y + pad { tooltip_y - content_y - pad } else { 100i32 }
+
+    let usable_w = if w > pad * 3i32 { w - pad * 3i32 } else { 200i32 }
+    let left_w = (usable_w * 44i32) / 100i32
+    let right_w = usable_w - left_w
+
+    LayoutMetrics {
+        client_w: w,
+        client_h: h,
+        toolbar_h: toolbar_h,
+        summary_y: summary_y,
+        summary_h: summary_h,
+        content_y: content_y,
+        content_h: content_h,
+        left_x: pad,
+        left_w: left_w,
+        right_x: pad * 2i32 + left_w,
+        right_w: right_w,
+        tooltip_y: tooltip_y,
+        tooltip_h: tooltip_h,
+        row_h: row_h,
+        header_h: header_h,
+    }
+}
+
+priv fn sync_bridge(app: GuiApp) needs { std.Unsafe } {
+    if app.bridge_ptr == 0u64 { return }
+    let b = UiBridge {
+        mem_dc: app.mem_dc,
+        mem_w: app.mem_w,
+        mem_h: app.mem_h,
+        font_ui: app.font_ui,
+        font_bold: app.font_bold,
+        edit_bg_brush: app.edit_bg_brush,
+        dpi: app.dpi,
+        use_allocated: if app.use_allocated { 1u32 } else { 0u32 },
+        has_selection: if app.selected_idx >= 0i32 { 1u32 } else { 0u32 },
+        pad: 0u32,
+    }
+    std.ffi.MutPtr.write<UiBridge>(std.ffi.MutPtr.from_raw<UiBridge>(app.bridge_ptr), b)
+}
+
+priv fn set_control_text_utf8(hwnd: u64, s: str) needs { blood_win_ui_http.Win32 } {
+    if hwnd == 0u64 { return }
+    let w = blood_win_ui_http.utf8_to_utf16_vec(s)
+    defer blood_win_ui_http.keep(w)
+    let _ = blood_win_ui_http.Win32.SetWindowTextW(hwnd, w.view_of())
+}
+
+priv fn get_control_text_utf8(hwnd: u64) -> str needs { blood_win_ui_http.Win32 } {
+    if hwnd == 0u64 { return "" }
+    let len = blood_win_ui_http.Win32.GetWindowTextLengthW(hwnd)
+    if len <= 0i32 { return "" }
+    let cap = (len + 2i32).to_u64()
+    let buf = Vec.filled<u16>(cap, 0u16)
+    let _ = blood_win_ui_http.Win32.GetWindowTextW(hwnd, mut buf.items.slice_mut(0, cap), (len + 1i32))
+    blood_win_ui_http.utf16_slice_to_str(buf.view_of())
+}
+
+priv fn parent_path_of(path: str) -> Option<str> {
+    let raw = std.bytes.of_str(path)
+    if raw.len() <= 3u64 {
+        return .None
+    }
+    let end = raw.len()
+    while end > 3u64 && (raw[end - 1u64] == '\\' || raw[end - 1u64] == '/') {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == '\\' || raw[i] == '/' {
+            if i == 2u64 && raw[1u64] == ':' {
+                return .Some(path[0u64..3u64].clone())
+            }
+            if i > 0u64 {
+                return .Some(path[0u64..i].clone())
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn format_percent(part: u64, total: u64) -> str {
+    if total == 0u64 {
+        return "0.0%"
+    }
+    let tenths = (part * 1000u64) / total
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}%"
+}
+
+priv fn rebuild_treemap(mut app: GuiApp) {
+    let items = Vec.new<blood_disk_viewer.treemap.TreemapItem>()
+    let n = app.current_dir.children.len()
+    for i in 0u64..n {
+        let c = app.current_dir.children[i].clone()
+        let sz = if app.use_allocated { c.allocated_bytes } else { c.logical_bytes }
+        items.push(blood_disk_viewer.treemap.TreemapItem {
+            index: i,
+            name: c.name.clone(),
+            rel_path: c.full_path.clone(),
+            size: sz,
+            logical_bytes: c.logical_bytes,
+            allocated_bytes: c.allocated_bytes,
+            is_dir: c.is_dir,
+            ext: c.ext.clone(),
+        })
+    }
+    let pad = 2i32
+    let vx = app.layout.right_x + pad
+    let vy = app.layout.content_y + pad
+    let vw = app.layout.right_w - pad * 2i32
+    let vh = app.layout.content_h - pad * 2i32
+    app.treemap_rects = blood_disk_viewer.treemap.compute_squarified_treemap(items.view_of(), vx, vy, vw, vh)
+    app.hovered_rect_idx = -1i32
+}
+
+priv fn reposition_controls(mut app: GuiApp) needs { blood_win_ui_http.Win32 } {
+    let dpi = app.dpi
+    let pad = blood_win_ui_http.scale_dpi(10i32, dpi)
+    let gap = blood_win_ui_http.scale_dpi(6i32, dpi)
+    let btn_h = blood_win_ui_http.scale_dpi(30i32, dpi)
+    let top_y = (app.layout.toolbar_h - btn_h) / 2i32
+
+    let w_scan = blood_win_ui_http.scale_dpi(68i32, dpi)
+    let w_up = blood_win_ui_http.scale_dpi(54i32, dpi)
+    let w_mode = blood_win_ui_http.scale_dpi(142i32, dpi)
+    let w_del = blood_win_ui_http.scale_dpi(156i32, dpi)
+
+    let total_btns_w = w_scan + w_up + w_mode + w_del + gap * 4i32
+    let edit_w = app.layout.client_w - pad * 2i32 - total_btns_w
+    if edit_w < 120i32 { edit_w = 120i32 }
+
+    let x = pad
+    let _ = blood_win_ui_http.Win32.MoveWindow(app.hwnd_edit, x, top_y + 2i32, edit_w, btn_h - 4i32, 1i32)
+    x += edit_w + gap
+    let _ = blood_win_ui_http.Win32.MoveWindow(app.hwnd_btn_scan, x, top_y, w_scan, btn_h, 1i32)
+    x += w_scan + gap
+    let _ = blood_win_ui_http.Win32.MoveWindow(app.hwnd_btn_up, x, top_y, w_up, btn_h, 1i32)
+    x += w_up + gap
+    let _ = blood_win_ui_http.Win32.MoveWindow(app.hwnd_btn_mode, x, top_y, w_mode, btn_h, 1i32)
+    x += w_mode + gap
+    let _ = blood_win_ui_http.Win32.MoveWindow(app.hwnd_btn_delete, x, top_y, w_del, btn_h, 1i32)
+}
+
+priv fn ensure_backbuffer(mut app: GuiApp) needs { blood_win_ui_http.Win32, std.Unsafe } {
+    let w = app.layout.client_w
+    let h = app.layout.client_h
+    if w <= 0i32 || h <= 0i32 { return }
+    if app.mem_dc != 0u64 && app.mem_w == w && app.mem_h == h {
+        return
+    }
+    if app.mem_dc != 0u64 {
+        if app.mem_old_bmp != 0u64 {
+            let _ = blood_win_ui_http.Win32.SelectObject(app.mem_dc, app.mem_old_bmp)
+        }
+        if app.mem_bmp != 0u64 {
+            let _ = blood_win_ui_http.Win32.DeleteObject(app.mem_bmp)
+        }
+        let _ = blood_win_ui_http.Win32.DeleteDC(app.mem_dc)
+        app.mem_dc = 0u64
+        app.mem_bmp = 0u64
+        app.mem_old_bmp = 0u64
+    }
+    let hdc = blood_win_ui_http.Win32.GetDC(app.hwnd)
+    if hdc != 0u64 {
+        let mdc = blood_win_ui_http.Win32.CreateCompatibleDC(hdc)
+        let mbmp = blood_win_ui_http.Win32.CreateCompatibleBitmap(hdc, w, h)
+        let oldb = blood_win_ui_http.Win32.SelectObject(mdc, mbmp)
+        let _ = blood_win_ui_http.Win32.ReleaseDC(app.hwnd, hdc)
+        app.mem_dc = mdc
+        app.mem_bmp = mbmp
+        app.mem_old_bmp = oldb
+        app.mem_w = w
+        app.mem_h = h
+        sync_bridge(app)
+    }
+}
+
+priv fn render_frame(mut app: GuiApp) needs { blood_win_ui_http.Win32, std.Unsafe } {
+    ensure_backbuffer(mut app)
+    let hdc = app.mem_dc
+    if hdc == 0u64 { return }
+
+    let pal = app.palette
+    let lay = app.layout
+
+    // 1. Fill full background
+    let full_rc = blood_win_ui_http.RECT { left: 0i32, top: 0i32, right: lay.client_w, bottom: lay.client_h }
+    let bg_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.bg)
+    let _ = blood_win_ui_http.Win32.FillRect(hdc, full_rc, bg_br)
+    let _ = blood_win_ui_http.Win32.DeleteObject(bg_br)
+
+    // 2. Top toolbar surface
+    let tb_rc = blood_win_ui_http.RECT { left: 0i32, top: 0i32, right: lay.client_w, bottom: lay.toolbar_h }
+    let surf_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.surface)
+    let _ = blood_win_ui_http.Win32.FillRect(hdc, tb_rc, surf_br)
+    let _ = blood_win_ui_http.Win32.DeleteObject(surf_br)
+
+    // 3. Breadcrumb / Summary bar
+    let sum_rc = blood_win_ui_http.RECT {
+        left: 0i32,
+        top: lay.summary_y,
+        right: lay.client_w,
+        bottom: lay.summary_y + lay.summary_h,
+    }
+    let sub_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.subpanel)
+    let _ = blood_win_ui_http.Win32.FillRect(hdc, sum_rc, sub_br)
+    let _ = blood_win_ui_http.Win32.DeleteObject(sub_br)
+
+    let alloc_s = blood_disk_viewer.scanner.format_bytes(app.current_dir.allocated_bytes)
+    let logic_s = blood_disk_viewer.scanner.format_bytes(app.current_dir.logical_bytes)
+    let summary_text = "${app.current_dir.full_path}   |   Alloc: ${alloc_s}   Logical: ${logic_s}   |   Files: ${app.current_dir.file_count}   Dirs: ${app.current_dir.dir_count}   |   Hardlinks deduped: ${app.scan.hardlink_dedup_count}   Reparse skipped: ${app.scan.reparse_skipped_count}"
+    let _ = blood_win_ui_http.Win32.SetBkMode(hdc, blood_win_ui_http.TRANSPARENT_BK)
+    let _ = blood_win_ui_http.Win32.SetTextColor(hdc, pal.text)
+    let _ = blood_win_ui_http.Win32.SelectObject(hdc, app.font_ui)
+    let sum_text_rc = blood_win_ui_http.RECT {
+        left: lay.left_x,
+        top: lay.summary_y,
+        right: lay.client_w - lay.left_x,
+        bottom: lay.summary_y + lay.summary_h,
+    }
+    blood_win_ui_http.draw_text_utf8(
+        hdc,
+        sum_text_rc,
+        summary_text,
+        blood_win_ui_http.DT_LEFT | blood_win_ui_http.DT_VCENTER | blood_win_ui_http.DT_SINGLELINE | blood_win_ui_http.DT_END_ELLIPSIS | blood_win_ui_http.DT_NOPREFIX
+    )
+
+    // 4. Left pane: sorted folder/file tree list
+    let left_rc = blood_win_ui_http.RECT {
+        left: lay.left_x,
+        top: lay.content_y,
+        right: lay.left_x + lay.left_w,
+        bottom: lay.content_y + lay.content_h,
+    }
+    blood_win_ui_http.draw_round_box(hdc, left_rc, pal.surface, pal.border, 6i32)
+
+    // Column widths inside left pane
+    let col_name_w = (lay.left_w * 38i32) / 100i32
+    let col_alloc_w = (lay.left_w * 18i32) / 100i32
+    let col_logic_w = (lay.left_w * 18i32) / 100i32
+    let col_pct_w = (lay.left_w * 13i32) / 100i32
+    let col_files_w = lay.left_w - col_name_w - col_alloc_w - col_logic_w - col_pct_w
+
+    let hdr_rc = blood_win_ui_http.RECT {
+        left: lay.left_x + 1i32,
+        top: lay.content_y + 1i32,
+        right: lay.left_x + lay.left_w - 1i32,
+        bottom: lay.content_y + lay.header_h,
+    }
+    let hdr_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.subpanel)
+    let _ = blood_win_ui_http.Win32.FillRect(hdc, hdr_rc, hdr_br)
+    let _ = blood_win_ui_http.Win32.DeleteObject(hdr_br)
+
+    let _ = blood_win_ui_http.Win32.SelectObject(hdc, app.font_bold)
+    let _ = blood_win_ui_http.Win32.SetTextColor(hdc, pal.muted)
+
+    let hx = lay.left_x + 6i32
+    let hy = lay.content_y + 1i32
+    let hb = lay.content_y + lay.header_h
+    let fl_left = blood_win_ui_http.DT_LEFT | blood_win_ui_http.DT_VCENTER | blood_win_ui_http.DT_SINGLELINE | blood_win_ui_http.DT_END_ELLIPSIS | blood_win_ui_http.DT_NOPREFIX
+    let fl_right = blood_win_ui_http.DT_RIGHT | blood_win_ui_http.DT_VCENTER | blood_win_ui_http.DT_SINGLELINE | blood_win_ui_http.DT_END_ELLIPSIS | blood_win_ui_http.DT_NOPREFIX
+
+    blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: hx, top: hy, right: hx + col_name_w - 8i32, bottom: hb }, "Name", fl_left)
+    hx = lay.left_x + col_name_w
+    blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: hx, top: hy, right: hx + col_alloc_w - 6i32, bottom: hb }, "Allocated", fl_right)
+    hx += col_alloc_w
+    blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: hx, top: hy, right: hx + col_logic_w - 6i32, bottom: hb }, "Logical", fl_right)
+    hx += col_logic_w
+    blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: hx, top: hy, right: hx + col_pct_w - 6i32, bottom: hb }, "% Parent", fl_right)
+    hx += col_pct_w
+    blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: hx, top: hy, right: hx + col_files_w - 6i32, bottom: hb }, "Files", fl_right)
+
+    // Rows
+    let parent_total = if app.use_allocated { app.current_dir.allocated_bytes } else { app.current_dir.logical_bytes }
+    let list_top = lay.content_y + lay.header_h + 2i32
+    let list_bottom = lay.content_y + lay.content_h - 2i32
+    let max_vis = if lay.row_h > 0i32 { (list_bottom - list_top) / lay.row_h } else { 0i32 }
+    let total_rows = app.current_dir.children.len().to_i32()
+
+    let _ = blood_win_ui_http.Win32.SelectObject(hdc, app.font_ui)
+    let r = 0i32
+    while r < max_vis {
+        let idx = app.scroll_row + r
+        if idx >= total_rows { break }
+        let ry = list_top + r * lay.row_h
+        let rbot = ry + lay.row_h
+        let row_rc = blood_win_ui_http.RECT {
+            left: lay.left_x + 2i32,
+            top: ry,
+            right: lay.left_x + lay.left_w - 2i32,
+            bottom: rbot,
+        }
+        if idx == app.selected_idx {
+            let sel_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.accent_bg)
+            let _ = blood_win_ui_http.Win32.FillRect(hdc, row_rc, sel_br)
+            let _ = blood_win_ui_http.Win32.DeleteObject(sel_br)
+        } else if (r % 2i32) == 1i32 {
+            let alt_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.subpanel)
+            let _ = blood_win_ui_http.Win32.FillRect(hdc, row_rc, alt_br)
+            let _ = blood_win_ui_http.Win32.DeleteObject(alt_br)
+        }
+
+        let item = app.current_dir.children[idx.to_u64()].clone()
+        let prefix = if item.is_reparse { "[LINK] " } else if item.is_dir { "[DIR] " } else { "" }
+        let disp_name = "${prefix}${item.name}"
+        let item_sz = if app.use_allocated { item.allocated_bytes } else { item.logical_bytes }
+        let pct_s = format_percent(item_sz, parent_total)
+        let files_s = "${item.file_count}"
+
+        let _ = blood_win_ui_http.Win32.SetTextColor(hdc, if item.is_reparse { pal.muted } else { pal.text })
+        let cx = lay.left_x + 6i32
+        blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: cx, top: ry, right: cx + col_name_w - 8i32, bottom: rbot }, disp_name, fl_left)
+        cx = lay.left_x + col_name_w
+        blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: cx, top: ry, right: cx + col_alloc_w - 6i32, bottom: rbot }, blood_disk_viewer.scanner.format_bytes(item.allocated_bytes), fl_right)
+        cx += col_alloc_w
+        blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: cx, top: ry, right: cx + col_logic_w - 6i32, bottom: rbot }, blood_disk_viewer.scanner.format_bytes(item.logical_bytes), fl_right)
+        cx += col_logic_w
+        blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: cx, top: ry, right: cx + col_pct_w - 6i32, bottom: rbot }, pct_s, fl_right)
+        cx += col_pct_w
+        blood_win_ui_http.draw_text_utf8(hdc, blood_win_ui_http.RECT { left: cx, top: ry, right: cx + col_files_w - 6i32, bottom: rbot }, files_s, fl_right)
+
+        r += 1i32
+    }
+
+    // 5. Right pane: interactive squarified treemap canvas
+    let right_rc = blood_win_ui_http.RECT {
+        left: lay.right_x,
+        top: lay.content_y,
+        right: lay.right_x + lay.right_w,
+        bottom: lay.content_y + lay.content_h,
+    }
+    blood_win_ui_http.draw_round_box(hdc, right_rc, pal.surface, pal.border, 6i32)
+
+    let rn = app.treemap_rects.len()
+    let border_pen = blood_win_ui_http.Win32.CreatePen(blood_win_ui_http.PS_SOLID, 1i32, pal.bg)
+    let hover_pen = blood_win_ui_http.Win32.CreatePen(blood_win_ui_http.PS_SOLID, 2i32, pal.text)
+
+    for i in 0u64..rn {
+        let tr = app.treemap_rects[i].clone()
+        let is_hovered = (i.to_i32() == app.hovered_rect_idx)
+        let is_selected = (tr.index.to_i32() == app.selected_idx)
+        let fill_col = if is_hovered {
+            blood_win_ui_http.bump_color(tr.color, 30i32)
+        } else if is_selected {
+            blood_win_ui_http.bump_color(tr.color, 18i32)
+        } else {
+            tr.color
+        }
+
+        let br = blood_win_ui_http.Win32.CreateSolidBrush(fill_col)
+        let ob = blood_win_ui_http.Win32.SelectObject(hdc, br)
+        let op = blood_win_ui_http.Win32.SelectObject(hdc, if is_hovered || is_selected { hover_pen } else { border_pen })
+        let _ = blood_win_ui_http.Win32.Rectangle(hdc, tr.x, tr.y, tr.x + tr.w, tr.y + tr.h)
+        let _ = blood_win_ui_http.Win32.SelectObject(hdc, ob)
+        let _ = blood_win_ui_http.Win32.SelectObject(hdc, op)
+        let _ = blood_win_ui_http.Win32.DeleteObject(br)
+
+        // Draw label when space permits
+        if tr.w >= 48i32 && tr.h >= 20i32 {
+            let _ = blood_win_ui_http.Win32.SelectObject(hdc, app.font_ui)
+            let _ = blood_win_ui_http.Win32.SetTextColor(hdc, pal.text)
+            let lbl_rc = blood_win_ui_http.RECT {
+                left: tr.x + 4i32,
+                top: tr.y + 3i32,
+                right: tr.x + tr.w - 4i32,
+                bottom: tr.y + tr.h - 3i32,
+            }
+            let lbl = if tr.h >= 38i32 {
+                let sz_s = blood_disk_viewer.scanner.format_bytes(tr.size)
+                "${tr.name}\n${sz_s}"
+            } else {
+                tr.name.clone()
+            }
+            let fmt = if tr.h >= 38i32 {
+                blood_win_ui_http.DT_LEFT | blood_win_ui_http.DT_TOP | blood_win_ui_http.DT_WORDBREAK | blood_win_ui_http.DT_NOPREFIX
+            } else {
+                blood_win_ui_http.DT_LEFT | blood_win_ui_http.DT_VCENTER | blood_win_ui_http.DT_SINGLELINE | blood_win_ui_http.DT_END_ELLIPSIS | blood_win_ui_http.DT_NOPREFIX
+            }
+            blood_win_ui_http.draw_text_utf8(hdc, lbl_rc, lbl, fmt)
+        }
+    }
+
+    let _ = blood_win_ui_http.Win32.DeleteObject(border_pen)
+    let _ = blood_win_ui_http.Win32.DeleteObject(hover_pen)
+
+    // 6. Bottom hover tooltip / status bar
+    let tip_rc = blood_win_ui_http.RECT {
+        left: 0i32,
+        top: lay.tooltip_y,
+        right: lay.client_w,
+        bottom: lay.client_h,
+    }
+    let tip_br = blood_win_ui_http.Win32.CreateSolidBrush(pal.surface)
+    let _ = blood_win_ui_http.Win32.FillRect(hdc, tip_rc, tip_br)
+    let _ = blood_win_ui_http.Win32.DeleteObject(tip_br)
+
+    let tip_text = if app.hovered_rect_idx >= 0i32 && app.hovered_rect_idx.to_u64() < app.treemap_rects.len() {
+        let hr = app.treemap_rects[app.hovered_rect_idx.to_u64()].clone()
+        let ha = blood_disk_viewer.scanner.format_bytes(hr.allocated_bytes)
+        let hl = blood_disk_viewer.scanner.format_bytes(hr.logical_bytes)
+        "Hover: ${hr.rel_path}   |   Allocated: ${ha}   |   Logical: ${hl}"
+    } else if !app.status_note.is_empty() {
+        app.status_note.clone()
+    } else {
+        "Click a row or treemap tile to select; double-click a directory (or click a directory tile) to drill down."
+    }
+
+    let _ = blood_win_ui_http.Win32.SelectObject(hdc, app.font_mono)
+    let _ = blood_win_ui_http.Win32.SetTextColor(hdc, pal.muted)
+    let tip_text_rc = blood_win_ui_http.RECT {
+        left: lay.left_x,
+        top: lay.tooltip_y,
+        right: lay.client_w - lay.left_x,
+        bottom: lay.client_h,
+    }
+    blood_win_ui_http.draw_text_utf8(
+        hdc,
+        tip_text_rc,
+        tip_text,
+        blood_win_ui_http.DT_LEFT | blood_win_ui_http.DT_VCENTER | blood_win_ui_http.DT_SINGLELINE | blood_win_ui_http.DT_END_ELLIPSIS | blood_win_ui_http.DT_NOPREFIX
+    )
+
+    let _ = blood_win_ui_http.Win32.InvalidateRect(app.hwnd, 0u64, 0i32)
+}
+
+priv fn perform_scan(mut app: GuiApp, path: str) needs { blood_disk_viewer.scanner.ScannerWin32, blood_win_sysutils.cpu_prio.CpuPrioWin32, blood_win_ui_http.Win32, std.Unsafe } {
+    let target = if path.is_empty() { "C:\\" } else { path }
+    app.status_note = "Scanning ${target}..."
+    render_frame(mut app)
+
+    let res = blood_disk_viewer.scanner.scan_directory(target)
+    let root_copy = res.root.clone()
+    blood_disk_viewer.scanner.sort_entries_by_size(mut root_copy.children, app.use_allocated)
+
+    app.scan = res
+    app.current_dir = root_copy
+    app.dir_stack = Vec.new<blood_disk_viewer.scanner.DirEntry>()
+    app.selected_idx = if app.current_dir.children.len() > 0u64 { 0i32 } else { -1i32 }
+    app.scroll_row = 0i32
+    app.status_note = "Scanned ${app.scan.root_path} in ${app.scan.elapsed_ms} ms (${app.scan.worker_threads} logical CPUs)"
+
+    set_control_text_utf8(app.hwnd_edit, app.current_dir.full_path)
+    rebuild_treemap(mut app)
+    sync_bridge(app)
+    render_frame(mut app)
+}
+
+priv fn drill_into_child(mut app: GuiApp, idx: u64) needs { blood_win_ui_http.Win32, std.Unsafe } {
+    if idx >= app.current_dir.children.len() { return }
+    let child = app.current_dir.children[idx].clone()
+    if !child.is_dir || child.is_reparse { return }
+    app.dir_stack.push(app.current_dir.clone())
+    blood_disk_viewer.scanner.sort_entries_by_size(mut child.children, app.use_allocated)
+    app.current_dir = child
+    app.selected_idx = if app.current_dir.children.len() > 0u64 { 0i32 } else { -1i32 }
+    app.scroll_row = 0i32
+    set_control_text_utf8(app.hwnd_edit, app.current_dir.full_path)
+    rebuild_treemap(mut app)
+    sync_bridge(app)
+    render_frame(mut app)
+}
+
+priv fn navigate_up(mut app: GuiApp) needs { blood_disk_viewer.scanner.ScannerWin32, blood_win_sysutils.cpu_prio.CpuPrioWin32, blood_win_ui_http.Win32, std.Unsafe } {
+    if app.dir_stack.len() > 0u64 {
+        let last_idx = app.dir_stack.len() - 1u64
+        let prev = app.dir_stack[last_idx].clone()
+        app.dir_stack.truncate(last_idx)
+        blood_disk_viewer.scanner.sort_entries_by_size(mut prev.children, app.use_allocated)
+        app.current_dir = prev
+        app.selected_idx = if app.current_dir.children.len() > 0u64 { 0i32 } else { -1i32 }
+        app.scroll_row = 0i32
+        set_control_text_utf8(app.hwnd_edit, app.current_dir.full_path)
+        rebuild_treemap(mut app)
+        sync_bridge(app)
+        render_frame(mut app)
+    } else {
+        match parent_path_of(app.current_dir.full_path) {
+            .Some(parent) => {
+                perform_scan(mut app, parent)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn toggle_size_mode(mut app: GuiApp) needs { blood_win_ui_http.Win32, std.Unsafe } {
+    app.use_allocated = !app.use_allocated
+    let mode_lbl = if app.use_allocated { "Mode: Allocated" } else { "Mode: Logical" }
+    set_control_text_utf8(app.hwnd_btn_mode, mode_lbl)
+    blood_disk_viewer.scanner.sort_entries_by_size(mut app.current_dir.children, app.use_allocated)
+    rebuild_treemap(mut app)
+    sync_bridge(app)
+    render_frame(mut app)
+}
+
+priv fn delete_selected(mut app: GuiApp) needs {
+    blood_disk_viewer.scanner.ScannerWin32,
+    blood_win_sysutils.cpu_prio.CpuPrioWin32,
+    blood_disk_viewer.safety.SafetyWin32,
+    blood_win_sysutils.recycle_bin.RecycleBinWin,
+    blood_win_ui_http.Win32,
+    std.Unsafe
+} {
+    if app.selected_idx < 0i32 || app.selected_idx.to_u64() >= app.current_dir.children.len() {
+        app.status_note = "Select a file or folder first to move to Recycle Bin."
+        render_frame(mut app)
+        return
+    }
+    let item = app.current_dir.children[app.selected_idx.to_u64()].clone()
+    let alloc_s = blood_disk_viewer.scanner.format_bytes(item.allocated_bytes)
+    let logic_s = blood_disk_viewer.scanner.format_bytes(item.logical_bytes)
+    let v = blood_disk_viewer.safety.validate_delete_path(item.full_path, item.is_reparse)
+    if !v.allowed {
+        app.status_note = "Blocked: ${v.reason}"
+        render_frame(mut app)
+        return
+    }
+    let ok = blood_disk_viewer.safety.confirm_and_recycle(app.hwnd, item.full_path, alloc_s, logic_s, item.is_reparse)
+    if ok {
+        let cur_path = app.current_dir.full_path.clone()
+        perform_scan(mut app, cur_path)
+        app.status_note = "Moved to Recycle Bin: ${item.name}"
+        render_frame(mut app)
+    } else {
+        app.status_note = "Recycle Bin operation cancelled or failed."
+        render_frame(mut app)
+    }
+}
+
+priv fn extract_signed_lo16(v: i64) -> i32 {
+    let raw = (v & 0xFFFFi64).to_i32()
+    if raw >= 32768i32 { raw - 65536i32 } else { raw }
+}
+
+priv fn extract_signed_hi16(v: i64) -> i32 {
+    let raw = ((v >> 16) & 0xFFFFi64).to_i32()
+    if raw >= 32768i32 { raw - 65536i32 } else { raw }
+}
+
+// ---- Public GUI Entry Point ----
+pub fn run_gui(initial_path: str) -> i32 needs {
+    blood_win_ui_http.Win32,
+    blood_win_ui_http.Win32DynCall,
+    blood_disk_viewer.scanner.ScannerWin32,
+    blood_win_sysutils.cpu_prio.CpuPrioWin32,
+    blood_disk_viewer.safety.SafetyWin32,
+    blood_win_sysutils.recycle_bin.RecycleBinWin,
+    DiskViewerWndProcSym,
+    std.Unsafe
+} {
+    // 1. Per-Monitor-V2 DPI awareness
+    blood_win_ui_http.enable_per_monitor_dpi_v2()
+
+    let hinst = blood_win_ui_http.Win32.GetModuleHandleA(0u64)
+    let heap = blood_win_ui_http.Win32.GetProcessHeap()
+
+    // Allocate C-string class name on process heap for WNDCLASSEXA.lpszClassName
+    let cls_name = "BloodDiskViewerMainWnd"
+    let cls_raw = blood_win_ui_http.Win32.HeapAlloc(heap, blood_win_ui_http.HEAP_ZERO_MEMORY, 64u64)
+    if cls_raw == 0u64 { return 1i32 }
+    blood_win_ui_http.write_cstr_fixed(cls_raw, 64u64, cls_name)
+
+    let wnd_proc_fp = DiskViewerWndProcSym.get_wnd_proc().raw()
+    let wc = blood_win_ui_http.WNDCLASSEXA {
+        cbSize: 80u32,
+        style: blood_win_ui_http.CS_HREDRAW | blood_win_ui_http.CS_VREDRAW | blood_win_ui_http.CS_DBLCLKS,
+        lpfnWndProc: wnd_proc_fp,
+        cbClsExtra: 0i32,
+        cbWndExtra: 0i32,
+        hInstance: hinst,
+        hIcon: blood_win_ui_http.Win32.LoadIconA(0u64, blood_win_ui_http.IDI_APPLICATION),
+        hCursor: blood_win_ui_http.Win32.LoadCursorA(0u64, blood_win_ui_http.IDC_ARROW),
+        hbrBackground: 0u64,
+        lpszMenuName: 0u64,
+        lpszClassName: cls_raw,
+        hIconSm: 0u64,
+    }
+    let _ = blood_win_ui_http.Win32.RegisterClassExA(wc)
+
+    let cls_vec = blood_win_ui_http.to_cstr_vec(cls_name)
+    let title_vec = blood_win_ui_http.to_cstr_vec("Blood Disk Viewer")
+    let hwnd = blood_win_ui_http.Win32.CreateWindowExA(
+        0u32,
+        cls_vec.view_of(),
+        title_vec.view_of(),
+        blood_win_ui_http.WS_OVERLAPPEDWINDOW | blood_win_ui_http.WS_CLIPCHILDREN,
+        100i32,
+        80i32,
+        1280i32,
+        780i32,
+        0u64,
+        0u64,
+        hinst,
+        0u64
+    )
+    blood_win_ui_http.keep(cls_vec)
+    blood_win_ui_http.keep(title_vec)
+
+    if hwnd == 0u64 {
+        let _ = blood_win_ui_http.Win32.HeapFree(heap, 0u32, cls_raw)
+        return 1i32
+    }
+
+    // 2. DWM Dark Titlebar
+    blood_win_ui_http.enable_dark_titlebar(hwnd)
+
+    let dpi = blood_win_ui_http.query_window_dpi(hwnd)
+    let pal = blood_win_ui_http.default_dark_palette()
+    let font_ui = blood_win_ui_http.create_ui_font(-blood_win_ui_http.scale_dpi(14i32, dpi), blood_win_ui_http.FW_NORMAL, false)
+    let font_bold = blood_win_ui_http.create_ui_font(-blood_win_ui_http.scale_dpi(14i32, dpi), blood_win_ui_http.FW_SEMIBOLD, false)
+    let font_mono = blood_win_ui_http.create_ui_font(-blood_win_ui_http.scale_dpi(13i32, dpi), blood_win_ui_http.FW_NORMAL, true)
+    let edit_bg_brush = blood_win_ui_http.Win32.CreateSolidBrush(pal.subpanel)
+
+    let bridge_ptr = blood_win_ui_http.Win32.HeapAlloc(heap, blood_win_ui_http.HEAP_ZERO_MEMORY, 64u64)
+    let _ = blood_win_ui_http.Win32.SetWindowLongPtrA(hwnd, blood_win_ui_http.GWLP_USERDATA, bridge_ptr)
+
+    // 3. Top toolbar controls
+    let edit_cls = blood_win_ui_http.utf8_to_utf16_vec("EDIT")
+    let btn_cls = blood_win_ui_http.utf8_to_utf16_vec("BUTTON")
+    let empty_w = blood_win_ui_http.utf8_to_utf16_vec("")
+    let scan_w = blood_win_ui_http.utf8_to_utf16_vec("Scan")
+    let up_w = blood_win_ui_http.utf8_to_utf16_vec("Up")
+    let mode_w = blood_win_ui_http.utf8_to_utf16_vec("Mode: Allocated")
+    let del_w = blood_win_ui_http.utf8_to_utf16_vec("Delete to Recycle Bin")
+
+    let hwnd_edit = blood_win_ui_http.Win32.CreateWindowExW(
+        0u32,
+        edit_cls.view_of(),
+        empty_w.view_of(),
+        blood_win_ui_http.WS_CHILD | blood_win_ui_http.WS_VISIBLE | blood_win_ui_http.WS_BORDER | blood_win_ui_http.ES_AUTOHSCROLL,
+        10i32, 10i32, 400i32, 26i32,
+        hwnd,
+        ID_EDIT_PATH.to_u64(),
+        hinst,
+        0u64
+    )
+    let btn_style = blood_win_ui_http.WS_CHILD | blood_win_ui_http.WS_VISIBLE | blood_win_ui_http.BS_OWNERDRAW
+    let hwnd_btn_scan = blood_win_ui_http.Win32.CreateWindowExW(
+        0u32, btn_cls.view_of(), scan_w.view_of(), btn_style,
+        420i32, 10i32, 68i32, 30i32, hwnd, ID_BTN_SCAN.to_u64(), hinst, 0u64
+    )
+    let hwnd_btn_up = blood_win_ui_http.Win32.CreateWindowExW(
+        0u32, btn_cls.view_of(), up_w.view_of(), btn_style,
+        494i32, 10i32, 54i32, 30i32, hwnd, ID_BTN_UP.to_u64(), hinst, 0u64
+    )
+    let hwnd_btn_mode = blood_win_ui_http.Win32.CreateWindowExW(
+        0u32, btn_cls.view_of(), mode_w.view_of(), btn_style,
+        554i32, 10i32, 142i32, 30i32, hwnd, ID_BTN_MODE.to_u64(), hinst, 0u64
+    )
+    let hwnd_btn_delete = blood_win_ui_http.Win32.CreateWindowExW(
+        0u32, btn_cls.view_of(), del_w.view_of(), btn_style,
+        702i32, 10i32, 156i32, 30i32, hwnd, ID_BTN_DELETE.to_u64(), hinst, 0u64
+    )
+
+    blood_win_ui_http.keep(edit_cls)
+    blood_win_ui_http.keep(btn_cls)
+    blood_win_ui_http.keep(empty_w)
+    blood_win_ui_http.keep(scan_w)
+    blood_win_ui_http.keep(up_w)
+    blood_win_ui_http.keep(mode_w)
+    blood_win_ui_http.keep(del_w)
+
+    let _ = blood_win_ui_http.Win32.SendMessageA(hwnd_edit, blood_win_ui_http.WM_SETFONT, font_ui, 1i64)
+
+    let crc = blood_win_ui_http.RECT { left: 0i32, top: 0i32, right: 1280i32, bottom: 780i32 }
+    let _ = blood_win_ui_http.Win32.GetClientRect(hwnd, mut crc)
+    let layout = compute_layout(crc.right - crc.left, crc.bottom - crc.top, dpi)
+
+    let empty_dir = blood_disk_viewer.scanner.DirEntry {
+        name: "",
+        full_path: initial_path.clone(),
+        is_dir: true,
+        is_reparse: false,
+        logical_bytes: 0u64,
+        allocated_bytes: 0u64,
+        file_count: 0u64,
+        dir_count: 0u64,
+        ext: "",
+        children: Vec.new<blood_disk_viewer.scanner.DirEntry>(),
+    }
+    let empty_scan = blood_disk_viewer.scanner.ScanResult {
+        root_path: initial_path.clone(),
+        root: empty_dir.clone(),
+        total_logical_bytes: 0u64,
+        total_allocated_bytes: 0u64,
+        total_files: 0u64,
+        total_dirs: 0u64,
+        hardlink_dedup_count: 0u64,
+        hardlink_saved_bytes: 0u64,
+        reparse_skipped_count: 0u64,
+        elapsed_ms: 0u64,
+        worker_threads: 1u32,
+    }
+
+    let app = GuiApp {
+        hwnd: hwnd,
+        hwnd_edit: hwnd_edit,
+        hwnd_btn_scan: hwnd_btn_scan,
+        hwnd_btn_up: hwnd_btn_up,
+        hwnd_btn_mode: hwnd_btn_mode,
+        hwnd_btn_delete: hwnd_btn_delete,
+        bridge_ptr: bridge_ptr,
+        mem_dc: 0u64,
+        mem_bmp: 0u64,
+        mem_old_bmp: 0u64,
+        mem_w: 0i32,
+        mem_h: 0i32,
+        font_ui: font_ui,
+        font_bold: font_bold,
+        font_mono: font_mono,
+        edit_bg_brush: edit_bg_brush,
+        dpi: dpi,
+        palette: pal,
+        use_allocated: true,
+        scan: empty_scan,
+        current_dir: empty_dir,
+        dir_stack: Vec.new<blood_disk_viewer.scanner.DirEntry>(),
+        treemap_rects: Vec.new<blood_disk_viewer.treemap.TreemapRect>(),
+        selected_idx: -1i32,
+        hovered_rect_idx: -1i32,
+        scroll_row: 0i32,
+        status_note: "",
+        layout: layout,
+    }
+
+    sync_bridge(app)
+    reposition_controls(mut app)
+    let _ = blood_win_ui_http.Win32.ShowWindow(hwnd, blood_win_ui_http.SW_SHOWNORMAL)
+    let _ = blood_win_ui_http.Win32.UpdateWindow(hwnd)
+
+    perform_scan(mut app, initial_path)
+
+    // 4. Win32 Message Loop
+    let msg = blood_win_ui_http.MSG {
+        hwnd: 0u64,
+        message: 0u32,
+        wParam: 0u64,
+        lParam: 0i64,
+        time: 0u32,
+        pt: blood_win_ui_http.POINT { x: 0i32, y: 0i32 },
+    }
+
+    while blood_win_ui_http.Win32.GetMessageA(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        let m = msg.message
+        if m == WM_APP_CMD {
+            let cmd = msg.wParam.to_u32()
+            if cmd == ID_BTN_SCAN {
+                let p = get_control_text_utf8(app.hwnd_edit)
+                perform_scan(mut app, p)
+            } else if cmd == ID_BTN_UP {
+                navigate_up(mut app)
+            } else if cmd == ID_BTN_MODE {
+                toggle_size_mode(mut app)
+            } else if cmd == ID_BTN_DELETE {
+                delete_selected(mut app)
+            }
+            continue
+        }
+
+        if m == WM_APP_RESIZE {
+            if msg.wParam != 0u64 {
+                app.dpi = msg.wParam.to_u32()
+            }
+            let rc = blood_win_ui_http.RECT { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+            let _ = blood_win_ui_http.Win32.GetClientRect(hwnd, mut rc)
+            app.layout = compute_layout(rc.right - rc.left, rc.bottom - rc.top, app.dpi)
+            reposition_controls(mut app)
+            rebuild_treemap(mut app)
+            render_frame(mut app)
+            continue
+        }
+
+        if m == blood_win_ui_http.WM_MOUSEMOVE && msg.hwnd == hwnd {
+            let mx = extract_signed_lo16(msg.lParam)
+            let my = extract_signed_hi16(msg.lParam)
+            let hit = blood_disk_viewer.treemap.hit_test_treemap(app.treemap_rects.view_of(), mx, my)
+            let new_hover = match hit {
+                .Some(i) => i.to_i32(),
+                .None => -1i32,
+            }
+            if new_hover != app.hovered_rect_idx {
+                app.hovered_rect_idx = new_hover
+                render_frame(mut app)
+            }
+        } else if m == blood_win_ui_http.WM_LBUTTONDOWN && msg.hwnd == hwnd {
+            let mx = extract_signed_lo16(msg.lParam)
+            let my = extract_signed_hi16(msg.lParam)
+            let lay = app.layout
+            if mx >= lay.left_x && mx < (lay.left_x + lay.left_w) && my >= (lay.content_y + lay.header_h) && my < (lay.content_y + lay.content_h) {
+                let rel_y = my - (lay.content_y + lay.header_h + 2i32)
+                if rel_y >= 0i32 && lay.row_h > 0i32 {
+                    let row = app.scroll_row + (rel_y / lay.row_h)
+                    if row >= 0i32 && row.to_u64() < app.current_dir.children.len() {
+                        app.selected_idx = row
+                        sync_bridge(app)
+                        render_frame(mut app)
+                    }
+                }
+            } else {
+                match blood_disk_viewer.treemap.hit_test_treemap(app.treemap_rects.view_of(), mx, my) {
+                    .Some(ri) => {
+                        let tr = app.treemap_rects[ri].clone()
+                        if tr.is_dir {
+                            drill_into_child(mut app, tr.index)
+                        } else {
+                            app.selected_idx = tr.index.to_i32()
+                            sync_bridge(app)
+                            render_frame(mut app)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else if m == blood_win_ui_http.WM_LBUTTONDBLCLK && msg.hwnd == hwnd {
+            let mx = extract_signed_lo16(msg.lParam)
+            let my = extract_signed_hi16(msg.lParam)
+            let lay = app.layout
+            if mx >= lay.left_x && mx < (lay.left_x + lay.left_w) && my >= (lay.content_y + lay.header_h) && my < (lay.content_y + lay.content_h) {
+                let rel_y = my - (lay.content_y + lay.header_h + 2i32)
+                if rel_y >= 0i32 && lay.row_h > 0i32 {
+                    let row = app.scroll_row + (rel_y / lay.row_h)
+                    if row >= 0i32 && row.to_u64() < app.current_dir.children.len() {
+                        drill_into_child(mut app, row.to_u64())
+                    }
+                }
+            }
+        } else if m == blood_win_ui_http.WM_MOUSEWHEEL {
+            let delta = extract_signed_hi16(msg.wParam.to_i64())
+            let step = if delta > 0i32 { -3i32 } else { 3i32 }
+            let total = app.current_dir.children.len().to_i32()
+            let next_scroll = app.scroll_row + step
+            if next_scroll < 0i32 { next_scroll = 0i32 }
+            if total > 1i32 && next_scroll >= total { next_scroll = total - 1i32 }
+            if next_scroll != app.scroll_row {
+                app.scroll_row = next_scroll
+                render_frame(mut app)
+            }
+        } else if m == blood_win_ui_http.WM_KEYDOWN {
+            if msg.wParam == VK_RETURN && msg.hwnd == hwnd_edit {
+                let p = get_control_text_utf8(app.hwnd_edit)
+                perform_scan(mut app, p)
+                continue
+            } else if msg.wParam == VK_BACK && msg.hwnd == hwnd {
+                navigate_up(mut app)
+                continue
+            }
+        }
+
+        let _ = blood_win_ui_http.Win32.TranslateMessage(msg)
+        let _ = blood_win_ui_http.Win32.DispatchMessageA(msg)
+    }
+
+    // 5. Cleanup GDI & Heap resources
+    if app.mem_dc != 0u64 {
+        if app.mem_old_bmp != 0u64 { let _ = blood_win_ui_http.Win32.SelectObject(app.mem_dc, app.mem_old_bmp) }
+        if app.mem_bmp != 0u64 { let _ = blood_win_ui_http.Win32.DeleteObject(app.mem_bmp) }
+        let _ = blood_win_ui_http.Win32.DeleteDC(app.mem_dc)
+    }
+    if app.font_ui != 0u64 { let _ = blood_win_ui_http.Win32.DeleteObject(app.font_ui) }
+    if app.font_bold != 0u64 { let _ = blood_win_ui_http.Win32.DeleteObject(app.font_bold) }
+    if app.font_mono != 0u64 { let _ = blood_win_ui_http.Win32.DeleteObject(app.font_mono) }
+    if app.edit_bg_brush != 0u64 { let _ = blood_win_ui_http.Win32.DeleteObject(app.edit_bg_brush) }
+    if bridge_ptr != 0u64 { let _ = blood_win_ui_http.Win32.HeapFree(heap, 0u32, bridge_ptr) }
+    let _ = blood_win_ui_http.Win32.HeapFree(heap, 0u32, cls_raw)
+
+    0i32
+}

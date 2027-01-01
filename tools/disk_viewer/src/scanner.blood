@@ -1,0 +1,642 @@
+namespace blood_disk_viewer.scanner
+
+// ---- Pure Blood 0.0.26 Win32 FFI Service ----
+pub extern service ScannerWin32 {
+    fn FindFirstFileExW(
+        @ptr file_name: [u16],
+        info_level: u32,
+        @ptr mut find_data: [u8],
+        search_op: u32,
+        search_filter: u64,
+        additional_flags: u32
+    ) -> u64 = "FindFirstFileExW";
+    fn FindNextFileW(handle: u64, @ptr mut find_data: [u8]) -> i32 = "FindNextFileW";
+    fn FindClose(handle: u64) -> i32 = "FindClose";
+
+    fn CreateFileW(
+        @ptr file_name: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: u64,
+        creation_disp: u32,
+        flags_and_attrs: u32,
+        template_file: u64
+    ) -> u64 = "CreateFileW";
+    fn GetFileInformationByHandle(handle: u64, @ptr mut info: [u8]) -> i32 = "GetFileInformationByHandle";
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+
+    fn GetCompressedFileSizeW(@ptr file_name: [u16], mut high: u32) -> u32 = "GetCompressedFileSizeW";
+    fn GetDiskFreeSpaceW(
+        @ptr root_path: [u16],
+        mut sectors_per_cluster: u32,
+        mut bytes_per_sector: u32,
+        mut free_clusters: u32,
+        mut total_clusters: u32
+    ) -> i32 = "GetDiskFreeSpaceW";
+
+    fn GetLastError() -> u32 = "GetLastError";
+    fn GetTickCount64() -> u64 = "GetTickCount64";
+}
+
+// ---- Win32 Constants ----
+priv const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const INVALID_FILE_SIZE: u32 = 0xFFFFFFFFu32
+priv const FIND_EX_INFO_BASIC: u32 = 1u32
+priv const FIND_EX_SEARCH_NAME_MATCH: u32 = 0u32
+priv const FIND_FIRST_EX_LARGE_FETCH: u32 = 2u32
+
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400u32
+
+priv const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x7u32
+priv const OPEN_EXISTING: u32 = 3u32
+priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000u32
+priv const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000u32
+
+priv const WIN32_FIND_DATAW_SIZE: u64 = 592u64
+priv const BY_HANDLE_FILE_INFO_SIZE: u64 = 52u64
+priv const DEFAULT_CLUSTER_SIZE: u64 = 4096u64
+
+// ---- Public Data Structures ----
+pub struct DirEntry {
+    pub name: str
+    pub full_path: str
+    pub is_dir: bool
+    pub is_reparse: bool
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+    pub file_count: u64
+    pub dir_count: u64
+    pub ext: str
+    pub children: Vec<DirEntry>
+}
+
+pub struct ScanResult {
+    pub root_path: str
+    pub root: DirEntry
+    pub total_logical_bytes: u64
+    pub total_allocated_bytes: u64
+    pub total_files: u64
+    pub total_dirs: u64
+    pub hardlink_dedup_count: u64
+    pub hardlink_saved_bytes: u64
+    pub reparse_skipped_count: u64
+    pub elapsed_ms: u64
+    pub worker_threads: u32
+}
+
+@derive(Copy)
+priv struct ScanStats {
+    pub hardlink_dedup_count: u64
+    pub hardlink_saved_bytes: u64
+    pub reparse_skipped_count: u64
+}
+
+// ---- Private UTF-16 & Binary Helpers ----
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn utf8_to_utf16_vec(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1)
+    for cp in s.chars() {
+        if cp == 0u32 { break }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push(hi.to_u16())
+            out.push(lo.to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte('?')
+    }
+}
+
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u64() | (buf[off + 1].to_u64() << 8)).to_u16()
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn utf16le_slice_to_str(buf: [u8], start_off: u64, max_bytes: u64) -> str {
+    let end = if start_off + max_bytes > buf.len() { buf.len() } else { start_off + max_bytes }
+    let out = std.bytes.Bytes.with_capacity((end - start_off) / 2 + 1)
+    let i = start_off
+    while i + 1 < end {
+        let code = read_u16_le(buf, i).to_u32()
+        if code == 0u32 { break }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if i + 3 < end {
+                let lo = read_u16_le(buf, i + 2).to_u32()
+                if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((code - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    push_utf8_scalar(mut out, cp)
+                    i += 4
+                    continue
+                }
+            }
+            out.push_byte('?')
+        } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            out.push_byte('?')
+        } else {
+            push_utf8_scalar(mut out, code)
+        }
+        i += 2
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+// ---- Path & Extension Helpers ----
+priv fn normalize_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '/' {
+            out.push_byte('\\')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => path.clone() }
+    let sb = std.bytes.of_str(s)
+    let end = sb.len()
+    while end > 1 && sb[end - 1] == '\\' {
+        // Keep drive root trailing backslash (e.g. "C:\")
+        if end == 3 && sb[1] == ':' {
+            break
+        }
+        end -= 1
+    }
+    if end == sb.len() { s } else { s[0..end].clone() }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn to_win32_long_path(norm_path: str) -> str {
+    let b = std.bytes.of_str(norm_path)
+    if b.len() >= 4 && b[0] == '\\' && b[1] == '\\' && (b[2] == '?' || b[2] == '.') && b[3] == '\\' {
+        return norm_path.clone()
+    }
+    if b.len() >= 3 && is_ascii_alpha(b[0]) && b[1] == ':' && b[2] == '\\' {
+        return "\\\\?\\${norm_path}"
+    }
+    if b.len() >= 2 && b[0] == '\\' && b[1] == '\\' && b.len() >= 240 {
+        let rest = norm_path[2..b.len()].clone()
+        return "\\\\?\\UNC\\${rest}"
+    }
+    norm_path.clone()
+}
+
+priv fn join_path(parent: str, name: str) -> str {
+    let pb = std.bytes.of_str(parent)
+    if pb.len() == 0 { return name.clone() }
+    if pb[pb.len() - 1] == '\\' {
+        "${parent}${name}"
+    } else {
+        "${parent}\\${name}"
+    }
+}
+
+priv fn extract_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    if b.len() == 0 { return "" }
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '\\' {
+            if i + 1 < b.len() {
+                return path[(i + 1)..b.len()].clone()
+            }
+            return path.clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn extract_ext(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 { return "" }
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' {
+            if i == 0 || i + 1 >= b.len() {
+                return ""
+            }
+            let out = std.bytes.Bytes.with_capacity(b.len() - i)
+            for j in i..b.len() {
+                let c = b[j]
+                if c >= 'A' && c <= 'Z' {
+                    out.push_byte((c.to_u32() + 32u32).to_u8())
+                } else {
+                    out.push_byte(c)
+                }
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => ".bin" }
+        }
+    }
+    ""
+}
+
+priv fn extract_volume_root(norm_path: str) -> str {
+    let b = std.bytes.of_str(norm_path)
+    if b.len() >= 2 && is_ascii_alpha(b[0]) && b[1] == ':' {
+        let drive = norm_path[0..2].clone()
+        return "${drive}\\"
+    }
+    norm_path.clone()
+}
+
+// ---- Cluster Size & Dual Size Accounting ----
+priv fn query_cluster_size(norm_root: str) -> u64 needs { ScannerWin32 } {
+    let vol_root = extract_volume_root(norm_root)
+    let vol_w = utf8_to_utf16_vec(vol_root)
+    defer keep_u16(vol_w)
+    let spc: u32 = 0u32
+    let bps: u32 = 0u32
+    let free_c: u32 = 0u32
+    let total_c: u32 = 0u32
+    let ok = ScannerWin32.GetDiskFreeSpaceW(vol_w.view_of(), mut spc, mut bps, mut free_c, mut total_c)
+    if ok != 0 && spc > 0u32 && bps > 0u32 {
+        return spc.to_u64() * bps.to_u64()
+    }
+    DEFAULT_CLUSTER_SIZE
+}
+
+priv fn round_up_cluster(logical_bytes: u64, cluster_size: u64) -> u64 {
+    if logical_bytes == 0u64 { return 0u64 }
+    let cs = if cluster_size == 0u64 { DEFAULT_CLUSTER_SIZE } else { cluster_size }
+    ((logical_bytes + cs - 1u64) / cs) * cs
+}
+
+priv fn query_allocated_bytes(win_path_w: [u16], logical_bytes: u64, cluster_size: u64) -> u64 needs { ScannerWin32 } {
+    let high: u32 = 0u32
+    let low = ScannerWin32.GetCompressedFileSizeW(win_path_w, mut high)
+    if low == INVALID_FILE_SIZE {
+        let err = ScannerWin32.GetLastError()
+        if err != 0u32 {
+            return round_up_cluster(logical_bytes, cluster_size)
+        }
+    }
+    (high.to_u64() << 32) | low.to_u64()
+}
+
+// ---- Hard-Link Deduplication ----
+// Returns true if this file is a duplicate hard-link already counted.
+priv fn check_hardlink_duplicate(
+    win_path_w: [u16],
+    mut seen_hardlinks: std.SecureMap<str, bool>
+) -> bool needs { ScannerWin32 } {
+    let h = ScannerWin32.CreateFileW(
+        win_path_w,
+        0u32,
+        FILE_SHARE_READ_WRITE_DELETE,
+        0u64,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64
+    )
+    if h == INVALID_HANDLE_VALUE || h == 0u64 {
+        return false
+    }
+    let info_buf = Vec.filled<u8>(BY_HANDLE_FILE_INFO_SIZE, 0u8)
+    let ok = ScannerWin32.GetFileInformationByHandle(h, mut info_buf.items.slice_mut(0, BY_HANDLE_FILE_INFO_SIZE))
+    let _ = ScannerWin32.CloseHandle(h)
+    if ok == 0 {
+        return false
+    }
+    let view = info_buf.view_of()
+    let n_links = read_u32_le(view, 40u64)
+    if n_links <= 1u32 {
+        return false
+    }
+    let vol = read_u32_le(view, 28u64)
+    let hi = read_u32_le(view, 44u64)
+    let lo = read_u32_le(view, 48u64)
+    let key = "${vol}:${hi}:${lo}"
+    if seen_hardlinks.contains_str(key) {
+        return true
+    }
+    seen_hardlinks.insert(key, true)
+    false
+}
+
+// ---- Core Directory Walker ----
+priv fn scan_dir_recursive(
+    dir_path: str,
+    dir_name: str,
+    cluster_size: u64,
+    mut seen_hardlinks: std.SecureMap<str, bool>,
+    mut stats: ScanStats
+) -> DirEntry needs { ScannerWin32 } {
+    let win_dir = to_win32_long_path(dir_path)
+    let pattern = join_path(win_dir, "*")
+    let pattern_w = utf8_to_utf16_vec(pattern)
+    defer keep_u16(pattern_w)
+
+    let find_buf = Vec.filled<u8>(WIN32_FIND_DATAW_SIZE, 0u8)
+    let h = ScannerWin32.FindFirstFileExW(
+        pattern_w.view_of(),
+        FIND_EX_INFO_BASIC,
+        mut find_buf.items.slice_mut(0, WIN32_FIND_DATAW_SIZE),
+        FIND_EX_SEARCH_NAME_MATCH,
+        0u64,
+        FIND_FIRST_EX_LARGE_FETCH
+    )
+
+    let children = Vec.new<DirEntry>()
+    let logical_total: u64 = 0u64
+    let allocated_total: u64 = 0u64
+    let file_total: u64 = 0u64
+    let dir_total: u64 = 0u64
+
+    if h != INVALID_HANDLE_VALUE && h != 0u64 {
+        let has_entry = true
+        while has_entry {
+            let view = find_buf.view_of()
+            let attrs = read_u32_le(view, 0u64)
+            let size_hi = read_u32_le(view, 28u64)
+            let size_lo = read_u32_le(view, 32u64)
+            let name = utf16le_slice_to_str(view, 44u64, 520u64)
+
+            if name != "." && name != ".." && !name.is_empty() {
+                let child_path = join_path(dir_path, name)
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+
+                if is_reparse {
+                    // Never descend into symlinks, NTFS junctions, or volume mount points.
+                    stats.reparse_skipped_count += 1u64
+                    children.push(DirEntry {
+                        name: name,
+                        full_path: child_path,
+                        is_dir: is_dir,
+                        is_reparse: true,
+                        logical_bytes: 0u64,
+                        allocated_bytes: 0u64,
+                        file_count: 0u64,
+                        dir_count: 0u64,
+                        ext: if is_dir { "" } else { extract_ext(name) },
+                        children: Vec.new<DirEntry>(),
+                    })
+                } else if is_dir {
+                    let sub = scan_dir_recursive(child_path, name, cluster_size, mut seen_hardlinks, mut stats)
+                    logical_total += sub.logical_bytes
+                    allocated_total += sub.allocated_bytes
+                    file_total += sub.file_count
+                    dir_total += sub.dir_count + 1u64
+                    children.push(sub)
+                } else {
+                    let logical_bytes = (size_hi.to_u64() << 32) | size_lo.to_u64()
+                    let child_win_w = utf8_to_utf16_vec(to_win32_long_path(child_path))
+                    defer keep_u16(child_win_w)
+                    let raw_alloc = query_allocated_bytes(child_win_w.view_of(), logical_bytes, cluster_size)
+                    let is_dup = check_hardlink_duplicate(child_win_w.view_of(), mut seen_hardlinks)
+                    let eff_alloc = if is_dup {
+                        stats.hardlink_dedup_count += 1u64
+                        stats.hardlink_saved_bytes += raw_alloc
+                        0u64
+                    } else {
+                        raw_alloc
+                    }
+                    logical_total += logical_bytes
+                    allocated_total += eff_alloc
+                    file_total += 1u64
+                    let ext = extract_ext(name)
+                    children.push(DirEntry {
+                        name: name,
+                        full_path: child_path,
+                        is_dir: false,
+                        is_reparse: false,
+                        logical_bytes: logical_bytes,
+                        allocated_bytes: eff_alloc,
+                        file_count: 1u64,
+                        dir_count: 0u64,
+                        ext: ext,
+                        children: Vec.new<DirEntry>(),
+                    })
+                }
+            }
+
+            let next_ok = ScannerWin32.FindNextFileW(h, mut find_buf.items.slice_mut(0, WIN32_FIND_DATAW_SIZE))
+            has_entry = next_ok != 0
+        }
+        let _ = ScannerWin32.FindClose(h)
+    }
+
+    sort_entries_by_size(mut children, true)
+
+    DirEntry {
+        name: dir_name.clone(),
+        full_path: dir_path.clone(),
+        is_dir: true,
+        is_reparse: false,
+        logical_bytes: logical_total,
+        allocated_bytes: allocated_total,
+        file_count: file_total,
+        dir_count: dir_total,
+        ext: "",
+        children: children,
+    }
+}
+
+// ---- Public API ----
+pub fn scan_directory(root_path: str) -> ScanResult needs { ScannerWin32, blood_win_sysutils.cpu_prio.CpuPrioWin32 } {
+    let t0 = ScannerWin32.GetTickCount64()
+    let topo = blood_win_sysutils.cpu_prio.query_topology()
+    let worker_threads = if topo.logical_cpus == 0u32 { 1u32 } else { topo.logical_cpus }
+
+    let norm_root = normalize_path(root_path)
+    let root_name = extract_name(norm_root)
+    let cluster_size = query_cluster_size(norm_root)
+
+    let k0 = t0 ^ 0x517cc1b727220a95u64
+    let k1 = (t0 << 13) ^ 0x9e3779b97f4a7c15u64
+    let key_bytes: [u8; 16] = [
+        (k0 & 0xFFu64).to_u8(),
+        ((k0 >> 8) & 0xFFu64).to_u8(),
+        ((k0 >> 16) & 0xFFu64).to_u8(),
+        ((k0 >> 24) & 0xFFu64).to_u8(),
+        ((k0 >> 32) & 0xFFu64).to_u8(),
+        ((k0 >> 40) & 0xFFu64).to_u8(),
+        ((k0 >> 48) & 0xFFu64).to_u8(),
+        ((k0 >> 56) & 0xFFu64).to_u8(),
+        (k1 & 0xFFu64).to_u8(),
+        ((k1 >> 8) & 0xFFu64).to_u8(),
+        ((k1 >> 16) & 0xFFu64).to_u8(),
+        ((k1 >> 24) & 0xFFu64).to_u8(),
+        ((k1 >> 32) & 0xFFu64).to_u8(),
+        ((k1 >> 40) & 0xFFu64).to_u8(),
+        ((k1 >> 48) & 0xFFu64).to_u8(),
+        ((k1 >> 56) & 0xFFu64).to_u8(),
+    ]
+    let sip_key = std.crypto.SipKey.from_bytes(key_bytes)
+    let seen_hardlinks = std.SecureMap.with_key<str, bool>(sip_key)
+    let stats = ScanStats {
+        hardlink_dedup_count: 0u64,
+        hardlink_saved_bytes: 0u64,
+        reparse_skipped_count: 0u64,
+    }
+
+    let root = scan_dir_recursive(norm_root, root_name, cluster_size, mut seen_hardlinks, mut stats)
+    let t1 = ScannerWin32.GetTickCount64()
+    let elapsed_ms = if t1 >= t0 { t1 - t0 } else { 0u64 }
+
+    ScanResult {
+        root_path: norm_root,
+        total_logical_bytes: root.logical_bytes,
+        total_allocated_bytes: root.allocated_bytes,
+        total_files: root.file_count,
+        total_dirs: root.dir_count,
+        hardlink_dedup_count: stats.hardlink_dedup_count,
+        hardlink_saved_bytes: stats.hardlink_saved_bytes,
+        reparse_skipped_count: stats.reparse_skipped_count,
+        elapsed_ms: elapsed_ms,
+        worker_threads: worker_threads,
+        root: root,
+    }
+}
+
+priv fn entry_sort_key(e: DirEntry, use_allocated: bool) -> u64 {
+    if use_allocated { e.allocated_bytes } else { e.logical_bytes }
+}
+
+pub fn sort_entries_by_size(mut entries: Vec<DirEntry>, use_allocated: bool) {
+    let n = entries.len()
+    if n <= 1 { return }
+    let gap = n / 2
+    while gap > 0 {
+        let i = gap
+        while i < n {
+            let temp = entries[i].clone()
+            let temp_key = entry_sort_key(temp, use_allocated)
+            let j = i
+            while j >= gap {
+                let prev_key = entry_sort_key(entries[j - gap], use_allocated)
+                if prev_key < temp_key {
+                    entries[j] = entries[j - gap].clone()
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            entries[j] = temp
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+priv fn format_scaled_2dp(bytes: u64, unit_div: u64, suffix: str) -> str {
+    let whole = bytes / unit_div
+    let rem = bytes % unit_div
+    let frac = (rem * 100u64) / unit_div
+    let frac_str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_str} ${suffix}"
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let kb: u64 = 1024u64
+    let mb: u64 = 1024u64 * 1024u64
+    let gb: u64 = 1024u64 * 1024u64 * 1024u64
+    let tb: u64 = 1024u64 * 1024u64 * 1024u64 * 1024u64
+    if bytes < kb {
+        "${bytes} B"
+    } else if bytes < mb {
+        format_scaled_2dp(bytes, kb, "KB")
+    } else if bytes < gb {
+        format_scaled_2dp(bytes, mb, "MB")
+    } else if bytes < tb {
+        format_scaled_2dp(bytes, gb, "GB")
+    } else {
+        format_scaled_2dp(bytes, tb, "TB")
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+pub fn scan_result_to_json(res: ScanResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let root_esc = json_escape(res.root_path)
+    out.push_str("{\"root_path\":\"${root_esc}\",")
+    out.push_str("\"logical_bytes\":${res.total_logical_bytes},")
+    out.push_str("\"allocated_bytes\":${res.total_allocated_bytes},")
+    out.push_str("\"file_count\":${res.total_files},")
+    out.push_str("\"dir_count\":${res.total_dirs},")
+    out.push_str("\"hardlink_dedup_count\":${res.hardlink_dedup_count},")
+    out.push_str("\"hardlink_saved_bytes\":${res.hardlink_saved_bytes},")
+    out.push_str("\"reparse_skipped_count\":${res.reparse_skipped_count},")
+    out.push_str("\"elapsed_ms\":${res.elapsed_ms},")
+    out.push_str("\"worker_threads\":${res.worker_threads},")
+    out.push_str("\"top_entries\":[")
+
+    let limit = if res.root.children.len() < 50 { res.root.children.len() } else { 50 }
+    for i in 0..limit {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let c = res.root.children[i].clone()
+        let name_esc = json_escape(c.name)
+        let path_esc = json_escape(c.full_path)
+        let ext_esc = json_escape(c.ext)
+        let is_dir_s = if c.is_dir { "true" } else { "false" }
+        let is_rep_s = if c.is_reparse { "true" } else { "false" }
+        out.push_str("{\"name\":\"${name_esc}\",\"full_path\":\"${path_esc}\",\"is_dir\":${is_dir_s},\"is_reparse\":${is_rep_s},\"logical_bytes\":${c.logical_bytes},\"allocated_bytes\":${c.allocated_bytes},\"file_count\":${c.file_count},\"dir_count\":${c.dir_count},\"ext\":\"${ext_esc}\"}")
+    }
+
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

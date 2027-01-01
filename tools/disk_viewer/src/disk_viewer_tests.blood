@@ -1,0 +1,540 @@
+namespace blood_disk_viewer.tests
+
+// ---- Pure Blood 0.0.26 Win32 FFI for Temp Test Fixtures ----
+priv extern service TestFixtureWin32 {
+    fn GetTempPathW(buf_len: u32, @ptr mut buf: [u16]) -> u32 = "GetTempPathW";
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn GetTickCount64() -> u64 = "GetTickCount64";
+    fn CreateDirectoryW(@ptr path: [u16], sec_attrs: u64) -> i32 = "CreateDirectoryW";
+    fn RemoveDirectoryW(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn DeleteFileW(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn CreateFileW(
+        @ptr file_name: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: u64,
+        creation_disp: u32,
+        flags_and_attrs: u32,
+        template_file: u64
+    ) -> u64 = "CreateFileW";
+    fn WriteFile(
+        handle: u64,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut written: u32,
+        overlapped: u64
+    ) -> i32 = "WriteFile";
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle";
+    fn CreateHardLinkW(
+        @ptr new_file: [u16],
+        @ptr existing_file: [u16],
+        sec_attrs: u64
+    ) -> i32 = "CreateHardLinkW";
+    fn DeviceIoControl(
+        h_device: u64,
+        io_control_code: u32,
+        @ptr in_buf: [u8],
+        in_buf_size: u32,
+        out_buf: u64,
+        out_buf_size: u32,
+        mut bytes_returned: u32,
+        overlapped: u64
+    ) -> i32 = "DeviceIoControl";
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+}
+
+priv const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400u32
+priv const GENERIC_WRITE: u32 = 0x40000000u32
+priv const CREATE_ALWAYS: u32 = 2u32
+priv const OPEN_EXISTING: u32 = 3u32
+priv const FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000u32
+priv const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000u32
+priv const FSCTL_SET_REPARSE_POINT: u32 = 0x000900A4u32
+priv const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003u32
+
+// ---- Private Helpers ----
+priv fn keep_u16(v: Vec<u16>) {
+    let _ = v.len()
+}
+
+priv fn utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1u64)
+    for cp in s.chars() {
+        if cp == 0u32 { break }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push(hi.to_u16())
+            out.push(lo.to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn utf16_vec_to_str(buf: [u16], count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count + 1u64)
+    let i: u64 = 0u64
+    while i < count {
+        let c = buf[i].to_u32()
+        if c == 0u32 { break }
+        if c >= 0xD800u32 && c <= 0xDBFFu32 && i + 1u64 < count {
+            let lo = buf[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let cp = 0x10000u32 + ((c - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                push_utf8_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        push_utf8_scalar(mut out, c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+priv fn get_temp_dir() -> str needs { TestFixtureWin32 } {
+    let buf = Vec.filled<u16>(520u64, 0u16)
+    let n = TestFixtureWin32.GetTempPathW(520u32, mut buf.items.slice_mut(0u64, 520u64))
+    assert n > 0u32
+    let s = utf16_vec_to_str(buf.view_of(), n.to_u64())
+    let raw = std.bytes.of_str(s)
+    if raw.len() > 1u64 && raw[raw.len() - 1u64] == '\\' {
+        s[0..(raw.len() - 1u64)].clone()
+    } else {
+        s
+    }
+}
+
+priv fn make_unique_fixture_dir(tag: str) -> str needs { TestFixtureWin32 } {
+    let tmp = get_temp_dir()
+    let pid = TestFixtureWin32.GetCurrentProcessId()
+    let tick = TestFixtureWin32.GetTickCount64()
+    let dir = "${tmp}\\blood_dv_test_${tag}_${pid}_${tick}"
+    let dir_w = utf8_to_utf16_nul(dir)
+    defer keep_u16(dir_w)
+    let ok = TestFixtureWin32.CreateDirectoryW(dir_w.view_of(), 0u64)
+    assert ok != 0i32
+    dir
+}
+
+priv fn create_dir(path: str) -> bool needs { TestFixtureWin32 } {
+    let w = utf8_to_utf16_nul(path)
+    defer keep_u16(w)
+    TestFixtureWin32.CreateDirectoryW(w.view_of(), 0u64) != 0i32
+}
+
+priv fn remove_dir(path: str) needs { TestFixtureWin32 } {
+    let w = utf8_to_utf16_nul(path)
+    defer keep_u16(w)
+    let _ = TestFixtureWin32.RemoveDirectoryW(w.view_of())
+}
+
+priv fn delete_file(path: str) needs { TestFixtureWin32 } {
+    let w = utf8_to_utf16_nul(path)
+    defer keep_u16(w)
+    let _ = TestFixtureWin32.DeleteFileW(w.view_of())
+}
+
+priv fn write_bytes_file(path: str, byte_count: u64, fill: u8) -> bool needs { TestFixtureWin32 } {
+    let w = utf8_to_utf16_nul(path)
+    defer keep_u16(w)
+    let h = TestFixtureWin32.CreateFileW(
+        w.view_of(),
+        GENERIC_WRITE,
+        0u32,
+        0u64,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0u64
+    )
+    if h == INVALID_HANDLE_VALUE || h == 0u64 {
+        return false
+    }
+    let payload = Vec.filled<u8>(byte_count, fill)
+    let written: u32 = 0u32
+    let ok = TestFixtureWin32.WriteFile(h, payload.view_of(), byte_count.to_u32(), mut written, 0u64)
+    let _ = TestFixtureWin32.CloseHandle(h)
+    ok != 0i32 && written == byte_count.to_u32()
+}
+
+priv fn push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8) & 0xFFu32).to_u8())
+    buf.push(((v >> 16) & 0xFFu32).to_u8())
+    buf.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+// Creates a real NTFS directory junction (IO_REPARSE_TAG_MOUNT_POINT) without admin privileges.
+priv fn create_ntfs_junction(junction_path: str, target_path: str) -> bool needs { TestFixtureWin32 } {
+    if !create_dir(junction_path) {
+        return false
+    }
+    let junc_w = utf8_to_utf16_nul(junction_path)
+    defer keep_u16(junc_w)
+    let h = TestFixtureWin32.CreateFileW(
+        junc_w.view_of(),
+        GENERIC_WRITE,
+        0u32,
+        0u64,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64
+    )
+    if h == INVALID_HANDLE_VALUE || h == 0u64 {
+        remove_dir(junction_path)
+        return false
+    }
+
+    let subst_str = "\\??\\${target_path}"
+    let subst_w = utf8_to_utf16_nul(subst_str)
+    let print_w = utf8_to_utf16_nul(target_path)
+    // Length in bytes excluding trailing NUL
+    let subst_bytes = ((subst_w.len() - 1u64) * 2u64).to_u16()
+    let print_bytes = ((print_w.len() - 1u64) * 2u64).to_u16()
+    let reparse_data_len: u16 = 8u16 + subst_bytes + 2u16 + print_bytes + 2u16
+
+    let buf = Vec.with_capacity<u8>((8u16 + reparse_data_len).to_u64())
+    push_u32_le(mut buf, IO_REPARSE_TAG_MOUNT_POINT)
+    push_u16_le(mut buf, reparse_data_len)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, 0u16)
+    push_u16_le(mut buf, subst_bytes)
+    push_u16_le(mut buf, subst_bytes + 2u16)
+    push_u16_le(mut buf, print_bytes)
+
+    for i in 0u64..subst_w.len() {
+        push_u16_le(mut buf, subst_w[i])
+    }
+    for i in 0u64..print_w.len() {
+        push_u16_le(mut buf, print_w[i])
+    }
+
+    let bytes_ret: u32 = 0u32
+    let ok = TestFixtureWin32.DeviceIoControl(
+        h,
+        FSCTL_SET_REPARSE_POINT,
+        buf.view_of(),
+        buf.len().to_u32(),
+        0u64,
+        0u32,
+        mut bytes_ret,
+        0u64
+    )
+    let _ = TestFixtureWin32.CloseHandle(h)
+    if ok == 0i32 {
+        remove_dir(junction_path)
+        return false
+    }
+    true
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let matched = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn make_tm_item(idx: u64, name: str, size: u64, is_dir: bool, ext: str) -> blood_disk_viewer.treemap.TreemapItem {
+    blood_disk_viewer.treemap.TreemapItem {
+        index: idx,
+        name: name.clone(),
+        rel_path: name.clone(),
+        size: size,
+        logical_bytes: size,
+        allocated_bytes: size,
+        is_dir: is_dir,
+        ext: ext.clone(),
+    }
+}
+
+// ============================================================================
+// 1. Hard-Link Deduplication Test
+// ============================================================================
+test "test_hardlink_deduplication" {
+    provide { TestFixtureWin32 } {
+        provide { blood_disk_viewer.scanner.ScannerWin32 } {
+            provide { blood_win_sysutils.cpu_prio.CpuPrioWin32 } {
+                let fixture_dir = make_unique_fixture_dir("hardlink")
+                let file_a = "${fixture_dir}\\original.bin"
+                let file_b = "${fixture_dir}\\hardlink.bin"
+
+                let wrote = write_bytes_file(file_a, 8192u64, 0xABu8)
+                assert wrote
+
+                let new_w = utf8_to_utf16_nul(file_b)
+                let old_w = utf8_to_utf16_nul(file_a)
+                defer keep_u16(new_w)
+                defer keep_u16(old_w)
+                let link_ok = TestFixtureWin32.CreateHardLinkW(new_w.view_of(), old_w.view_of(), 0u64)
+                assert link_ok != 0i32
+
+                let res = blood_disk_viewer.scanner.scan_directory(fixture_dir)
+
+                // Clean up before assertions so temp files are never left behind on failure
+                delete_file(file_b)
+                delete_file(file_a)
+                remove_dir(fixture_dir)
+
+                assert res.total_files == 2u64
+                assert res.total_logical_bytes == 16384u64
+                assert res.hardlink_dedup_count >= 1u64
+                assert res.hardlink_saved_bytes > 0u64
+                assert res.total_allocated_bytes < res.total_logical_bytes
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Reparse-Point / NTFS Junction Cycle Safety Test
+// ============================================================================
+test "test_reparse_point_safety" {
+    provide { TestFixtureWin32 } {
+        provide { blood_disk_viewer.scanner.ScannerWin32 } {
+            provide { blood_win_sysutils.cpu_prio.CpuPrioWin32 } {
+                let fixture_dir = make_unique_fixture_dir("reparse")
+                let sub_dir = "${fixture_dir}\\sub"
+                let leaf_file = "${sub_dir}\\data.txt"
+                let junc_path = "${sub_dir}\\cycle_junction"
+
+                assert create_dir(sub_dir)
+                assert write_bytes_file(leaf_file, 128u64, 0x41u8)
+
+                // Point the NTFS junction back at fixture_dir to form a real directory cycle
+                let junc_ok = create_ntfs_junction(junc_path, fixture_dir)
+                assert junc_ok
+
+                // Verify Win32 sees FILE_ATTRIBUTE_REPARSE_POINT on the junction
+                let junc_w = utf8_to_utf16_nul(junc_path)
+                defer keep_u16(junc_w)
+                let attrs = TestFixtureWin32.GetFileAttributesW(junc_w.view_of())
+                assert attrs != INVALID_FILE_ATTRIBUTES
+                assert (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+
+                // Scan must terminate with zero infinite recursion and skip the junction
+                let res = blood_disk_viewer.scanner.scan_directory(fixture_dir)
+
+                // Clean up: remove junction first via RemoveDirectoryW (never deletes target)
+                remove_dir(junc_path)
+                delete_file(leaf_file)
+                remove_dir(sub_dir)
+                remove_dir(fixture_dir)
+
+                assert res.reparse_skipped_count >= 1u64
+                assert res.total_files == 1u64
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Squarified Treemap Invariants Test
+// ============================================================================
+test "test_treemap_invariants" {
+    let items: Vec<blood_disk_viewer.treemap.TreemapItem> = [
+        make_tm_item(0u64, "zero_a.tmp", 0u64, false, ".tmp"),
+        make_tm_item(1u64, "huge.bin", 6000u64, false, ".bin"),
+        make_tm_item(2u64, "large.blood", 3000u64, false, ".blood"),
+        make_tm_item(3u64, "med_dir", 1500u64, true, ""),
+        make_tm_item(4u64, "photo.png", 900u64, false, ".png"),
+        make_tm_item(5u64, "zero_b.log", 0u64, false, ".log"),
+        make_tm_item(6u64, "archive.zip", 500u64, false, ".zip"),
+        make_tm_item(7u64, "small.txt", 100u64, false, ".txt"),
+    ]
+
+    let vx = 10i32
+    let vy = 20i32
+    let vw = 800i32
+    let vh = 600i32
+    let rects = blood_disk_viewer.treemap.compute_squarified_treemap(items.view_of(), vx, vy, vw, vh)
+
+    // Zero-size items excluded: 6 positive items remain
+    assert rects.len() == 6u64
+
+    let total_size: f64 = 12000.0
+    let viewport_area: f64 = (vw * vh).to_f64()
+
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let a = rects[i]
+        // Positive dimensions & strictly inside [10, 810] x [20, 620]
+        assert a.w >= 1i32
+        assert a.h >= 1i32
+        assert a.x >= vx
+        assert a.y >= vy
+        assert (a.x + a.w) <= (vx + vw)
+        assert (a.y + a.h) <= (vy + vh)
+        assert a.size > 0u64
+
+        // Area proportionality check (within 15% relative tolerance for integer pixel rounding)
+        let expected_area = viewport_area * (a.size.to_f64() / total_size)
+        let actual_area = (a.w * a.h).to_f64()
+        let diff = if actual_area >= expected_area {
+            actual_area - expected_area
+        } else {
+            expected_area - actual_area
+        }
+        assert diff <= expected_area * 0.15 + 200.0
+
+        // Non-overlap against all subsequent rects
+        let j = i + 1u64
+        while j < rects.len() {
+            let b = rects[j]
+            let separated = (a.x + a.w <= b.x)
+                || (b.x + b.w <= a.x)
+                || (a.y + a.h <= b.y)
+                || (b.y + b.h <= a.y)
+            assert separated
+            j += 1u64
+        }
+
+        // Hit-test center of each rect returns its exact index
+        let cx = a.x + (a.w / 2i32)
+        let cy = a.y + (a.h / 2i32)
+        let hit = blood_disk_viewer.treemap.hit_test_treemap(rects.view_of(), cx, cy)
+        assert hit is .Some(hidx) && hidx == i
+
+        i += 1u64
+    }
+
+    // Hit-test outside viewport returns None
+    assert blood_disk_viewer.treemap.hit_test_treemap(rects.view_of(), 0i32, 0i32).is_none()
+    assert blood_disk_viewer.treemap.hit_test_treemap(rects.view_of(), 9i32, 20i32).is_none()
+    assert blood_disk_viewer.treemap.hit_test_treemap(rects.view_of(), 810i32, 300i32).is_none()
+    assert blood_disk_viewer.treemap.hit_test_treemap(rects.view_of(), 400i32, 620i32).is_none()
+}
+
+// ============================================================================
+// 4. Safe Delete Guard Test
+// ============================================================================
+test "test_safe_delete_guard" {
+    // Drive roots rejected
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("D:\\", false).allowed
+
+    // Critical OS directories rejected
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\Windows", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\Windows\\System32", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\Program Files", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\ProgramData", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\Users", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\$$Recycle.Bin", false).allowed
+
+    // Reparse points rejected even on a normal temp path
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\Temp\\disk_viewer_test\\file.txt", true).allowed
+
+    // UNC paths, traversal, and wildcards rejected
+    assert !blood_disk_viewer.safety.validate_delete_path("\\\\server\\share\\file", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\temp\\..\\foo", false).allowed
+    assert !blood_disk_viewer.safety.validate_delete_path("C:\\temp\\*.txt", false).allowed
+
+    // Normal non-reparse file under a temp folder is allowed
+    assert blood_disk_viewer.safety.validate_delete_path("C:\\Temp\\disk_viewer_test\\file.txt", false).allowed
+}
+
+// ============================================================================
+// 5. JSON & Format Bytes Test
+// ============================================================================
+test "test_json_and_format_bytes" {
+    assert blood_disk_viewer.scanner.format_bytes(0u64) == "0 B"
+    assert blood_disk_viewer.scanner.format_bytes(512u64) == "512 B"
+    assert blood_disk_viewer.scanner.format_bytes(1024u64) == "1.00 KB"
+    assert blood_disk_viewer.scanner.format_bytes(1536u64) == "1.50 KB"
+    assert blood_disk_viewer.scanner.format_bytes(1048576u64) == "1.00 MB"
+    assert blood_disk_viewer.scanner.format_bytes(1073741824u64) == "1.00 GB"
+
+    let child = blood_disk_viewer.scanner.DirEntry {
+        name: "sample.blood",
+        full_path: "C:\\Temp\\sample.blood",
+        is_dir: false,
+        is_reparse: false,
+        logical_bytes: 2048u64,
+        allocated_bytes: 4096u64,
+        file_count: 1u64,
+        dir_count: 0u64,
+        ext: ".blood",
+        children: Vec.new<blood_disk_viewer.scanner.DirEntry>(),
+    }
+    let kids = Vec.new<blood_disk_viewer.scanner.DirEntry>()
+    kids.push(child)
+    let root = blood_disk_viewer.scanner.DirEntry {
+        name: "Temp",
+        full_path: "C:\\Temp",
+        is_dir: true,
+        is_reparse: false,
+        logical_bytes: 2048u64,
+        allocated_bytes: 4096u64,
+        file_count: 1u64,
+        dir_count: 0u64,
+        ext: "",
+        children: kids,
+    }
+    let res = blood_disk_viewer.scanner.ScanResult {
+        root_path: "C:\\Temp",
+        root: root,
+        total_logical_bytes: 2048u64,
+        total_allocated_bytes: 4096u64,
+        total_files: 1u64,
+        total_dirs: 0u64,
+        hardlink_dedup_count: 0u64,
+        hardlink_saved_bytes: 0u64,
+        reparse_skipped_count: 0u64,
+        elapsed_ms: 12u64,
+        worker_threads: 4u32,
+    }
+
+    let json = blood_disk_viewer.scanner.scan_result_to_json(res)
+    assert str_contains(json, "\"root_path\":\"C:\\\\Temp\"")
+    assert str_contains(json, "\"logical_bytes\":2048")
+    assert str_contains(json, "\"allocated_bytes\":4096")
+    assert str_contains(json, "\"file_count\":1")
+    assert str_contains(json, "\"name\":\"sample.blood\"")
+    assert str_contains(json, "\"ext\":\".blood\"")
+}
