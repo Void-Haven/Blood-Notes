@@ -1,0 +1,681 @@
+namespace blood_notes
+
+// ---- Constants ----
+pub const VIDEO_CARD_HEADER_H: i32   = 26i32
+pub const VIDEO_CARD_CTRL_BAR_H: i32 = 34i32
+pub const IMAGE_CARD_HEADER_H: i32   = 26i32
+
+priv const MEDIA_GRIP_RESERVE_W: i32 = 20i32
+priv const MEDIA_HDR_CLOSE_RESERVE_W: i32 = 26i32
+priv const MEDIA_BI_RGB: u32 = 0u32
+
+// ---- Private Helpers ----
+priv fn mc_point_in_rect(r: ChromeRect, x: i32, y: i32) -> bool {
+    r.w > 0i32 && r.h > 0i32 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+priv fn mc_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn mc_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn mc_ratio_for_x(track: ChromeRect, x: i32) -> f64 {
+    if track.w <= 1i32 {
+        return 0.0
+    }
+    let rel = (x - track.x).to_f64() / (track.w - 1i32).to_f64()
+    mc_clamp_f64(rel, 0.0, 1.0)
+}
+
+priv fn mc_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn mc_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8) & 0xFFu32).to_u8())
+    buf.push(((v >> 16) & 0xFFu32).to_u8())
+    buf.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn mc_push_i32_le(mut buf: Vec<u8>, v: i32) {
+    mc_push_u32_le(mut buf, v.to_u32())
+}
+
+priv fn mc_fill_solid(hdc: u64, x: i32, y: i32, w: i32, h: i32, col: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(col)
+    if br != 0u64 {
+        let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+        let _ = BnGdiWin32.FillRect(hdc, rc, br)
+        let _ = BnGdiWin32.DeleteObject(br)
+    }
+}
+
+priv fn mc_fill_round_box(hdc: u64, x: i32, y: i32, w: i32, h: i32, radius: i32, fill_col: u32, border_col: u32, pen_w: i32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.RoundRect(hdc, x, y, x + w, y + h, radius, radius)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn mc_draw_text(hdc: u64, font: u64, text: str, x: i32, y: i32, w: i32, h: i32, col: u32, fmt: u32) needs { BnGdiWin32 } {
+    if w <= 0i32 || h <= 0i32 || text == "" {
+        return
+    }
+    let old_font = if font != 0u64 { BnGdiWin32.SelectObject(hdc, font) } else { 0u64 }
+    let _ = BnGdiWin32.SetBkMode(hdc, BN_TRANSPARENT)
+    let _ = BnGdiWin32.SetTextColor(hdc, col)
+    let wtxt = blood_win_storage.utf8_to_utf16_z(text)
+    let rc = BnRect { left: x, top: y, right: x + w, bottom: y + h }
+    let _ = BnGdiWin32.DrawTextW(hdc, wtxt.view_of(), -1i32, mut rc, fmt | BN_DT_NOPREFIX)
+    blood_win_storage.keep_u16(wtxt)
+    if old_font != 0u64 {
+        let _ = BnGdiWin32.SelectObject(hdc, old_font)
+    }
+}
+
+priv fn mc_draw_play_triangle(hdc: u64, cx: i32, cy: i32, half_h: i32, half_w: i32, col: u32) needs { BnGdiWin32 } {
+    let pts = Vec.with_capacity<u8>(24)
+    mc_push_i32_le(mut pts, cx - half_w / 2i32)
+    mc_push_i32_le(mut pts, cy - half_h)
+    mc_push_i32_le(mut pts, cx + half_w)
+    mc_push_i32_le(mut pts, cy)
+    mc_push_i32_le(mut pts, cx - half_w / 2i32)
+    mc_push_i32_le(mut pts, cy + half_h)
+
+    let br = BnGdiWin32.CreateSolidBrush(col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, 1i32, col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnGdiWin32.Polygon(hdc, pts.view_of(), 3i32)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+    blood_win_storage.keep_u8(pts)
+}
+
+priv fn mc_draw_filled_ellipse(hdc: u64, x: i32, y: i32, w: i32, h: i32, fill_col: u32, border_col: u32, pen_w: i32) needs { BnGdiWin32, BnRibbonGdi } {
+    if w <= 0i32 || h <= 0i32 {
+        return
+    }
+    let br = BnGdiWin32.CreateSolidBrush(fill_col)
+    let pen = BnGdiWin32.CreatePen(BN_PS_SOLID, pen_w, border_col)
+    let old_br = BnGdiWin32.SelectObject(hdc, br)
+    let old_pen = BnGdiWin32.SelectObject(hdc, pen)
+    let _ = BnRibbonGdi.Ellipse(hdc, x, y, x + w, y + h)
+    let _ = BnGdiWin32.SelectObject(hdc, old_br)
+    let _ = BnGdiWin32.SelectObject(hdc, old_pen)
+    if br != 0u64 { let _ = BnGdiWin32.DeleteObject(br) }
+    if pen != 0u64 { let _ = BnGdiWin32.DeleteObject(pen) }
+}
+
+priv fn mc_fit_rect(dst: ChromeRect, src_w: i32, src_h: i32) -> ChromeRect {
+    if dst.w <= 0i32 || dst.h <= 0i32 || src_w <= 0i32 || src_h <= 0i32 {
+        return dst
+    }
+    let scale_x = dst.w.to_f64() / src_w.to_f64()
+    let scale_y = dst.h.to_f64() / src_h.to_f64()
+    let scale = if scale_x < scale_y { scale_x } else { scale_y }
+    let fit_w = mc_clamp_i32((src_w.to_f64() * scale).to_i32(), 1i32, dst.w)
+    let fit_h = mc_clamp_i32((src_h.to_f64() * scale).to_i32(), 1i32, dst.h)
+    ChromeRect {
+        x: dst.x + (dst.w - fit_w) / 2i32,
+        y: dst.y + (dst.h - fit_h) / 2i32,
+        w: fit_w,
+        h: fit_h,
+    }
+}
+
+priv fn mc_make_top_down_bgra_bmi(w: i32, h: i32) -> Vec<u8> {
+    let bmi = Vec.with_capacity<u8>(40)
+    mc_push_u32_le(mut bmi, 40u32)      // biSize
+    mc_push_i32_le(mut bmi, w)          // biWidth
+    mc_push_i32_le(mut bmi, -h)         // biHeight (negative = top-down)
+    mc_push_u16_le(mut bmi, 1u16)       // biPlanes
+    mc_push_u16_le(mut bmi, 32u16)      // biBitCount
+    mc_push_u32_le(mut bmi, MEDIA_BI_RGB) // biCompression
+    mc_push_u32_le(mut bmi, 0u32)       // biSizeImage
+    mc_push_i32_le(mut bmi, 0i32)       // biXPelsPerMeter
+    mc_push_i32_le(mut bmi, 0i32)       // biYPelsPerMeter
+    mc_push_u32_le(mut bmi, 0u32)       // biClrUsed
+    mc_push_u32_le(mut bmi, 0u32)       // biClrImportant
+    bmi
+}
+
+// ---- 1. Time Formatting & Live Video Card Controls Layout / Hit-Testing ----
+pub fn format_media_time_ms(ms: u64) -> str {
+    let total_secs = ms / 1000u64
+    let mins = total_secs / 60u64
+    let secs = total_secs % 60u64
+    if secs < 10u64 {
+        return "${mins}:0${secs}"
+    }
+    "${mins}:${secs}"
+}
+
+@derive(Copy)
+pub struct VideoCardControlsLayout {
+    pub header_rect: ChromeRect,
+    pub video_rect: ChromeRect,
+    pub ctrl_bar_rect: ChromeRect,
+    pub play_pause_rect: ChromeRect,
+    pub seek_track_rect: ChromeRect,
+    pub time_label_rect: ChromeRect,
+    pub mute_rect: ChromeRect,
+    pub volume_track_rect: ChromeRect,
+    pub loop_rect: ChromeRect,
+}
+
+@derive(Eq, Copy)
+pub enum VideoControlHit {
+    None,
+    Header,
+    VideoArea,
+    PlayPause,
+    SeekRatio(f64),
+    MuteToggle,
+    VolumeRatio(f64),
+    LoopToggle,
+}
+
+pub fn compute_video_card_controls(card_rect: ChromeRect) -> VideoCardControlsLayout {
+    let hdr_h = if VIDEO_CARD_HEADER_H < card_rect.h { VIDEO_CARD_HEADER_H } else { card_rect.h }
+    let rem_h = if card_rect.h > hdr_h { card_rect.h - hdr_h } else { 0i32 }
+    let ctrl_h = if VIDEO_CARD_CTRL_BAR_H < rem_h { VIDEO_CARD_CTRL_BAR_H } else { rem_h }
+    let vid_h = if rem_h > ctrl_h { rem_h - ctrl_h } else { 0i32 }
+
+    let header_rect = ChromeRect {
+        x: card_rect.x,
+        y: card_rect.y,
+        w: card_rect.w,
+        h: hdr_h,
+    }
+    let video_rect = ChromeRect {
+        x: card_rect.x,
+        y: card_rect.y + hdr_h,
+        w: card_rect.w,
+        h: vid_h,
+    }
+    let ctrl_bar_rect = ChromeRect {
+        x: card_rect.x,
+        y: card_rect.y + hdr_h + vid_h,
+        w: card_rect.w,
+        h: ctrl_h,
+    }
+
+    let grip_r = if card_rect.w > MEDIA_GRIP_RESERVE_W + 40i32 { MEDIA_GRIP_RESERVE_W } else { 0i32 }
+    let pad_l = if card_rect.w >= 300i32 { 6i32 } else { 4i32 }
+    let gap = if card_rect.w >= 300i32 { 4i32 } else { 3i32 }
+    let usable_w = if card_rect.w > pad_l + grip_r { card_rect.w - pad_l - grip_r } else { card_rect.w }
+
+    let is_compact = usable_w < 280i32
+    let play_w = if is_compact { 24i32 } else { 28i32 }
+    let time_w = if is_compact { 56i32 } else { 72i32 }
+    let mute_w = if is_compact { 28i32 } else { 34i32 }
+    let vol_w  = if is_compact { 32i32 } else { 44i32 }
+    let loop_w = if is_compact { 32i32 } else { 38i32 }
+
+    let fixed_total = play_w + time_w + mute_w + vol_w + loop_w + gap * 5i32
+    let seek_w = if usable_w > fixed_total + 12i32 { usable_w - fixed_total } else { 12i32 }
+
+    let pill_h = if ctrl_h > 10i32 { 22i32 } else { ctrl_h }
+    let play_h = if ctrl_h > 10i32 { 24i32 } else { ctrl_h }
+    let track_h = if ctrl_h > 14i32 { 16i32 } else { ctrl_h }
+    let play_y = ctrl_bar_rect.y + (ctrl_h - play_h) / 2i32
+    let pill_y = ctrl_bar_rect.y + (ctrl_h - pill_h) / 2i32
+    let track_y = ctrl_bar_rect.y + (ctrl_h - track_h) / 2i32
+
+    let x = ctrl_bar_rect.x + pad_l
+    let play_pause_rect = ChromeRect { x: x, y: play_y, w: play_w, h: play_h }
+    x = x + play_w + gap
+    let seek_track_rect = ChromeRect { x: x, y: track_y, w: seek_w, h: track_h }
+    x = x + seek_w + gap
+    let time_label_rect = ChromeRect { x: x, y: pill_y, w: time_w, h: pill_h }
+    x = x + time_w + gap
+    let mute_rect = ChromeRect { x: x, y: pill_y, w: mute_w, h: pill_h }
+    x = x + mute_w + gap
+    let volume_track_rect = ChromeRect { x: x, y: track_y, w: vol_w, h: track_h }
+    x = x + vol_w + gap
+    let loop_rect = ChromeRect { x: x, y: pill_y, w: loop_w, h: pill_h }
+
+    VideoCardControlsLayout {
+        header_rect: header_rect,
+        video_rect: video_rect,
+        ctrl_bar_rect: ctrl_bar_rect,
+        play_pause_rect: play_pause_rect,
+        seek_track_rect: seek_track_rect,
+        time_label_rect: time_label_rect,
+        mute_rect: mute_rect,
+        volume_track_rect: volume_track_rect,
+        loop_rect: loop_rect,
+    }
+}
+
+pub fn hit_test_video_card_controls(layout: VideoCardControlsLayout, x: i32, y: i32) -> VideoControlHit {
+    if mc_point_in_rect(layout.play_pause_rect, x, y) {
+        return .PlayPause
+    }
+    if mc_point_in_rect(layout.seek_track_rect, x, y) {
+        return .SeekRatio(mc_ratio_for_x(layout.seek_track_rect, x))
+    }
+    if mc_point_in_rect(layout.mute_rect, x, y) {
+        return .MuteToggle
+    }
+    if mc_point_in_rect(layout.volume_track_rect, x, y) {
+        return .VolumeRatio(mc_ratio_for_x(layout.volume_track_rect, x))
+    }
+    if mc_point_in_rect(layout.loop_rect, x, y) {
+        return .LoopToggle
+    }
+    if mc_point_in_rect(layout.header_rect, x, y) {
+        return .Header
+    }
+    if mc_point_in_rect(layout.video_rect, x, y) {
+        return .VideoArea
+    }
+    .None
+}
+
+// ---- 2. Live Image Card Viewport Layout & Zoomed/Panned BGRA Blitter ----
+@derive(Copy)
+pub struct ImageCardLayout {
+    pub header_rect: ChromeRect,
+    pub image_rect: ChromeRect,
+}
+
+pub fn compute_image_card_layout(card_rect: ChromeRect) -> ImageCardLayout {
+    let hdr_h = if IMAGE_CARD_HEADER_H < card_rect.h { IMAGE_CARD_HEADER_H } else { card_rect.h }
+    let img_h = if card_rect.h > hdr_h { card_rect.h - hdr_h } else { 0i32 }
+    ImageCardLayout {
+        header_rect: ChromeRect { x: card_rect.x, y: card_rect.y, w: card_rect.w, h: hdr_h },
+        image_rect: ChromeRect { x: card_rect.x, y: card_rect.y + hdr_h, w: card_rect.w, h: img_h },
+    }
+}
+
+pub fn blit_bgra_zoomed_pan(
+    hdc: u64,
+    dst: ChromeRect,
+    img_w: i32,
+    img_h: i32,
+    bgra: [u8],
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+) needs { BnGdiWin32 } {
+    if dst.w <= 0i32 || dst.h <= 0i32 || img_w <= 0i32 || img_h <= 0i32 {
+        return
+    }
+    let expected = img_w.to_u64() * img_h.to_u64() * 4u64
+    if bgra.len() < expected {
+        return
+    }
+
+    let eff_zoom = if zoom < 1.0 { 1.0 } else { zoom }
+    let fit = mc_fit_rect(dst, img_w, img_h)
+    let draw_w = mc_clamp_i32((fit.w.to_f64() * eff_zoom).to_i32(), 1i32, 32768i32)
+    let draw_h = mc_clamp_i32((fit.h.to_f64() * eff_zoom).to_i32(), 1i32, 32768i32)
+    let draw_x = dst.x + (dst.w - draw_w) / 2i32 + pan_x.to_i32()
+    let draw_y = dst.y + (dst.h - draw_h) / 2i32 + pan_y.to_i32()
+
+    let rgn = BnGdiWin32.CreateRectRgn(dst.x, dst.y, dst.x + dst.w, dst.y + dst.h)
+    if rgn != 0u64 {
+        let _ = BnGdiWin32.SelectClipRgn(hdc, rgn)
+    }
+
+    let bmi = mc_make_top_down_bgra_bmi(img_w, img_h)
+    let _ = BnGdiWin32.StretchDIBits(
+        hdc,
+        draw_x,
+        draw_y,
+        draw_w,
+        draw_h,
+        0i32,
+        0i32,
+        img_w,
+        img_h,
+        bgra,
+        bmi.view_of(),
+        BN_DIB_RGB_COLORS,
+        BN_SRCCOPY,
+    )
+    blood_win_storage.keep_u8(bmi)
+
+    let _ = BnGdiWin32.SelectClipRgn(hdc, 0u64)
+    if rgn != 0u64 {
+        let _ = BnGdiWin32.DeleteObject(rgn)
+    }
+}
+
+// ---- Shared Video Control Bar Renderer ----
+priv fn draw_video_ctrl_bar_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    layout: VideoCardControlsLayout,
+    is_playing: bool,
+    pos_ms: u64,
+    dur_ms: u64,
+    volume: f64,
+    muted: bool,
+    loop_on: bool,
+    colors: ChromeColors,
+) needs { BnGdiWin32, BnRibbonGdi } {
+    let bar = layout.ctrl_bar_rect
+    mc_fill_solid(hdc, bar.x, bar.y, bar.w, bar.h, colors.status_bar_bg)
+    mc_fill_solid(hdc, bar.x, bar.y, bar.w, 1i32, colors.border)
+
+    // 1. Play / Pause button
+    let pp = layout.play_pause_rect
+    mc_fill_round_box(hdc, pp.x, pp.y, pp.w, pp.h, 6i32, colors.card_bg, colors.border, 1i32)
+    let pp_cx = pp.x + pp.w / 2i32
+    let pp_cy = pp.y + pp.h / 2i32
+    if is_playing {
+        mc_fill_solid(hdc, pp_cx - 4i32, pp_cy - 5i32, 3i32, 10i32, colors.card_text)
+        mc_fill_solid(hdc, pp_cx + 1i32, pp_cy - 5i32, 3i32, 10i32, colors.card_text)
+    } else {
+        mc_draw_play_triangle(hdc, pp_cx, pp_cy, 5i32, 5i32, colors.card_text)
+    }
+
+    // 2. Seek bar track + filled progress + scrub knob
+    let st = layout.seek_track_rect
+    let track_line_y = st.y + st.h / 2i32 - 2i32
+    mc_fill_round_box(hdc, st.x, track_line_y, st.w, 4i32, 2i32, colors.border, colors.border, 1i32)
+    let seek_ratio = if dur_ms > 0u64 {
+        mc_clamp_f64(pos_ms.to_f64() / dur_ms.to_f64(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let fill_w = (st.w.to_f64() * seek_ratio).to_i32()
+    if fill_w > 0i32 {
+        mc_fill_round_box(hdc, st.x, track_line_y, fill_w, 4i32, 2i32, colors.accent, colors.accent, 1i32)
+    }
+    let knob_x = mc_clamp_i32(st.x + fill_w - 5i32, st.x, st.x + st.w - 10i32)
+    let knob_y = st.y + st.h / 2i32 - 5i32
+    mc_draw_filled_ellipse(hdc, knob_x, knob_y, 10i32, 10i32, colors.accent, colors.card_text, 1i32)
+
+    // 3. Formatted time readout
+    let tl = layout.time_label_rect
+    let time_str = "${format_media_time_ms(pos_ms)}/${format_media_time_ms(dur_ms)}"
+    mc_draw_text(hdc, cache.font_small, time_str, tl.x, tl.y, tl.w, tl.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    // 4. Mute / Vol pill
+    let mr = layout.mute_rect
+    let mute_bg = if muted { colors.stripe_err } else { colors.card_bg }
+    let mute_label = if muted { "Mute" } else { "Vol" }
+    mc_fill_round_box(hdc, mr.x, mr.y, mr.w, mr.h, 6i32, mute_bg, colors.border, 1i32)
+    mc_draw_text(hdc, cache.font_small, mute_label, mr.x, mr.y, mr.w, mr.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    // 5. Volume bar track + filled level
+    let vr = layout.volume_track_rect
+    let vol_line_y = vr.y + vr.h / 2i32 - 2i32
+    mc_fill_round_box(hdc, vr.x, vol_line_y, vr.w, 4i32, 2i32, colors.border, colors.border, 1i32)
+    let eff_vol = if muted { 0.0 } else { mc_clamp_f64(volume, 0.0, 1.0) }
+    let vol_fill_w = (vr.w.to_f64() * eff_vol).to_i32()
+    if vol_fill_w > 0i32 {
+        mc_fill_round_box(hdc, vr.x, vol_line_y, vol_fill_w, 4i32, 2i32, colors.stripe_ok, colors.stripe_ok, 1i32)
+    }
+
+    // 6. Loop pill
+    let lr = layout.loop_rect
+    let loop_bg = if loop_on { colors.accent } else { colors.card_bg }
+    let loop_fg = if loop_on { colors.bg } else { colors.card_text }
+    mc_fill_round_box(hdc, lr.x, lr.y, lr.w, lr.h, 6i32, loop_bg, colors.border, 1i32)
+    mc_draw_text(hdc, cache.font_small, "Loop", lr.x, lr.y, lr.w, lr.h, loop_fg, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+}
+
+// ---- 3. Live Video Card GDI Renderer ----
+pub fn draw_video_card_live_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    card_rect: ChromeRect,
+    title: str,
+    bgra: [u8],
+    frame_w: i32,
+    frame_h: i32,
+    is_playing: bool,
+    pos_ms: u64,
+    dur_ms: u64,
+    volume: f64,
+    muted: bool,
+    loop_on: bool,
+    colors: ChromeColors,
+    is_selected: bool,
+) needs { BnGdiWin32, BnRibbonGdi } {
+    let border_col = if is_selected { colors.accent } else { colors.border }
+    let border_w = if is_selected { 2i32 } else { 1i32 }
+    mc_fill_round_box(hdc, card_rect.x, card_rect.y, card_rect.w, card_rect.h, 8i32, colors.card_bg, border_col, border_w)
+
+    let layout = compute_video_card_controls(card_rect)
+
+    // Header bar + red accent stripe + optional live dot
+    let hr = layout.header_rect
+    mc_fill_solid(hdc, hr.x + 1i32, hr.y + 1i32, 4i32, hr.h - 2i32, colors.stripe_err)
+    let title_x = hr.x + 10i32
+    if is_playing {
+        mc_draw_filled_ellipse(hdc, title_x, hr.y + hr.h / 2i32 - 4i32, 8i32, 8i32, colors.stripe_ok, colors.stripe_ok, 1i32)
+        title_x = title_x + 12i32
+    }
+    let title_w = if hr.x + hr.w - MEDIA_HDR_CLOSE_RESERVE_W > title_x {
+        hr.x + hr.w - MEDIA_HDR_CLOSE_RESERVE_W - title_x
+    } else {
+        0i32
+    }
+    mc_draw_text(hdc, cache.font_bold, title, title_x, hr.y, title_w, hr.h, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+
+    // Video viewport
+    let vr = layout.video_rect
+    mc_fill_solid(hdc, vr.x + 1i32, vr.y, vr.w - 2i32, vr.h, 0x00100C08u32)
+    let expected = if frame_w > 0i32 && frame_h > 0i32 { frame_w.to_u64() * frame_h.to_u64() * 4u64 } else { 0u64 }
+    if expected > 0u64 && bgra.len() >= expected {
+        blit_bgra_zoomed_pan(hdc, vr, frame_w, frame_h, bgra, 1.0, 0.0, 0.0)
+    } else {
+        mc_draw_text(hdc, cache.font_ui, "Video Ready", vr.x, vr.y, vr.w, vr.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+
+    // Play badge overlay when paused
+    if !is_playing && vr.w >= 48i32 && vr.h >= 48i32 {
+        let cx = vr.x + vr.w / 2i32
+        let cy = vr.y + vr.h / 2i32
+        mc_draw_filled_ellipse(hdc, cx - 22i32, cy - 22i32, 44i32, 44i32, 0x00241A13u32, colors.card_text, 2i32)
+        mc_draw_play_triangle(hdc, cx, cy, 10i32, 10i32, colors.card_text)
+    }
+
+    // Bottom control bar
+    draw_video_ctrl_bar_gdi(hdc, cache, layout, is_playing, pos_ms, dur_ms, volume, muted, loop_on, colors)
+}
+
+// ---- 4. Live Image Card GDI Renderer ----
+pub fn draw_image_card_live_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    card_rect: ChromeRect,
+    title: str,
+    bgra: [u8],
+    img_w: i32,
+    img_h: i32,
+    img_zoom: f64,
+    img_pan_x: f64,
+    img_pan_y: f64,
+    colors: ChromeColors,
+    is_selected: bool,
+) needs { BnGdiWin32 } {
+    let border_col = if is_selected { colors.accent } else { colors.border }
+    let border_w = if is_selected { 2i32 } else { 1i32 }
+    mc_fill_round_box(hdc, card_rect.x, card_rect.y, card_rect.w, card_rect.h, 8i32, colors.card_bg, border_col, border_w)
+
+    let layout = compute_image_card_layout(card_rect)
+    let hr = layout.header_rect
+    mc_fill_solid(hdc, hr.x + 1i32, hr.y + 1i32, 4i32, hr.h - 2i32, colors.stripe_info)
+    let title_x = hr.x + 10i32
+    let title_w = if hr.x + hr.w - MEDIA_HDR_CLOSE_RESERVE_W > title_x {
+        hr.x + hr.w - MEDIA_HDR_CLOSE_RESERVE_W - title_x
+    } else {
+        0i32
+    }
+    mc_draw_text(hdc, cache.font_bold, title, title_x, hr.y, title_w, hr.h, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+
+    let ir = layout.image_rect
+    mc_fill_solid(hdc, ir.x + 1i32, ir.y, ir.w - 2i32, ir.h - 1i32, 0x0014100Cu32)
+    let expected = if img_w > 0i32 && img_h > 0i32 { img_w.to_u64() * img_h.to_u64() * 4u64 } else { 0u64 }
+    if expected > 0u64 && bgra.len() >= expected {
+        blit_bgra_zoomed_pan(hdc, ir, img_w, img_h, bgra, img_zoom, img_pan_x, img_pan_y)
+    } else {
+        mc_draw_text(hdc, cache.font_ui, "Image Loading...", ir.x, ir.y, ir.w, ir.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+
+    if img_zoom > 1.02 && ir.w >= 72i32 && ir.h >= 36i32 {
+        let pct = (img_zoom * 100.0).to_i32()
+        let label = "${pct}%"
+        let pill_x = ir.x + 8i32
+        let pill_y = ir.y + ir.h - 28i32
+        mc_fill_round_box(hdc, pill_x, pill_y, 50i32, 20i32, 6i32, colors.status_bar_bg, colors.border, 1i32)
+        mc_draw_text(hdc, cache.font_small, label, pill_x, pill_y, 50i32, 20i32, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+}
+
+// ---- 5. Full-Window Media Lightbox Overlay ----
+@derive(Copy)
+pub struct FullscreenOverlayLayout {
+    pub backdrop_rect: ChromeRect,
+    pub media_rect: ChromeRect,
+    pub esc_badge_rect: ChromeRect,
+    pub video_ctrls: VideoCardControlsLayout,
+}
+
+pub fn compute_fullscreen_overlay(client_w: i32, client_h: i32, is_video: bool) -> FullscreenOverlayLayout {
+    let w = if client_w < 320i32 { 320i32 } else { client_w }
+    let h = if client_h < 240i32 { 240i32 } else { client_h }
+    let backdrop = ChromeRect { x: 0i32, y: 0i32, w: w, h: h }
+    let top_h = 44i32
+    let margin = 16i32
+    let bottom_h = if is_video { VIDEO_CARD_CTRL_BAR_H + 12i32 } else { margin }
+
+    let badge_w = 116i32
+    let badge_h = 28i32
+    let esc_badge_rect = ChromeRect {
+        x: w - badge_w - margin,
+        y: (top_h - badge_h) / 2i32,
+        w: badge_w,
+        h: badge_h,
+    }
+
+    let media_w = if w > margin * 2i32 { w - margin * 2i32 } else { w }
+    let media_h = if h > top_h + bottom_h { h - top_h - bottom_h } else { 1i32 }
+    let media_rect = ChromeRect {
+        x: margin,
+        y: top_h,
+        w: media_w,
+        h: media_h,
+    }
+
+    let video_ctrls = compute_video_card_controls(ChromeRect {
+        x: 0i32,
+        y: 0i32,
+        w: w,
+        h: h,
+    })
+
+    FullscreenOverlayLayout {
+        backdrop_rect: backdrop,
+        media_rect: media_rect,
+        esc_badge_rect: esc_badge_rect,
+        video_ctrls: video_ctrls,
+    }
+}
+
+pub fn draw_fullscreen_image_overlay_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    client_w: i32,
+    client_h: i32,
+    title: str,
+    bgra: [u8],
+    img_w: i32,
+    img_h: i32,
+    img_zoom: f64,
+    img_pan_x: f64,
+    img_pan_y: f64,
+    colors: ChromeColors,
+) needs { BnGdiWin32 } {
+    let layout = compute_fullscreen_overlay(client_w, client_h, false)
+    let bd = layout.backdrop_rect
+    mc_fill_solid(hdc, bd.x, bd.y, bd.w, bd.h, 0x00100C08u32)
+
+    let eb = layout.esc_badge_rect
+    let title_w = if eb.x > 24i32 { eb.x - 24i32 } else { 0i32 }
+    mc_draw_text(hdc, cache.font_bold, title, 16i32, 0i32, title_w, 44i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    mc_fill_round_box(hdc, eb.x, eb.y, eb.w, eb.h, 6i32, colors.card_bg, colors.border, 1i32)
+    mc_draw_text(hdc, cache.font_small, "Esc to return", eb.x, eb.y, eb.w, eb.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    let mr = layout.media_rect
+    let expected = if img_w > 0i32 && img_h > 0i32 { img_w.to_u64() * img_h.to_u64() * 4u64 } else { 0u64 }
+    if expected > 0u64 && bgra.len() >= expected {
+        blit_bgra_zoomed_pan(hdc, mr, img_w, img_h, bgra, img_zoom, img_pan_x, img_pan_y)
+    } else {
+        mc_draw_text(hdc, cache.font_ui, "No Image Data", mr.x, mr.y, mr.w, mr.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+}
+
+pub fn draw_fullscreen_video_overlay_gdi(
+    hdc: u64,
+    cache: GdiRenderCache,
+    client_w: i32,
+    client_h: i32,
+    title: str,
+    bgra: [u8],
+    frame_w: i32,
+    frame_h: i32,
+    is_playing: bool,
+    pos_ms: u64,
+    dur_ms: u64,
+    volume: f64,
+    muted: bool,
+    loop_on: bool,
+    colors: ChromeColors,
+) needs { BnGdiWin32, BnRibbonGdi } {
+    let layout = compute_fullscreen_overlay(client_w, client_h, true)
+    let bd = layout.backdrop_rect
+    mc_fill_solid(hdc, bd.x, bd.y, bd.w, bd.h, 0x00100C08u32)
+
+    let eb = layout.esc_badge_rect
+    let title_w = if eb.x > 24i32 { eb.x - 24i32 } else { 0i32 }
+    mc_draw_text(hdc, cache.font_bold, title, 16i32, 0i32, title_w, 44i32, colors.card_text, BN_DT_LEFT | BN_DT_VCENTER | BN_DT_SINGLELINE | BN_DT_END_ELLIPSIS)
+    mc_fill_round_box(hdc, eb.x, eb.y, eb.w, eb.h, 6i32, colors.card_bg, colors.border, 1i32)
+    mc_draw_text(hdc, cache.font_small, "Esc to return", eb.x, eb.y, eb.w, eb.h, colors.card_text, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+
+    let mr = layout.media_rect
+    let expected = if frame_w > 0i32 && frame_h > 0i32 { frame_w.to_u64() * frame_h.to_u64() * 4u64 } else { 0u64 }
+    if expected > 0u64 && bgra.len() >= expected {
+        blit_bgra_zoomed_pan(hdc, mr, frame_w, frame_h, bgra, 1.0, 0.0, 0.0)
+    } else {
+        mc_draw_text(hdc, cache.font_ui, "Video Ready", mr.x, mr.y, mr.w, mr.h, colors.muted, BN_DT_CENTER | BN_DT_VCENTER | BN_DT_SINGLELINE)
+    }
+
+    if !is_playing && mr.w >= 64i32 && mr.h >= 64i32 {
+        let cx = mr.x + mr.w / 2i32
+        let cy = mr.y + mr.h / 2i32
+        mc_draw_filled_ellipse(hdc, cx - 28i32, cy - 28i32, 56i32, 56i32, 0x00241A13u32, colors.card_text, 2i32)
+        mc_draw_play_triangle(hdc, cx, cy, 12i32, 12i32, colors.card_text)
+    }
+
+    draw_video_ctrl_bar_gdi(hdc, cache, layout.video_ctrls, is_playing, pos_ms, dur_ms, volume, muted, loop_on, colors)
+}
