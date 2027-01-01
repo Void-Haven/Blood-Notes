@@ -65,7 +65,7 @@ test "uninstall entry formatting" {
     )
     assert(entry.key_name == "BloodNotes")
     assert(entry.display_name == "Blood Notes")
-    assert(entry.display_version == "26.00.3")
+    assert(entry.display_version == "26.00.4")
     assert(entry.publisher == "Void-Haven")
     assert(entry.install_location == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes")
     assert(entry.display_icon == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes.ico")
@@ -124,7 +124,7 @@ test "parse args pack-from-dir and out" {
     assert(opts.pack_from_dir == "D:\\release")
     assert(opts.out_path == "D:\\release\\blood-notes-setup.exe")
     assert(opts.invalid_arg.is_empty())
-    assert(APP_VERSION == "26.00.3")
+    assert(APP_VERSION == "26.00.4")
     assert(EMBEDDED_PAYLOAD_RES_ID == 101u32)
 }
 

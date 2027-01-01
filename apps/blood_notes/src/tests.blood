@@ -486,3 +486,80 @@ test "wave_b_settings_popover_and_dogfood_proof_cli" {
     args.push("proof_dir")
     assert(cli_find_render_dogfood_proof(args.view_of()) == .Some("proof_dir"))
 }
+
+test "region_snip_canvas_card_aspect_ratios_and_cancel" {
+    // Portrait 300x600 -> h > w, w/h within 2% of 0.5, cached, visible
+    let ui_p = runtime_ui_state_new()
+    let bgra_p = Vec.filled<u8>(300u64 * 600u64 * 4u64, 128u8)
+    let id_p = insert_captured_bgra_onto_canvas(mut ui_p, bgra_p, 300i32, 600i32, "cap_portrait.png")
+    let (vp_wp, vp_hp) = ui_canvas_vp_dims(ui_p)
+    let found_p = false
+    for i in 0u64..ui_p.canvas_board.cards.len() {
+        let c = ui_p.canvas_board.cards[i]
+        if c.id == id_p {
+            found_p = true
+            assert(c.kind == vitae_doc.CanvasCardKind.ImageCard)
+            assert(c.h > c.w)
+            let ratio = c.w / c.h
+            assert(ratio >= 0.49 && ratio <= 0.51)
+        }
+    }
+    assert(found_p)
+    assert(match blood_win_text.per_card_bgra_find_index(mut ui_p.image_cache, "cap_portrait.png") { .Some(_) => true, .None => false })
+    assert(vitae_doc.canvas_is_card_visible(ui_p.canvas_board, id_p, vp_wp, vp_hp))
+
+    // Square 240x240 -> w == 240.0 && h == 240.0, cached, visible
+    let ui_s = runtime_ui_state_new()
+    let bgra_s = Vec.filled<u8>(240u64 * 240u64 * 4u64, 128u8)
+    let id_s = insert_captured_bgra_onto_canvas(mut ui_s, bgra_s, 240i32, 240i32, "cap_square.png")
+    let (vp_ws, vp_hs) = ui_canvas_vp_dims(ui_s)
+    let found_s = false
+    for i in 0u64..ui_s.canvas_board.cards.len() {
+        let c = ui_s.canvas_board.cards[i]
+        if c.id == id_s {
+            found_s = true
+            assert(c.kind == vitae_doc.CanvasCardKind.ImageCard)
+            assert(c.w == 240.0 && c.h == 240.0)
+        }
+    }
+    assert(found_s)
+    assert(match blood_win_text.per_card_bgra_find_index(mut ui_s.image_cache, "cap_square.png") { .Some(_) => true, .None => false })
+    assert(vitae_doc.canvas_is_card_visible(ui_s.canvas_board, id_s, vp_ws, vp_hs))
+
+    // Wide 1200x400 -> w > h, w/h within 2% of 3.0, w <= 640.0, cached, visible
+    let ui_w = runtime_ui_state_new()
+    let bgra_w = Vec.filled<u8>(1200u64 * 400u64 * 4u64, 128u8)
+    let id_w = insert_captured_bgra_onto_canvas(mut ui_w, bgra_w, 1200i32, 400i32, "cap_wide.png")
+    let (vp_ww, vp_hw) = ui_canvas_vp_dims(ui_w)
+    let found_w = false
+    for i in 0u64..ui_w.canvas_board.cards.len() {
+        let c = ui_w.canvas_board.cards[i]
+        if c.id == id_w {
+            found_w = true
+            assert(c.kind == vitae_doc.CanvasCardKind.ImageCard)
+            assert(c.w > c.h)
+            assert(c.w <= 640.0)
+            let ratio = c.w / c.h
+            assert(ratio >= 2.94 && ratio <= 3.06)
+        }
+    }
+    assert(found_w)
+    assert(match blood_win_text.per_card_bgra_find_index(mut ui_w.image_cache, "cap_wide.png") { .Some(_) => true, .None => false })
+    assert(vitae_doc.canvas_is_card_visible(ui_w.canvas_board, id_w, vp_ww, vp_hw))
+
+    // Cancelled snip -> adds 0 cards, returns false, toast_title == "Screenshot Cancelled"
+    let ui_c = runtime_ui_state_new()
+    let cards_before = ui_c.canvas_board.cards.len()
+    let empty_rect = blood_win_wgc.SnipRect { x: 0i32, y: 0i32, width: 0i32, height: 0i32 }
+    let empty_bgra: Vec<u8> = Vec.new<u8>()
+    let cancelled = blood_win_wgc.SnipResult {
+        outcome: blood_win_wgc.SnipOutcome.Cancelled,
+        rect: empty_rect,
+        bgra: empty_bgra,
+        error_msg: "",
+    }
+    let applied = apply_snip_result_to_ui(mut ui_c, cancelled, "")
+    assert(!applied)
+    assert(ui_c.canvas_board.cards.len() == cards_before)
+    assert(ui_c.toast_title == "Screenshot Cancelled")
+}

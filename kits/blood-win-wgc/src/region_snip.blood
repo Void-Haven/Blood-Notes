@@ -538,11 +538,12 @@ priv fn rs_paint_overlay(hwnd: u64, st: u64) needs { RegionSnipWin32, std.Unsafe
     } else {
         // Sleek top-center hint pill on primary monitor
         let vx = rs_rd_u64(st + RS_ST_VX).to_i32()
+        let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
         let primary_w = RegionSnipWin32.get_system_metrics(RS_SM_CXSCREEN)
         let pill_w = 460i32
         let pill_h = 34i32
         let px = (0i32 - vx) + (primary_w - pill_w) / 2i32
-        let py = 24i32
+        let py = (0i32 - vy) + 24i32
         let br_bg = RegionSnipWin32.create_solid_brush(RS_COL_BADGE_BG)
         let pen_b = RegionSnipWin32.create_pen(RS_PS_SOLID, 1i32, RS_COL_BADGE_BORDER)
         let old_p = RegionSnipWin32.select_object(target, pen_b)
@@ -611,6 +612,9 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
             return 0i64
         }
         if msg == RS_WM_LBUTTONUP {
+            if rs_rd_u64(st + RS_ST_DRAGGING) == 0u64 {
+                return 0i64
+            }
             let vx = rs_rd_u64(st + RS_ST_VX).to_i32()
             let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
             let vw = rs_rd_u64(st + RS_ST_VW).to_i32()
