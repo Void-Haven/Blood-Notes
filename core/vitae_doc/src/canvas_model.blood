@@ -182,6 +182,48 @@ pub fn canvas_add_image_card(
     id
 }
 
+pub fn canvas_add_image_card_sized(
+    mut board: CanvasBoard,
+    wx: f64,
+    wy: f64,
+    card_w: f64,
+    card_h: f64,
+    asset_sha256: str,
+    caption: str,
+) -> str {
+    let id = next_id(mut board, "img")
+    let eff_w = if card_w > 1.0 { card_w } else { 1.0 }
+    let eff_h = if card_h > 1.0 { card_h } else { 1.0 }
+    let ratio = eff_w / eff_h
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.ImageCard,
+        x: wx,
+        y: wy,
+        w: eff_w,
+        h: eff_h,
+        aspect_locked: true,
+        aspect_ratio: ratio,
+        title: caption.clone(),
+        body: "",
+        notes: "",
+        link: "",
+        asset_sha256: asset_sha256.clone(),
+        thumb_sha256: "",
+        source_text: "",
+        target_text: "",
+        duration_ms: 0u64,
+        img_zoom: 1.0,
+        img_pan_x: 0.0,
+        img_pan_y: 0.0,
+        video_pos_ms: 0u64,
+        video_volume: 1.0,
+        video_muted: false,
+        video_loop: false,
+    })
+    id
+}
+
 pub fn canvas_add_video_card(
     mut board: CanvasBoard,
     wx: f64,

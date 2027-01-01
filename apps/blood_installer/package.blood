@@ -1,6 +1,6 @@
 Package {
     name: "blood_installer",
-    version: "26.0.2",
+    version: "26.0.4",
     entry: "blood_installer.main",
     deps: [
         Dep { name: "blood_win_installer_kit", allow_ffi: true },

@@ -93,6 +93,7 @@ priv fn ui_sync_voice_engine(hwnd: u64, mut ui: RuntimeUiState) -> bool needs {
 
 pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
+    blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
@@ -103,7 +104,7 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
     ui.app.shell.last_action_id = action_id
 
     if action_id == ACTION_SCREENSHOT {
-        action_capture_screenshot(mut ui)
+        action_capture_screenshot(hwnd, mut ui)
         return
     }
     if action_id == ACTION_TRANSLATE_REGION {

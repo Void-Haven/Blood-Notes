@@ -188,7 +188,82 @@ priv fn capture_desktop_bgra_fast(cap_w: i32, cap_h: i32) -> Option<Vec<u8>> nee
     .Some(bgra)
 }
 
-pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe } {
+pub fn insert_captured_bgra_onto_canvas(mut ui: RuntimeUiState, bgra: Vec<u8>, img_w: i32, img_h: i32, out_path: str) -> str {
+    let (card_w, card_h) = blood_win_wgc.compute_canvas_card_size(img_w, img_h, 640i32, 480i32, 120i32)
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), img_w, img_h, bgra)
+    let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${img_w}x${img_h})")
+    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, card_w.to_f64(), card_h.to_f64(), vp_w, vp_h)
+    let card_id = vitae_doc.canvas_add_image_card_sized(
+        mut ui.canvas_board,
+        cx,
+        cy,
+        card_w.to_f64(),
+        card_h.to_f64(),
+        out_path.clone(),
+        "Screenshot (${img_w}x${img_h})",
+    )
+    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, card_id, vp_w, vp_h)
+    ui.selected_card_id = card_id.clone()
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    ui_show_toast(mut ui, "Screenshot (${img_w}x${img_h})", out_path)
+    card_id
+}
+
+pub fn apply_snip_result_to_ui(mut ui: RuntimeUiState, snip: blood_win_wgc.SnipResult, out_path: str) -> bool {
+    match snip.outcome {
+        .Cancelled => {
+            ui_show_toast(mut ui, "Screenshot Cancelled", "Selection cancelled")
+            false
+        }
+        .Failed => {
+            ui_show_toast(mut ui, "Screenshot Failed", snip.error_msg)
+            false
+        }
+        .Selected => {
+            let _ = insert_captured_bgra_onto_canvas(mut ui, snip.bgra, snip.rect.width, snip.rect.height, out_path)
+            true
+        }
+    }
+}
+
+pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
+    BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+    blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe,
+} {
+    if hwnd != 0u64 {
+        let _ = BnWin32Ui.ShowWindow(hwnd, 0i32)
+        BnSapiWinApi.Sleep(120u32)
+        let snip = blood_win_wgc.capture_region_interactive(hwnd)
+        let _ = BnWin32Ui.ShowWindow(hwnd, 5i32)
+        let _ = BnWin32Ui.SetForegroundWindow(hwnd)
+        let _ = BnWin32Ui.InvalidateRect(hwnd, 0u64, 0i32)
+
+        match snip.outcome {
+            .Cancelled => {
+                let _ = apply_snip_result_to_ui(mut ui, snip, "")
+                return
+            }
+            .Failed => {
+                let _ = apply_snip_result_to_ui(mut ui, snip, "")
+                return
+            }
+            .Selected => {
+                let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+                    .Some(v) => "${v}\\BloodNotes\\assets"
+                    .None => "assets"
+                }
+                let _ = blood_win_storage.ensure_dir_all(base_dir)
+                let qpc = blood_win_storage.qpc_now()
+                let out_path = "${base_dir}\\cap_${qpc}.png"
+                let _ = insert_captured_bgra_onto_canvas(mut ui, snip.bgra.clone(), snip.rect.width, snip.rect.height, out_path.clone())
+                let _ = spawn_bg_png_save(snip.bgra.view_of(), snip.rect.width, snip.rect.height, out_path, 0u64)
+                return
+            }
+        }
+    }
+
     let sw = BnActionWin32.GetSystemMetrics(BN_SM_CXSCREEN)
     let sh = BnActionWin32.GetSystemMetrics(BN_SM_CYSCREEN)
     if sw <= 0i32 || sh <= 0i32 {
@@ -215,23 +290,7 @@ pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, 
     let out_path = "${base_dir}\\cap_${qpc}.png"
 
     // Optimistic preview insert (< 25ms UI thread block!) via per-card LRU cache
-    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), cap_w, cap_h, bgra.clone())
-    let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${cap_w}x${cap_h})")
-    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
-    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
-    let card_id = vitae_doc.canvas_add_image_card(
-        mut ui.canvas_board,
-        cx,
-        cy,
-        cap_w.to_u32(),
-        cap_h.to_u32(),
-        out_path.clone(),
-        "Screenshot (${cap_w}x${cap_h})",
-    )
-    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, card_id, vp_w, vp_h)
-    ui.selected_card_id = card_id
-    ui.last_edit_kind = LAST_EDIT_CANVAS
-    ui_show_toast(mut ui, "Screenshot Captured", out_path.clone())
+    let _ = insert_captured_bgra_onto_canvas(mut ui, bgra.clone(), cap_w, cap_h, out_path.clone())
 
     // Offload PNG encode + atomic write to background worker thread
     let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, out_path, 0u64)

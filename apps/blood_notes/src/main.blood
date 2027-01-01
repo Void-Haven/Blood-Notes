@@ -37,7 +37,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     if cli_has_e2e_full(args.view_of()) {
         let rc = provide { std.Unsafe } {
             provide {
-                BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+                BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+                blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
                 blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
                 blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
                 blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
@@ -82,7 +83,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     // CLI fast-path: live Windows SAPI5 dictation & command probe.
     if cli_has_probe_sapi_live(args.view_of()) {
         let rc = provide { std.Unsafe } {
-            provide { BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym } {
+            provide { BnWin32Ui, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym } {
                 run_probe_sapi_live()
             }
         }
@@ -139,6 +140,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             BnSapiVtbl,
             BnSapiThreadSym,
             BnPngThreadSym,
+            blood_win_wgc.RegionSnipWin32,
+            blood_win_wgc.RegionSnipWndProcSym,
             blood_win_storage.WinStorageIo,
             blood_win_storage.WinBCrypt,
             blood_win_text.GfxWinApi,

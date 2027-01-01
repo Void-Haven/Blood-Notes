@@ -4,7 +4,7 @@
 namespace blood_installer
 
 pub const APP_NAME: str = "Blood Notes"
-pub const APP_VERSION: str = "26.00.3"
+pub const APP_VERSION: str = "26.00.4"
 pub const EMBEDDED_PAYLOAD_RES_ID: u32 = 101u32
 const MAX_PAYLOAD_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 pub const APP_PUBLISHER: str = "Void-Haven"

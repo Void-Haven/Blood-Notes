@@ -5,7 +5,7 @@
 <p><em>Native Windows 11 infinite-canvas notes, live in-place media, offline dictation, OCR translate, and freehand ink — written in 100% pure Blood.</em></p>
 
 <p>
-  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v26.00.3" src="https://img.shields.io/badge/release-v26.00.3-2ea44f?style=flat-square" /></a>
+  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v26.00.4" src="https://img.shields.io/badge/release-v26.00.4-2ea44f?style=flat-square" /></a>
   <a href="https://github.com/Void-Haven/Blood-Notes"><img alt="100% Pure Blood 0.0.26" src="https://img.shields.io/badge/100%25_pure_Blood-0.0.26-8B0000?style=flat-square" /></a>
   <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows_11-x64-0078D4?style=flat-square" /></a>
   <a href="#benchmarks"><img alt="Idle RAM ~3.55 MB" src="https://img.shields.io/badge/idle_RAM-~3.55_MB-1f6feb?style=flat-square" /></a>
@@ -80,7 +80,7 @@ A single unified workspace with `25%–300%` cursor-anchored zoom (`Ctrl+Wheel`)
 
 ### Live In-Place Video & Images
 - **Video cards (`kits/blood-win-media`):** Record real multi-frame H.264 MP4 clips (`rec_*.mp4` via `IMFSinkWriter`) or drag-and-drop MP4 files and play them **right on the canvas** via `IMFSourceReader` + A/V clock + WASAPI audio. Includes Play/Pause, Seek bar with `mm:ss` timestamp, Volume, Mute, Loop, single-active-audio focus, off-screen and minimize auto-pause, and double-click full-window mode (`Esc` to return).
-- **Image cards (`kits/blood-win-text`):** Instant screenshots (`cap_*.png`) and dropped photos decode at full resolution via Windows Imaging Component (WIC) with full EXIF orientation (`1–8`), per-card LRU caching, per-card wheel zoom (`1x–8x`), drag pan, aspect-locked corner resize handles (`Shift` for free resize), and double-click full-window lightbox (`Esc` to return).
+- **Image cards (`kits/blood-win-text`):** Interactive multi-monitor drag-to-select screenshot snipping (`Ctrl+Shift+S`, toolbar button, or voice `"screenshot"` -> `cap_*.png`) and dropped photos decode at full resolution via Windows Imaging Component (WIC) with full EXIF orientation (`1–8`), per-card LRU caching, per-card wheel zoom (`1x–8x`), drag pan, aspect-locked corner resize handles (`Shift` for free resize), and double-click full-window lightbox (`Esc` to return).
 
 ### Word-Style Flowchart Ribbon & 8-Color Ink Engine
 - **Flowchart Ribbon:** Click-to-place Start Pill, Step Box, Decision Diamond, Service Box, End Pill, and labeled `YES`/`NO` arrows. Switch between `Free | Spine | Grid` layout modes, select nodes directly, and delete with the top-right `×` button or `Delete` key with full `Ctrl+Z` undo.
@@ -125,6 +125,7 @@ flowchart TB
 | `Delete` / `×` | Delete selected flowchart node or card |
 | `Ctrl+Z` | Undo last canvas, flowchart, or ink action |
 | `Ctrl+S` | Save current `.vitae` archive |
+| `Ctrl+Shift+S` | Interactive multi-monitor drag-to-select screenshot snip |
 | `Ctrl+Shift+M` | Global microphone kill-switch |
 | `Ctrl+Shift+O` | Capture and translate (`"translate this"`) |
 

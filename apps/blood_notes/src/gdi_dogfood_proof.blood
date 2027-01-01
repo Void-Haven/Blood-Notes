@@ -167,7 +167,7 @@ pub fn run_render_dogfood_proof(out_dir: str) -> u8 needs {
     ui.canvas_board.camera = vitae_doc.CanvasCamera { cam_x: 0.0, cam_y: 0.0, zoom: 0.85 }
 
     // 1. TWO transparent click-anywhere notes placed at different world coordinates
-    let note1_txt = "Blood Notes v26.00.2\nTrue infinite 2D canvas\nZero dots, crisp ClearType\nClick anywhere to type!"
+    let note1_txt = "Blood Notes v${APP_VERSION}\nTrue infinite 2D canvas\nZero dots, crisp ClearType\nClick anywhere to type!"
     let id_note1 = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, 28.0, 26.0, note1_txt.clone())
     if ui.canvas_board.cards.len() > 0u64 {
         ui.canvas_board.cards[0u64].w = 390.0
