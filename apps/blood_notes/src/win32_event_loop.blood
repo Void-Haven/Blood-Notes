@@ -167,6 +167,7 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
     std.Unsafe,
 } {
     let dirty = false
+    let did_screenshot_this_pass = false
     while true {
         let head = mb_rd_u64(mb + BN_MB_OFF_HEAD)
         let tail = mb_rd_u64(mb + BN_MB_OFF_TAIL)
@@ -284,7 +285,14 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
             ui_auto_pause_if_video_offscreen(mut ui)
             dirty = true
         } else if kind == BN_EV_HOTKEY {
-            dispatch_hotkey_event(hwnd, mut ui, wp)
+            if wp == 1u64 {
+                if !did_screenshot_this_pass {
+                    did_screenshot_this_pass = true
+                    dispatch_hotkey_event(hwnd, mut ui, wp)
+                }
+            } else {
+                dispatch_hotkey_event(hwnd, mut ui, wp)
+            }
             dirty = true
         } else if kind == BN_EV_DROPFILES {
             action_handle_dropfiles(mut ui, wp)
@@ -304,7 +312,14 @@ priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool
                                     ui.app.status_message = "Dictated: ${vev.text}"
                                 }
                             } else if vev.kind == BN_VOICE_EV_COMMAND {
-                                action_dispatch(hwnd, mut ui, vev.cmd_id.to_u32())
+                                if vev.cmd_id.to_u32() == ACTION_SCREENSHOT {
+                                    if !did_screenshot_this_pass {
+                                        did_screenshot_this_pass = true
+                                        action_dispatch(hwnd, mut ui, vev.cmd_id.to_u32())
+                                    }
+                                } else {
+                                    action_dispatch(hwnd, mut ui, vev.cmd_id.to_u32())
+                                }
                             } else if vev.kind == BN_VOICE_EV_ERROR {
                                 ui.app.shell.dictation_active = false
                                 ui.app.shell.voice_state = VoiceGrammarState.Idle

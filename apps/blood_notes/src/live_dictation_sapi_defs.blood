@@ -72,6 +72,9 @@ priv const SCTX_OFF_CMD_ENABLED: u64   = 200u64
 priv const SCTX_OFF_PROBE_REQ: u64     = 208u64
 priv const SCTX_OFF_PROBE_BITS: u64    = 216u64
 priv const SCTX_OFF_PROBE_DONE: u64    = 224u64
+priv const SCTX_OFF_CMD_BUSY: u64      = 232u64
+priv const SCTX_OFF_LAST_CMD_ID: u64   = 240u64
+priv const SCTX_OFF_LAST_CMD_TICK: u64 = 248u64
 priv const SCTX_OFF_QUEUE: u64         = 256u64
 
 priv const SCTX_QUEUE_CAP: u64         = 32u64
@@ -263,6 +266,13 @@ pub fn match_live_voice_command(raw: str) -> Option<u32> {
     match_voice_command(norm)
 }
 
+pub fn voice_command_should_debounce(last_cmd: u64, last_tick: u64, cmd: u64, now: u64, window_ms: u64) -> bool {
+    if last_cmd == 0u64 || cmd != last_cmd {
+        return false
+    }
+    now >= last_tick && (now - last_tick) < window_ms
+}
+
 priv fn bn_sapi_command_phrases() -> Vec<str> {
     let p = Vec.new<str>()
     p.push("screenshot")
@@ -321,27 +331,55 @@ pub fn dictation_pop_event(ctx: u64) -> Option<VoiceQueueEvent> needs { std.Unsa
     }
     let head = sctx_rd_u64(ctx + SCTX_OFF_HEAD)
     let tail = sctx_rd_u64(ctx + SCTX_OFF_TAIL)
-    if tail == head {
-        return .None
+    while tail != head {
+        let slot = ctx + SCTX_OFF_QUEUE + (tail * SCTX_SLOT_BYTES)
+        let kind = sctx_rd_u64(slot + 0u64)
+        let cmd_id = sctx_rd_u64(slot + 8u64)
+        let n = sctx_rd_u64(slot + 16u64)
+        let next_tail = (tail + 1u64) % SCTX_QUEUE_CAP
+        if kind == 0u64 {
+            sctx_wr_u64(ctx + SCTX_OFF_TAIL, next_tail)
+            tail = next_tail
+        } else {
+            let safe_n = if n > SCTX_SLOT_TEXT_MAX { SCTX_SLOT_TEXT_MAX } else { n }
+            let out = std.bytes.Bytes.with_capacity(safe_n)
+            let i: u64 = 0u64
+            while i < safe_n {
+                out.push_byte(sctx_rd_u8(slot + 24u64 + i))
+                i += 1u64
+            }
+            sctx_wr_u64(ctx + SCTX_OFF_TAIL, next_tail)
+            let txt = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+            return .Some(VoiceQueueEvent {
+                kind: kind,
+                cmd_id: cmd_id,
+                text: txt,
+            })
+        }
     }
-    let slot = ctx + SCTX_OFF_QUEUE + (tail * SCTX_SLOT_BYTES)
-    let kind = sctx_rd_u64(slot + 0u64)
-    let cmd_id = sctx_rd_u64(slot + 8u64)
-    let n = sctx_rd_u64(slot + 16u64)
-    let safe_n = if n > SCTX_SLOT_TEXT_MAX { SCTX_SLOT_TEXT_MAX } else { n }
-    let out = std.bytes.Bytes.with_capacity(safe_n)
-    let i: u64 = 0u64
-    while i < safe_n {
-        out.push_byte(sctx_rd_u8(slot + 24u64 + i))
-        i += 1u64
+    .None
+}
+
+pub fn dictation_set_command_busy(ctx: u64, busy: bool) needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
     }
-    sctx_wr_u64(ctx + SCTX_OFF_TAIL, (tail + 1u64) % SCTX_QUEUE_CAP)
-    let txt = try { out.to_str()? } catch { std.Malformed { .. } => "" }
-    .Some(VoiceQueueEvent {
-        kind: kind,
-        cmd_id: cmd_id,
-        text: txt,
-    })
+    sctx_wr_u64(ctx + SCTX_OFF_CMD_BUSY, if busy { 1u64 } else { 0u64 })
+}
+
+pub fn dictation_drain_command(ctx: u64, cmd_id: u64) needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
+    }
+    let head = sctx_rd_u64(ctx + SCTX_OFF_HEAD)
+    let idx = sctx_rd_u64(ctx + SCTX_OFF_TAIL)
+    while idx != head {
+        let slot = ctx + SCTX_OFF_QUEUE + (idx * SCTX_SLOT_BYTES)
+        if sctx_rd_u64(slot + 0u64) == BN_VOICE_EV_COMMAND && sctx_rd_u64(slot + 8u64) == cmd_id {
+            sctx_wr_u64(slot + 0u64, 0u64)
+        }
+        idx = (idx + 1u64) % SCTX_QUEUE_CAP
+    }
 }
 
 pub fn dictation_set_echo_gate(ctx: u64, gated: bool) needs { std.Unsafe } {

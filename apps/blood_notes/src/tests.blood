@@ -563,3 +563,40 @@ test "region_snip_canvas_card_aspect_ratios_and_cancel" {
     assert(ui_c.canvas_board.cards.len() == cards_before)
     assert(ui_c.toast_title == "Screenshot Cancelled")
 }
+
+test "voice_command_debounce_and_snip_reentrancy_guard" {
+    let ss = ACTION_SCREENSHOT.to_u64()
+    let nn = ACTION_NEW_NOTE.to_u64()
+
+    // First command (last_cmd == 0) is always allowed
+    assert(!voice_command_should_debounce(0u64, 1000u64, ss, 1000u64, 2500u64))
+
+    // Duplicate ACTION_SCREENSHOT within 2500ms is rejected
+    assert(voice_command_should_debounce(ss, 1000u64, ss, 1000u64, 2500u64))
+    assert(voice_command_should_debounce(ss, 1000u64, ss, 1500u64, 2500u64))
+    assert(voice_command_should_debounce(ss, 1000u64, ss, 3499u64, 2500u64))
+
+    // Duplicate ACTION_SCREENSHOT at or after 2500ms is allowed
+    assert(!voice_command_should_debounce(ss, 1000u64, ss, 3500u64, 2500u64))
+    assert(!voice_command_should_debounce(ss, 1000u64, ss, 4000u64, 2500u64))
+
+    // Different command immediately after ACTION_SCREENSHOT is allowed
+    assert(!voice_command_should_debounce(ss, 1000u64, nn, 1100u64, 2500u64))
+
+    // ui.snip_in_progress = true short-circuits action_capture_screenshot without adding a card
+    let ui = runtime_ui_state_new()
+    assert(!ui.snip_in_progress)
+    assert(ui.last_snip_end_tick == 0u64)
+    let cards_before = ui.canvas_board.cards.len()
+    ui.snip_in_progress = true
+    provide { std.Unsafe } {
+        provide {
+            BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+            blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+            blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
+        } {
+            action_capture_screenshot(0u64, mut ui)
+        }
+    }
+    assert(ui.canvas_board.cards.len() == cards_before)
+}

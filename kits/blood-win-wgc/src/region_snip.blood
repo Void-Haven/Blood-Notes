@@ -818,6 +818,8 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
 
             let msg_buf = Vec.with_capacity<u8>(48u64)
             for _ in 0u64..48u64 { msg_buf.push(0u8) }
+            while RegionSnipWin32.peek_message_w(msg_buf.view_of(), hwnd, 0x0100u32, 0x0109u32, RS_PM_REMOVE) != 0i32 {}
+            while RegionSnipWin32.peek_message_w(msg_buf.view_of(), hwnd, 0x0200u32, 0x020Eu32, RS_PM_REMOVE) != 0i32 {}
             while rs_rd_u64(st + RS_ST_DONE) == 0u64 {
                 let got = RegionSnipWin32.peek_message_w(msg_buf.view_of(), 0u64, 0u32, 0u32, RS_PM_REMOVE)
                 if got != 0i32 {

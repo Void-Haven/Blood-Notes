@@ -423,8 +423,18 @@ pub fn bn_dictation_thread(ctx: u64) -> u32 {
                                         // Commands ALWAYS fire immediately and are never typed into notes!
                                         match match_live_voice_command(spoken) {
                                             .Some(cmd_id) => {
-                                                if cmd_on && (gram_id == 1u64 || rule_conf >= -1i8) {
-                                                    sctx_push_event(ctx, BN_VOICE_EV_COMMAND, cmd_id.to_u64(), spoken)
+                                                let cmd_busy = sctx_rd_u64(ctx + SCTX_OFF_CMD_BUSY) != 0u64
+                                                let gram_ok = gram_id == 1u64 || rule_conf >= SAPI_SP_NORMAL_CONFIDENCE
+                                                if cmd_on && !cmd_busy && gram_ok {
+                                                    let cid_u64 = cmd_id.to_u64()
+                                                    let now_ms = BnSapiWinApi.GetTickCount64()
+                                                    let last_cmd = sctx_rd_u64(ctx + SCTX_OFF_LAST_CMD_ID)
+                                                    let last_tick = sctx_rd_u64(ctx + SCTX_OFF_LAST_CMD_TICK)
+                                                    if !voice_command_should_debounce(last_cmd, last_tick, cid_u64, now_ms, 2500u64) {
+                                                        sctx_wr_u64(ctx + SCTX_OFF_LAST_CMD_ID, cid_u64)
+                                                        sctx_wr_u64(ctx + SCTX_OFF_LAST_CMD_TICK, now_ms)
+                                                        sctx_push_event(ctx, BN_VOICE_EV_COMMAND, cid_u64, spoken)
+                                                    }
                                                 }
                                             }
                                             .None => {
