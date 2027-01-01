@@ -1,0 +1,312 @@
+// Minimal self-contained ONNX Runtime OrtApi(17) FFI shim for Blood 0.0.26 Win64.
+// Zero hardcoded machine-local paths: reads BLOOD_ORT_DLL from environment.
+// Enforces explicit-path loading and ORT version >= 1.18.
+// Separates @indirect vtable service declarations from any @c_fn callbacks.
+
+pub extern service OrtKernelApi {
+    fn LoadLibraryA(lpLibFileName: u64) -> u64 = "LoadLibraryA"
+    fn FreeLibrary(hLibModule: u64) -> i32 = "FreeLibrary"
+    fn GetProcAddress(hModule: u64, lpProcName: u64) -> u64 = "GetProcAddress"
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    fn GetEnvironmentVariableA(lpName: u64, lpBuffer: u64, nSize: u32) -> u32 = "GetEnvironmentVariableA"
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    fn HeapAlloc(hHeap: u64, dwFlags: u32, dwBytes: u64) -> u64 = "HeapAlloc"
+    fn HeapFree(hHeap: u64, dwFlags: u32, lpMem: u64) -> i32 = "HeapFree"
+}
+
+pub extern service OrtPsapi {
+    fn K32GetProcessMemoryInfo(hProcess: u64, ppsmemCounters: u64, cb: u32) -> i32 = "K32GetProcessMemoryInfo"
+}
+
+pub extern service OrtVtbl {
+    @indirect fn get_api(fn_ptr: u64, version: u32) -> u64
+    @indirect fn get_version_string(fn_ptr: u64) -> u64
+    @indirect fn release_ptr(fn_ptr: u64, ptr: u64)
+    @indirect fn create_env(fn_ptr: u64, log_level: i32, log_id: u64, out: u64) -> u64
+    @indirect fn create_session_options(fn_ptr: u64, out: u64) -> u64
+    @indirect fn set_intra_op_threads(fn_ptr: u64, opts: u64, threads: i32) -> u64
+    @indirect fn add_session_config_entry(fn_ptr: u64, opts: u64, key: u64, val: u64) -> u64
+    @indirect fn create_session(fn_ptr: u64, env: u64, model_path: u64, opts: u64, out: u64) -> u64
+    @indirect fn create_cpu_memory_info(fn_ptr: u64, alloc_type: i32, mem_type: i32, out: u64) -> u64
+    @indirect fn create_tensor_f32(
+        fn_ptr: u64,
+        mem_info: u64,
+        data: u64,
+        data_len: u64,
+        shape: u64,
+        shape_len: u64,
+        elem_type: i32,
+        out: u64,
+    ) -> u64
+    @indirect fn run(
+        fn_ptr: u64,
+        session: u64,
+        run_opts: u64,
+        input_names: u64,
+        inputs: u64,
+        input_len: u64,
+        output_names: u64,
+        output_names_len: u64,
+        outputs: u64,
+    ) -> u64
+    @indirect fn get_tensor_mutable_data(fn_ptr: u64, value: u64, out: u64) -> u64
+    @indirect fn get_tensor_type_and_shape(fn_ptr: u64, value: u64, out: u64) -> u64
+    @indirect fn get_dimensions_count(fn_ptr: u64, info: u64, out: u64) -> u64
+    @indirect fn get_dimensions(fn_ptr: u64, info: u64, dim_values: u64, dim_values_len: u64) -> u64
+    @indirect fn get_error_message(fn_ptr: u64, status: u64) -> u64
+}
+
+pub const ORT_API_VERSION: u32 = 17u32
+pub const ORT_MIN_MAJOR: u32 = 1u32
+pub const ORT_MIN_MINOR: u32 = 18u32
+pub const ORT_TENSOR_ELEMENT_DATA_TYPE_FLOAT: i32 = 1
+pub const ORT_LOGGING_LEVEL_WARNING: i32 = 2
+pub const ORT_ARENA_ALLOCATOR: i32 = 0
+pub const ORT_MEM_TYPE_DEFAULT: i32 = 0
+
+// PROCESS_MEMORY_COUNTERS_EX is 80 bytes on Win64; PrivateUsage is at offset 72.
+@repr(C)
+pub struct ProcessMemoryCountersEx {
+    pub cb: u32,
+    pub page_fault_count: u32,
+    pub peak_working_set_size: u64,
+    pub working_set_size: u64,
+    pub quota_peak_paged_pool_usage: u64,
+    pub quota_paged_pool_usage: u64,
+    pub quota_peak_non_paged_pool_usage: u64,
+    pub quota_non_paged_pool_usage: u64,
+    pub pagefile_usage: u64,
+    pub peak_pagefile_usage: u64,
+    pub private_usage: u64,
+}
+
+@derive(Eq, Copy)
+pub enum OrtError {
+    MissingEnvVar,
+    LoadLibraryFailed,
+    MissingGetApiBase,
+    NullApi,
+    VersionTooOld,
+    CreateEnvFailed,
+    CreateSessionOptionsFailed,
+    CreateSessionFailed,
+    RunFailed,
+    InvalidPath,
+}
+
+@derive(Copy)
+pub struct OrtRuntime {
+    pub module_handle: u64,
+    pub api_ptr: u64,
+    pub env_ptr: u64,
+    pub version_major: u32,
+    pub version_minor: u32,
+}
+
+priv fn read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(addr))
+}
+
+priv fn read_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+priv fn write_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(addr), val)
+}
+
+priv fn write_u32(addr: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(addr), val)
+}
+
+priv fn write_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(addr), val)
+}
+
+priv fn heap_alloc_zero(bytes: u64) -> u64 needs { std.Unsafe, OrtKernelApi } {
+    let heap = OrtKernelApi.GetProcessHeap()
+    OrtKernelApi.HeapAlloc(heap, 8u32, bytes)
+}
+
+priv fn heap_free(ptr: u64) needs { std.Unsafe, OrtKernelApi } {
+    if ptr != 0u64 {
+        let heap = OrtKernelApi.GetProcessHeap()
+        let _ = OrtKernelApi.HeapFree(heap, 0u32, ptr)
+    }
+}
+
+priv fn write_cstr(dst: u64, s: [u8]) needs { std.Unsafe } {
+    let n = s.len()
+    for i in 0u64..n {
+        write_u8(dst + i, s[i])
+    }
+    write_u8(dst + n, 0u8)
+}
+
+pub fn parse_semver_major_minor(ver_ptr: u64) -> (u32, u32) needs { std.Unsafe } {
+    if ver_ptr == 0u64 {
+        return (0u32, 0u32)
+    }
+    let major = 0u32
+    let minor = 0u32
+    let i = 0u64
+    while i < 16u64 {
+        let b = read_u8(ver_ptr + i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        major = major * 10u32 + (b - 48u8).to_u32()
+        i = i + 1u64
+    }
+    if read_u8(ver_ptr + i) == 46u8 {
+        i = i + 1u64
+        while i < 32u64 {
+            let b = read_u8(ver_ptr + i)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            minor = minor * 10u32 + (b - 48u8).to_u32()
+            i = i + 1u64
+        }
+    }
+    (major, minor)
+}
+
+pub fn is_version_supported(major: u32, minor: u32) -> bool {
+    if major > ORT_MIN_MAJOR {
+        return true
+    }
+    major == ORT_MIN_MAJOR && minor >= ORT_MIN_MINOR
+}
+
+pub fn query_private_usage_bytes() -> u64 needs { std.Unsafe, OrtKernelApi, OrtPsapi } {
+    let buf = heap_alloc_zero(80u64)
+    if buf == 0u64 {
+        return 0u64
+    }
+    write_u32(buf, 80u32)
+    let proc = OrtKernelApi.GetCurrentProcess()
+    let ok = OrtPsapi.K32GetProcessMemoryInfo(proc, buf, 80u32)
+    let priv_bytes = if ok != 0 { read_u64(buf + 72u64) } else { 0u64 }
+    heap_free(buf)
+    priv_bytes
+}
+
+pub fn load_ort_from_env() -> Result<OrtRuntime, OrtError> needs { std.Unsafe, OrtKernelApi, OrtVtbl } {
+    let name_buf = heap_alloc_zero(32u64)
+    let path_buf = heap_alloc_zero(1024u64)
+    if name_buf == 0u64 || path_buf == 0u64 {
+        heap_free(name_buf)
+        heap_free(path_buf)
+        return .Err(.MissingEnvVar)
+    }
+    // "BLOOD_ORT_DLL"
+    let env_name: [u8; 13] = [
+        66u8, 76u8, 79u8, 79u8, 68u8, 95u8,
+        79u8, 82u8, 84u8, 95u8,
+        68u8, 76u8, 76u8,
+    ]
+    write_cstr(name_buf, env_name[0u64..13u64])
+    let n = OrtKernelApi.GetEnvironmentVariableA(name_buf, path_buf, 1020u32)
+    heap_free(name_buf)
+    if n == 0u32 || n >= 1020u32 {
+        heap_free(path_buf)
+        return .Err(.MissingEnvVar)
+    }
+    let hmod = OrtKernelApi.LoadLibraryA(path_buf)
+    heap_free(path_buf)
+    if hmod == 0u64 {
+        return .Err(.LoadLibraryFailed)
+    }
+    let sym_buf = heap_alloc_zero(32u64)
+    // "OrtGetApiBase"
+    let sym_name: [u8; 13] = [
+        79u8, 114u8, 116u8, 71u8, 101u8, 116u8,
+        65u8, 112u8, 105u8, 66u8, 97u8, 115u8, 101u8,
+    ]
+    write_cstr(sym_buf, sym_name[0u64..13u64])
+    let get_base_fn = OrtKernelApi.GetProcAddress(hmod, sym_buf)
+    heap_free(sym_buf)
+    if get_base_fn == 0u64 {
+        let _ = OrtKernelApi.FreeLibrary(hmod)
+        return .Err(.MissingGetApiBase)
+    }
+    let base_ptr = OrtVtbl.get_api(get_base_fn, 0u32)
+    if base_ptr == 0u64 {
+        let _ = OrtKernelApi.FreeLibrary(hmod)
+        return .Err(.NullApi)
+    }
+    // OrtApiBase slot 0 = GetApi(version), slot 1 = GetVersionString()
+    let get_api_fn = read_u64(base_ptr)
+    let get_ver_fn = read_u64(base_ptr + 8u64)
+    let ver_str = OrtVtbl.get_version_string(get_ver_fn)
+    let (maj, min) = parse_semver_major_minor(ver_str)
+    if !is_version_supported(maj, min) {
+        let _ = OrtKernelApi.FreeLibrary(hmod)
+        return .Err(.VersionTooOld)
+    }
+    let api_ptr = OrtVtbl.get_api(get_api_fn, ORT_API_VERSION)
+    if api_ptr == 0u64 {
+        let _ = OrtKernelApi.FreeLibrary(hmod)
+        return .Err(.NullApi)
+    }
+    // OrtApi slot 3 = CreateEnv
+    let create_env_fn = read_u64(api_ptr + 24u64)
+    let log_id = heap_alloc_zero(16u64)
+    let id_bytes: [u8; 6] = [112u8, 112u8, 111u8, 99u8, 114u8, 54u8] // "ppocr6"
+    write_cstr(log_id, id_bytes[0u64..6u64])
+    let env_out = heap_alloc_zero(8u64)
+    let st = OrtVtbl.create_env(create_env_fn, ORT_LOGGING_LEVEL_WARNING, log_id, env_out)
+    heap_free(log_id)
+    if st != 0u64 {
+        heap_free(env_out)
+        let _ = OrtKernelApi.FreeLibrary(hmod)
+        return .Err(.CreateEnvFailed)
+    }
+    let env_ptr = read_u64(env_out)
+    heap_free(env_out)
+    .Ok(OrtRuntime {
+        module_handle: hmod,
+        api_ptr: api_ptr,
+        env_ptr: env_ptr,
+        version_major: maj,
+        version_minor: min,
+    })
+}
+
+pub fn create_cpu_session_options(api_ptr: u64, intra_threads: i32) -> Result<u64, OrtError> needs { std.Unsafe, OrtKernelApi, OrtVtbl } {
+    // OrtApi slot 10 = CreateSessionOptions
+    let create_opts_fn = read_u64(api_ptr + 80u64)
+    let opts_out = heap_alloc_zero(8u64)
+    let st = OrtVtbl.create_session_options(create_opts_fn, opts_out)
+    if st != 0u64 {
+        heap_free(opts_out)
+        return .Err(.CreateSessionOptionsFailed)
+    }
+    let opts = read_u64(opts_out)
+    heap_free(opts_out)
+    // OrtApi slot 14 = SetIntraOpNumThreads
+    let set_intra_fn = read_u64(api_ptr + 112u64)
+    let _ = OrtVtbl.set_intra_op_threads(set_intra_fn, opts, intra_threads)
+    // Enable memory arena shrinkage: memory.enable_memory_arena_shrinkage="cpu:0"
+    // OrtApi slot 149 = AddSessionConfigEntry (offset 149 * 8 = 1192)
+    let add_cfg_fn = read_u64(api_ptr + 1192u64)
+    if add_cfg_fn != 0u64 {
+        let k_buf = heap_alloc_zero(64u64)
+        let v_buf = heap_alloc_zero(16u64)
+        let key_bytes: [u8; 36] = [
+            109u8, 101u8, 109u8, 111u8, 114u8, 121u8, 46u8,
+            101u8, 110u8, 97u8, 98u8, 108u8, 101u8, 95u8,
+            109u8, 101u8, 109u8, 111u8, 114u8, 121u8, 95u8,
+            97u8, 114u8, 101u8, 110u8, 97u8, 95u8,
+            115u8, 104u8, 114u8, 105u8, 110u8, 107u8, 97u8, 103u8, 101u8,
+        ]
+        let val_bytes: [u8; 5] = [99u8, 112u8, 117u8, 58u8, 48u8] // "cpu:0"
+        write_cstr(k_buf, key_bytes[0u64..36u64])
+        write_cstr(v_buf, val_bytes[0u64..5u64])
+        let _ = OrtVtbl.add_session_config_entry(add_cfg_fn, opts, k_buf, v_buf)
+        heap_free(k_buf)
+        heap_free(v_buf)
+    }
+    .Ok(opts)
+}

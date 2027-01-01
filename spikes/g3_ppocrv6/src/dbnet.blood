@@ -1,0 +1,490 @@
+// Pure Blood 0.0.26 DBNet post-processing:
+// thresholding, iterative 4-connected component labeling, Andrew's monotone
+// chain convex hull, edge-aligned minimum-area rotated bounding box (OBB),
+// centroid-normal unclip, and reading-order sorting.
+
+@derive(Copy)
+pub struct Point2f {
+    pub x: f32,
+    pub y: f32,
+}
+
+@derive(Copy)
+pub struct QuadBox {
+    pub pts: [Point2f; 4],
+    pub score: f32,
+}
+
+@derive(Copy)
+pub struct DbNetParams {
+    pub thresh: f32,
+    pub box_thresh: f32,
+    pub unclip_ratio: f32,
+    pub min_size: f32,
+    pub max_candidates: u64,
+}
+
+pub fn default_params() -> DbNetParams {
+    DbNetParams {
+        thresh: 0.3,
+        box_thresh: 0.6,
+        unclip_ratio: 1.5,
+        min_size: 3.0,
+        max_candidates: 1000,
+    }
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let g: f64 = if x > 1.0 { x } else { 1.0 };
+    let i: u64 = 0;
+    while i < 24 {
+        let next = 0.5 * (g + x / g);
+        if abs_f64(next - g) <= 1e-12 * g {
+            return next;
+        }
+        g = next;
+        i = i + 1;
+    }
+    g
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+    sqrt_f64(x.to_f64()).to_f32()
+}
+
+fn cross_f64(o: Point2f, a: Point2f, b: Point2f) -> f64 {
+    let ax = (a.x - o.x).to_f64();
+    let ay = (a.y - o.y).to_f64();
+    let bx = (b.x - o.x).to_f64();
+    let by = (b.y - o.y).to_f64();
+    ax * by - ay * bx
+}
+
+fn point_less(a: Point2f, b: Point2f) -> bool {
+    if a.x < b.x {
+        true
+    } else if a.x > b.x {
+        false
+    } else {
+        a.y < b.y
+    }
+}
+
+fn sort_points_xy(mut pts: Vec<Point2f>) {
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    let i: u64 = 1;
+    while i < n {
+        let key = pts[i];
+        let j: u64 = i;
+        while j > 0 && point_less(key, pts[(j - 1)]) {
+            pts[j] = pts[(j - 1)];
+            j = j - 1;
+        }
+        pts[j] = key;
+        i = i + 1;
+    }
+}
+
+/// Andrew's monotone chain convex hull in CCW order.
+pub fn convex_hull(input: Vec<Point2f>) -> Vec<Point2f> {
+    let pts: Vec<Point2f> = Vec.new();
+    let n_in = input.len();
+    let k: u64 = 0;
+    while k < n_in {
+        pts.push(input[k]);
+        k = k + 1;
+    }
+    if pts.len() <= 2 {
+        return pts;
+    }
+    sort_points_xy(mut pts);
+
+    let lower: Vec<Point2f> = Vec.new();
+    let i: u64 = 0;
+    while i < pts.len() {
+        let p = pts[i];
+        while lower.len() >= 2 {
+            let l = lower.len();
+            if cross_f64(lower[(l - 2)], lower[(l - 1)], p) <= 0.0 {
+                let _ = lower.pop() ?? Point2f { x: 0.0, y: 0.0 };
+            } else {
+                break;
+            }
+        }
+        lower.push(p);
+        i = i + 1;
+    }
+
+    let upper: Vec<Point2f> = Vec.new();
+    let j: u64 = pts.len();
+    while j > 0 {
+        j = j - 1;
+        let p = pts[j];
+        while upper.len() >= 2 {
+            let l = upper.len();
+            if cross_f64(upper[(l - 2)], upper[(l - 1)], p) <= 0.0 {
+                let _ = upper.pop() ?? Point2f { x: 0.0, y: 0.0 };
+            } else {
+                break;
+            }
+        }
+        upper.push(p);
+    }
+
+    if lower.len() > 0 {
+        let _ = lower.pop() ?? Point2f { x: 0.0, y: 0.0 };
+    }
+    if upper.len() > 0 {
+        let _ = upper.pop() ?? Point2f { x: 0.0, y: 0.0 };
+    }
+    let m: u64 = 0;
+    while m < upper.len() {
+        lower.push(upper[m]);
+        m = m + 1;
+    }
+    lower
+}
+
+/// Orders 4 quad corners clockwise starting at top-left: [TL, TR, BR, BL].
+pub fn order_quad_cw(pts: [Point2f; 4]) -> [Point2f; 4] {
+    let work: [Point2f; 4] = pts;
+    // Sort by x ascending using simple bubble sort (4 elements).
+    let i: u64 = 0;
+    while i < 4 {
+        let j: u64 = i + 1;
+        while j < 4 {
+            if work[j].x < work[i].x {
+                let tmp = work[i];
+                work[i] = work[j];
+                work[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let (tl, bl) = if work[0].y <= work[1].y {
+        (work[0], work[1])
+    } else {
+        (work[1], work[0])
+    };
+    let (tr, br) = if work[2].y <= work[3].y {
+        (work[2], work[3])
+    } else {
+        (work[3], work[2])
+    };
+    [tl, tr, br, bl]
+}
+
+/// Computes minimum-area oriented bounding box by aligning with every hull edge.
+/// Returns (ordered_quad, short_side, long_side).
+pub fn min_area_rect(hull: Vec<Point2f>) -> ([Point2f; 4], f32, f32) {
+    let n = hull.len();
+    if n == 0 {
+        let z = Point2f { x: 0.0, y: 0.0 };
+        return ([z, z, z, z], 0.0, 0.0);
+    }
+    if n == 1 {
+        let p = hull[0];
+        return ([p, p, p, p], 0.0, 0.0);
+    }
+
+    let best_area: f64 = 1e300;
+    let best_short: f64 = 0.0;
+    let best_long: f64 = 0.0;
+    let z = Point2f { x: 0.0, y: 0.0 };
+    let best_quad: [Point2f; 4] = [z, z, z, z];
+
+    let i: u64 = 0;
+    while i < n {
+        let p0 = hull[i];
+        let p1 = hull[((i + 1) % n)];
+        let dx = (p1.x - p0.x).to_f64();
+        let dy = (p1.y - p0.y).to_f64();
+        let elen = sqrt_f64(dx * dx + dy * dy);
+        if elen > 1e-9 {
+            let ux = dx / elen;
+            let uy = dy / elen;
+            let vx = 0.0 - uy;
+            let vy = ux;
+
+            let min_u: f64 = 1e300;
+            let max_u: f64 = -1e300;
+            let min_v: f64 = 1e300;
+            let max_v: f64 = -1e300;
+
+            let k: u64 = 0;
+            while k < n {
+                let pk = hull[k];
+                let px = pk.x.to_f64();
+                let py = pk.y.to_f64();
+                let u = px * ux + py * uy;
+                let v = px * vx + py * vy;
+                if u < min_u { min_u = u; }
+                if u > max_u { max_u = u; }
+                if v < min_v { min_v = v; }
+                if v > max_v { max_v = v; }
+                k = k + 1;
+            }
+
+            let w = max_u - min_u;
+            let h = max_v - min_v;
+            let area = w * h;
+            if area < best_area {
+                best_area = area;
+                if w < h {
+                    best_short = w;
+                    best_long = h;
+                } else {
+                    best_short = h;
+                    best_long = w;
+                }
+                let c0 = Point2f {
+                    x: (min_u * ux + min_v * vx).to_f32(),
+                    y: (min_u * uy + min_v * vy).to_f32(),
+                };
+                let c1 = Point2f {
+                    x: (max_u * ux + min_v * vx).to_f32(),
+                    y: (max_u * uy + min_v * vy).to_f32(),
+                };
+                let c2 = Point2f {
+                    x: (max_u * ux + max_v * vx).to_f32(),
+                    y: (max_u * uy + max_v * vy).to_f32(),
+                };
+                let c3 = Point2f {
+                    x: (min_u * ux + max_v * vx).to_f32(),
+                    y: (min_u * uy + max_v * vy).to_f32(),
+                };
+                best_quad = order_quad_cw([c0, c1, c2, c3]);
+            }
+        }
+        i = i + 1;
+    }
+
+    (best_quad, best_short.to_f32(), best_long.to_f32())
+}
+
+fn quad_area_perimeter(q: [Point2f; 4]) -> (f32, f32) {
+    let area2: f64 = 0.0;
+    let perim: f64 = 0.0;
+    let i: u64 = 0;
+    while i < 4 {
+        let a = q[i];
+        let b = q[((i + 1) % 4)];
+        area2 = area2 + (a.x.to_f64()) * (b.y.to_f64()) - (b.x.to_f64()) * (a.y.to_f64());
+        let dx = (b.x - a.x).to_f64();
+        let dy = (b.y - a.y).to_f64();
+        perim = perim + sqrt_f64(dx * dx + dy * dy);
+        i = i + 1;
+    }
+    ((abs_f64(area2) * 0.5).to_f32(), perim.to_f32())
+}
+
+/// Unclips a quad outward from its centroid by distance = area * ratio / perimeter.
+pub fn unclip_quad(quad: [Point2f; 4], ratio: f32) -> [Point2f; 4] {
+    let (area, perim) = quad_area_perimeter(quad);
+    if perim <= 1e-6 || ratio <= 0.0 {
+        return quad;
+    }
+    let dist = (area * ratio / perim).to_f64();
+    let cx: f64 = 0.0;
+    let cy: f64 = 0.0;
+    let i: u64 = 0;
+    while i < 4 {
+        cx = cx + quad[i].x.to_f64();
+        cy = cy + quad[i].y.to_f64();
+        i = i + 1;
+    }
+    cx = cx * 0.25;
+    cy = cy * 0.25;
+
+    let out: [Point2f; 4] = quad;
+    i = 0;
+    while i < 4 {
+        let dx = (quad[i].x.to_f64()) - cx;
+        let dy = (quad[i].y.to_f64()) - cy;
+        let len = sqrt_f64(dx * dx + dy * dy);
+        if len > 1e-6 {
+            out[i] = Point2f {
+                x: (quad[i].x.to_f64() + dx / len * dist).to_f32(),
+                y: (quad[i].y.to_f64() + dy / len * dist).to_f32(),
+            };
+        }
+        i = i + 1;
+    }
+    order_quad_cw(out)
+}
+
+fn box_before(a: QuadBox, b: QuadBox) -> bool {
+    let ay = a.pts[0].y;
+    let by = b.pts[0].y;
+    let dy = abs_f32(ay - by);
+    if dy < 10.0 {
+        a.pts[0].x < b.pts[0].x
+    } else {
+        ay < by
+    }
+}
+
+fn sort_boxes_reading_order(mut boxes: Vec<QuadBox>) {
+    let n = boxes.len();
+    if n < 2 {
+        return;
+    }
+    let i: u64 = 1;
+    while i < n {
+        let key = boxes[i];
+        let j: u64 = i;
+        while j > 0 && box_before(key, boxes[(j - 1)]) {
+            boxes[j] = boxes[(j - 1)];
+            j = j - 1;
+        }
+        boxes[j] = key;
+        i = i + 1;
+    }
+}
+
+/// Extracts oriented text bounding boxes from a DBNet probability map.
+pub fn extract_boxes(prob: [f32], w: u64, h: u64, params: DbNetParams) -> Vec<QuadBox> {
+    let result: Vec<QuadBox> = Vec.new();
+    let total = w * h;
+    if w == 0 || h == 0 || (prob.len()) < total {
+        return result;
+    }
+
+    // 1. Threshold into binary mask (0 = bg, 1 = fg, 2 = visited).
+    let state: Vec<u8> = Vec.new();
+    let idx: u64 = 0;
+    while idx < total {
+        if prob[idx] > params.thresh {
+            state.push(1);
+        } else {
+            state.push(0);
+        }
+        idx = idx + 1;
+    }
+
+    // 2. Iterative 4-connected component labeling with explicit Vec stack.
+    let stack: Vec<u64> = Vec.new();
+    let candidates: u64 = 0;
+    let y: u64 = 0;
+    while y < h {
+        let x: u64 = 0;
+        while x < w {
+            let start = y * w + x;
+            if state[start] == 1 {
+                if candidates >= params.max_candidates {
+                    break;
+                }
+                candidates = candidates + 1;
+
+                let comp_pts: Vec<Point2f> = Vec.new();
+                let sum_score: f64 = 0.0;
+                let count: u64 = 0;
+
+                state[start] = 2;
+                stack.push(start);
+
+                while stack.len() > 0 {
+                    let cur = stack.pop() ?? 0;
+                    let cx = cur % w;
+                    let cy = cur / w;
+                    comp_pts.push(Point2f { x: cx.to_f32(), y: cy.to_f32() });
+                    sum_score = sum_score + prob[cur].to_f64();
+                    count = count + 1;
+
+                    if cx > 0 {
+                        let left = cur - 1;
+                        if state[left] == 1 {
+                            state[left] = 2;
+                            stack.push(left);
+                        }
+                    }
+                    if cx + 1 < w {
+                        let right = cur + 1;
+                        if state[right] == 1 {
+                            state[right] = 2;
+                            stack.push(right);
+                        }
+                    }
+                    if cy > 0 {
+                        let up = cur - w;
+                        if state[up] == 1 {
+                            state[up] = 2;
+                            stack.push(up);
+                        }
+                    }
+                    if cy + 1 < h {
+                        let down = cur + w;
+                        if state[down] == 1 {
+                            state[down] = 2;
+                            stack.push(down);
+                        }
+                    }
+                }
+
+                if count > 0 {
+                    let mean_score = (sum_score / (count.to_f64())).to_f32();
+                    if mean_score >= params.box_thresh {
+                        let hull = convex_hull(comp_pts);
+                        let (obb, short_side, _long_side) = min_area_rect(hull);
+                        if short_side >= params.min_size {
+                            let expanded = unclip_quad(obb, params.unclip_ratio);
+                            result.push(QuadBox {
+                                pts: expanded,
+                                score: mean_score,
+                            });
+                        }
+                    }
+                }
+            }
+            x = x + 1;
+        }
+        if candidates >= params.max_candidates {
+            break;
+        }
+        y = y + 1;
+    }
+
+    sort_boxes_reading_order(mut result);
+    result
+}
+
+/// Self-test helper for DBNet post-processing.
+pub fn run_dbnet_tests() -> bool {
+    let params = default_params();
+    let w: u64 = 32;
+    let h: u64 = 16;
+    let prob: Vec<f32> = Vec.new();
+    let y: u64 = 0;
+    while y < h {
+        let x: u64 = 0;
+        while x < w {
+            if x >= 4 && x < 20 && y >= 4 && y < 10 {
+                prob.push(0.9);
+            } else {
+                prob.push(0.05);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let boxes = extract_boxes(prob.view_of(), w, h, params);
+    if boxes.len() != 1 {
+        return false;
+    }
+    boxes[0].score > 0.8
+}

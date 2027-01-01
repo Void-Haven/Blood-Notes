@@ -1,0 +1,239 @@
+// Preprocessing utilities for PP-OCRv6 detection and recognition models.
+// Pure Blood 0.0.26 — zero FFI, zero Unsafe, zero external dependencies.
+
+pub struct TensorF32 {
+    pub data: Vec<f32>,
+    pub n: u64,
+    pub c: u64,
+    pub h: u64,
+    pub w: u64,
+}
+
+fn round_to_mult32(v: f32) -> u64 {
+    let scaled: f32 = v / 32.0;
+    let rounded: f32 = scaled + 0.5;
+    let k: u64 = rounded.to_u64();
+    if k < 1 {
+        k = 1;
+    }
+    k * 32
+}
+
+/// Scale (src_w, src_h) preserving aspect ratio so max(w, h) <= max_side,
+/// rounded to the nearest multiple of 32 (minimum 32).
+pub fn bucket_dims(src_w: u64, src_h: u64, max_side: u64) -> (u64, u64) {
+    if src_w == 0 || src_h == 0 || max_side < 32 {
+        return (32, 32);
+    }
+    let limit: u64 = (max_side / 32) * 32;
+    let wf: f32 = src_w.to_f32();
+    let hf: f32 = src_h.to_f32();
+    let max_dim: f32 = if wf > hf { wf } else { hf };
+    let limit_f: f32 = limit.to_f32();
+    if max_dim > limit_f {
+        let ratio: f32 = limit_f / max_dim;
+        wf = wf * ratio;
+        hf = hf * ratio;
+    }
+    let dst_w: u64 = round_to_mult32(wf);
+    let dst_h: u64 = round_to_mult32(hf);
+    if dst_w > limit {
+        dst_w = limit;
+    }
+    if dst_h > limit {
+        dst_h = limit;
+    }
+    if dst_w < 32 {
+        dst_w = 32;
+    }
+    if dst_h < 32 {
+        dst_h = 32;
+    }
+    (dst_w, dst_h)
+}
+
+fn clamp_f32_to_u8(v: f32) -> u8 {
+    if v <= 0.0 {
+        return 0;
+    }
+    if v >= 255.0 {
+        return 255;
+    }
+    (v + 0.5).to_u8()
+}
+
+/// Bilinear resize for packed RGB (`src_w * src_h * 3`) images.
+pub fn resize_bilinear_rgb(
+    src: [u8],
+    src_w: u64,
+    src_h: u64,
+    dst_w: u64,
+    dst_h: u64,
+) -> Vec<u8> {
+    let out_len: u64 = dst_w * dst_h * 3;
+    let out: Vec<u8> = Vec.with_capacity(out_len);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return out;
+    }
+    let required: u64 = src_w * src_h * 3;
+    if src.len() < required {
+        let i: u64 = 0;
+        while i < out_len {
+            out.push(0);
+            i += 1;
+        }
+        return out;
+    }
+
+    let x_ratio: f32 = if dst_w > 1 {
+        (src_w - 1).to_f32() / (dst_w - 1).to_f32()
+    } else {
+        0.0
+    };
+    let y_ratio: f32 = if dst_h > 1 {
+        (src_h - 1).to_f32() / (dst_h - 1).to_f32()
+    } else {
+        0.0
+    };
+
+    let y: u64 = 0;
+    while y < dst_h {
+        let sy: f32 = y.to_f32() * y_ratio;
+        let y0: u64 = sy.to_u64();
+        let y1: u64 = if y0 + 1 < src_h { y0 + 1 } else { y0 };
+        let dy: f32 = sy - y0.to_f32();
+        let wy0: f32 = 1.0 - dy;
+
+        let x: u64 = 0;
+        while x < dst_w {
+            let sx: f32 = x.to_f32() * x_ratio;
+            let x0: u64 = sx.to_u64();
+            let x1: u64 = if x0 + 1 < src_w { x0 + 1 } else { x0 };
+            let dx: f32 = sx - x0.to_f32();
+            let wx0: f32 = 1.0 - dx;
+
+            let idx00: u64 = (y0 * src_w + x0) * 3;
+            let idx01: u64 = (y0 * src_w + x1) * 3;
+            let idx10: u64 = ((y1 * src_w + x0) * 3);
+            let idx11: u64 = ((y1 * src_w + x1) * 3);
+
+            let c: u64 = 0;
+            while c < 3 {
+                let p00: f32 = src[idx00 + c].to_f32();
+                let p01: f32 = src[idx01 + c].to_f32();
+                let p10: f32 = src[idx10 + c].to_f32();
+                let p11: f32 = src[idx11 + c].to_f32();
+                let top: f32 = p00 * wx0 + p01 * dx;
+                let bot: f32 = p10 * wx0 + p11 * dx;
+                let val: f32 = top * wy0 + bot * dy;
+                out.push(clamp_f32_to_u8(val));
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// Detection preprocessing: fixed-bucket resize + ImageNet mean/std normalization
+/// in CHW f32 layout (`1 x 3 x H x W`).
+pub fn preprocess_det_rgb(
+    src: [u8],
+    src_w: u64,
+    src_h: u64,
+    max_side: u64,
+) -> TensorF32 {
+    let dims: (u64, u64) = bucket_dims(src_w, src_h, max_side);
+    let dst_w: u64 = dims.0;
+    let dst_h: u64 = dims.1;
+    let resized: Vec<u8> = resize_bilinear_rgb(src, src_w, src_h, dst_w, dst_h);
+    let hw: u64 = dst_w * dst_h;
+    let data: Vec<f32> = Vec.with_capacity((hw * 3));
+
+    let mean: [f32; 3] = [0.485, 0.456, 0.406];
+    let std: [f32; 3] = [0.229, 0.224, 0.225];
+
+    let c: u64 = 0;
+    while c < 3 {
+        let m: f32 = mean[c];
+        let s: f32 = std[c];
+        let i: u64 = 0;
+        while i < hw {
+            let px_idx: u64 = i * 3 + c;
+            let px: f32 = if px_idx < resized.len() {
+                resized[px_idx].to_f32()
+            } else {
+                0.0
+            };
+            let norm: f32 = ((px / 255.0) - m) / s;
+            data.push(norm);
+            i += 1;
+        }
+        c += 1;
+    }
+
+    TensorF32 {
+        data: data,
+        n: 1,
+        c: 3,
+        h: dst_h,
+        w: dst_w,
+    }
+}
+
+/// Recognition preprocessing: aspect-ratio-preserving resize to `dst_h` (clamped width <= `max_w`)
+/// and normalization `((px / 255.0) - 0.5) / 0.5` in CHW f32 layout (`1 x 3 x dst_h x W`).
+pub fn preprocess_rec_rgb(
+    src: [u8],
+    src_w: u64,
+    src_h: u64,
+    dst_h: u64,
+    max_w: u64,
+) -> TensorF32 {
+    if src_w == 0 || src_h == 0 || dst_h == 0 {
+        return TensorF32 {
+            data: Vec.new(),
+            n: 1,
+            c: 3,
+            h: 0,
+            w: 0,
+        };
+    }
+    let ratio: f32 = src_w.to_f32() / src_h.to_f32();
+    let dst_w: u64 = (ratio * dst_h.to_f32() + 0.5).to_u64();
+    if dst_w < 1 {
+        dst_w = 1;
+    }
+    if max_w > 0 && dst_w > max_w {
+        dst_w = max_w;
+    }
+    let resized: Vec<u8> = resize_bilinear_rgb(src, src_w, src_h, dst_w, dst_h);
+    let hw: u64 = dst_w * dst_h;
+    let data: Vec<f32> = Vec.with_capacity((hw * 3));
+
+    let c: u64 = 0;
+    while c < 3 {
+        let i: u64 = 0;
+        while i < hw {
+            let px_idx: u64 = i * 3 + c;
+            let px: f32 = if px_idx < resized.len() {
+                resized[px_idx].to_f32()
+            } else {
+                0.0
+            };
+            let norm: f32 = ((px / 255.0) - 0.5) / 0.5;
+            data.push(norm);
+            i += 1;
+        }
+        c += 1;
+    }
+
+    TensorF32 {
+        data: data,
+        n: 1,
+        c: 3,
+        h: dst_h,
+        w: dst_w,
+    }
+}

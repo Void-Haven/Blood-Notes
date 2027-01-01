@@ -1,0 +1,86 @@
+// Gate G3 Spike: PP-OCRv6_small_{det,rec}_onnx Pure-Blood 0.0.26 Harness.
+// Zero machine-local paths, zero secrets, zero committed binaries.
+
+pub fn run_all_offline_checks() -> bool {
+    let db_ok = run_dbnet_tests()
+    let (bw, bh) = bucket_dims(1280u64, 720u64, 960u64)
+    let prep_ok = (bw == 960u64) && (bh == 544u64)
+
+    let ver_ok = is_version_supported(1u32, 32u32) && !is_version_supported(1u32, 10u32)
+
+    let dict = parse_dict_text("a\nb\nc\n")
+    // 4 timesteps, 4 classes (0=blank, 1='a', 2='b', 3='c'): [a, a, blank, b] -> "ab"
+    let logits: [f32; 16] = [
+        0.0f32, 5.0f32, 0.0f32, 0.0f32,
+        0.0f32, 4.0f32, 0.0f32, 0.0f32,
+        5.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 5.0f32, 0.0f32,
+    ]
+    let ctc = ctc_greedy_decode(logits[0u64..16u64], 4u64, 4u64, dict)
+    let ctc_ok = ctc.text == "ab"
+
+    let q: [Point2f; 4] = [
+        Point2f { x: 0.0, y: 0.0 },
+        Point2f { x: 100.0, y: 0.0 },
+        Point2f { x: 100.0, y: 40.0 },
+        Point2f { x: 0.0, y: 40.0 },
+    ]
+    let h_opt = solve_homography(q, q)
+    let h = h_opt ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let warp_ok = h[0] > 0.99 && h[4] > 0.99 && h[8] > 0.99
+
+    db_ok && prep_ok && ver_ok && ctc_ok && warp_ok
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    if run_all_offline_checks() {
+        std.sys.Stdio.eprintln("[g3_ppocrv6] offline self-checks: PASS")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("[g3_ppocrv6] offline self-checks: FAIL")
+    1u8
+}
+
+test "bucket_dims scales 1280x720 to 960x544" {
+    let (bw, bh) = bucket_dims(1280u64, 720u64, 960u64)
+    assert(bw == 960u64)
+    assert(bh == 544u64)
+}
+
+test "ort_min enforces minimum version 1.18" {
+    assert(is_version_supported(1u32, 32u32))
+    assert(is_version_supported(1u32, 18u32))
+    assert(!is_version_supported(1u32, 10u32))
+    assert(!is_version_supported(0u32, 99u32))
+}
+
+test "dbnet extracts high-score connected box" {
+    assert(run_dbnet_tests())
+}
+
+test "ctc greedy decode collapses blanks and duplicates" {
+    let dict = parse_dict_text("a\nb\nc\n")
+    let logits: [f32; 16] = [
+        0.0f32, 5.0f32, 0.0f32, 0.0f32,
+        0.0f32, 4.0f32, 0.0f32, 0.0f32,
+        5.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 5.0f32, 0.0f32,
+    ]
+    let ctc = ctc_greedy_decode(logits[0u64..16u64], 4u64, 4u64, dict)
+    assert(ctc.text == "ab")
+    assert(ctc.score > 3.0f32)
+}
+
+test "warp solve_homography solves identity quad" {
+    let q: [Point2f; 4] = [
+        Point2f { x: 0.0, y: 0.0 },
+        Point2f { x: 100.0, y: 0.0 },
+        Point2f { x: 100.0, y: 40.0 },
+        Point2f { x: 0.0, y: 40.0 },
+    ]
+    let h_opt = solve_homography(q, q)
+    let h = h_opt ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(h[0] > 0.99 && h[0] < 1.01)
+    assert(h[4] > 0.99 && h[4] < 1.01)
+    assert(h[8] > 0.99 && h[8] < 1.01)
+}
