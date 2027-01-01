@@ -1,0 +1,6 @@
+/// blood_win_wgc — Pure Blood 0.0.26 Windows.Graphics.Capture (WGC),
+/// DXGI Desktop Duplication fallback, GPU-side region crop & staging readback,
+/// and fast RGB24 level-1 PNG capture kit.
+namespace blood_win_wgc
+
+pub const VERSION: str = "0.1.0"

@@ -1,0 +1,242 @@
+/// Automatic capture backend fallback from Windows.Graphics.Capture (WGC)
+/// to `blood_win_dxgi_mf` Desktop Duplication, with clean handling of
+/// `DXGI_HR_ACCESS_LOST` re-initialization transitions.
+namespace blood_win_wgc
+
+pub const DEFAULT_MAX_WGC_RETRIES: u32 = 1u32
+pub const DEFAULT_MAX_DXGI_REINITS: u32 = 3u32
+
+@derive(Copy, Eq)
+pub enum CaptureBackend {
+    Wgc,
+    DxgiFallback,
+    Unavailable,
+}
+
+@derive(Copy, Eq)
+pub enum CaptureFallbackAction {
+    Continue,
+    ReinitWgc,
+    FallbackToDxgi,
+    ReinitDxgi,
+    StopUnavailable,
+}
+
+@derive(Copy)
+pub struct CaptureFallbackState {
+    pub backend: CaptureBackend
+    pub wgc_failures: u32
+    pub dxgi_access_lost_count: u32
+    pub dxgi_reinit_count: u32
+    pub dxgi_failures: u32
+    pub max_wgc_retries: u32
+    pub max_dxgi_reinits: u32
+    pub last_hr: i32
+    pub wgc_available: bool
+    pub dxgi_available: bool
+}
+
+pub fn capture_backend_name(b: CaptureBackend) -> str {
+    match b {
+        CaptureBackend.Wgc => "wgc",
+        CaptureBackend.DxgiFallback => "dxgi_fallback",
+        CaptureBackend.Unavailable => "unavailable",
+    }
+}
+
+pub fn capture_fallback_action_name(a: CaptureFallbackAction) -> str {
+    match a {
+        CaptureFallbackAction.Continue => "continue",
+        CaptureFallbackAction.ReinitWgc => "reinit_wgc",
+        CaptureFallbackAction.FallbackToDxgi => "fallback_to_dxgi",
+        CaptureFallbackAction.ReinitDxgi => "reinit_dxgi",
+        CaptureFallbackAction.StopUnavailable => "stop_unavailable",
+    }
+}
+
+@derive(Copy)
+pub struct CaptureCapabilities {
+    pub wgc_available: bool
+    pub dxgi_available: bool
+}
+
+pub fn capture_fallback_new(
+    caps: CaptureCapabilities,
+    max_wgc_retries: u32,
+    max_dxgi_reinits: u32
+) -> CaptureFallbackState {
+    let initial: CaptureBackend = if caps.wgc_available {
+        CaptureBackend.Wgc
+    } else if caps.dxgi_available {
+        CaptureBackend.DxgiFallback
+    } else {
+        CaptureBackend.Unavailable
+    }
+    CaptureFallbackState {
+        backend: initial,
+        wgc_failures: 0u32,
+        dxgi_access_lost_count: 0u32,
+        dxgi_reinit_count: 0u32,
+        dxgi_failures: 0u32,
+        max_wgc_retries: max_wgc_retries,
+        max_dxgi_reinits: max_dxgi_reinits,
+        last_hr: blood_win_com.S_OK,
+        wgc_available: caps.wgc_available,
+        dxgi_available: caps.dxgi_available,
+    }
+}
+
+pub fn capture_fallback_default() -> CaptureFallbackState {
+    capture_fallback_new(
+        CaptureCapabilities { wgc_available: true, dxgi_available: true },
+        DEFAULT_MAX_WGC_RETRIES,
+        DEFAULT_MAX_DXGI_REINITS
+    )
+}
+
+pub fn capture_fallback_select_initial(mut st: CaptureFallbackState) -> CaptureBackend {
+    st.backend = if st.wgc_available {
+        CaptureBackend.Wgc
+    } else if st.dxgi_available {
+        CaptureBackend.DxgiFallback
+    } else {
+        CaptureBackend.Unavailable
+    }
+    st.backend
+}
+
+pub fn capture_fallback_is_active(st: CaptureFallbackState) -> bool {
+    st.backend != CaptureBackend.Unavailable
+}
+
+pub fn capture_fallback_reset(
+    mut st: CaptureFallbackState,
+    caps: CaptureCapabilities
+) {
+    st.wgc_available = caps.wgc_available
+    st.dxgi_available = caps.dxgi_available
+    st.wgc_failures = 0u32
+    st.dxgi_access_lost_count = 0u32
+    st.dxgi_reinit_count = 0u32
+    st.dxgi_failures = 0u32
+    st.last_hr = blood_win_com.S_OK
+    let _ = capture_fallback_select_initial(mut st)
+}
+
+/// Pure state-machine transition for a WGC capture/init HRESULT.
+pub fn capture_fallback_on_wgc_result(
+    mut st: CaptureFallbackState,
+    hr: i32
+) -> CaptureFallbackAction {
+    st.last_hr = hr
+    if blood_win_com.succeeded(hr) {
+        st.backend = CaptureBackend.Wgc
+        st.wgc_failures = 0u32
+        return CaptureFallbackAction.Continue
+    }
+    st.wgc_failures += 1u32
+    if st.wgc_available && st.wgc_failures <= st.max_wgc_retries {
+        return CaptureFallbackAction.ReinitWgc
+    }
+    st.wgc_available = false
+    if st.dxgi_available {
+        st.backend = CaptureBackend.DxgiFallback
+        return CaptureFallbackAction.FallbackToDxgi
+    }
+    st.backend = CaptureBackend.Unavailable
+    CaptureFallbackAction.StopUnavailable
+}
+
+/// Pure state-machine transition for a DXGI Desktop Duplication acquire HRESULT.
+/// Explicitly handles `blood_win_dxgi_mf.DXGI_HR_ACCESS_LOST` by requesting re-init
+/// up to `max_dxgi_reinits`, then falling back to `Unavailable` if exhausted.
+pub fn capture_fallback_on_dxgi_result(
+    mut st: CaptureFallbackState,
+    hr: i32
+) -> CaptureFallbackAction {
+    st.last_hr = hr
+    if blood_win_com.succeeded(hr) {
+        st.backend = CaptureBackend.DxgiFallback
+        st.dxgi_failures = 0u32
+        return CaptureFallbackAction.Continue
+    }
+    if hr == blood_win_dxgi_mf.DXGI_HR_WAS_STILL_DRAWING {
+        return CaptureFallbackAction.Continue
+    }
+    if hr == blood_win_dxgi_mf.DXGI_HR_ACCESS_LOST || hr == blood_win_dxgi_mf.DXGI_HR_INVALID_CALL {
+        st.dxgi_access_lost_count += 1u32
+        if st.dxgi_available && st.dxgi_reinit_count < st.max_dxgi_reinits {
+            st.dxgi_reinit_count += 1u32
+            st.backend = CaptureBackend.DxgiFallback
+            return CaptureFallbackAction.ReinitDxgi
+        }
+        st.dxgi_available = false
+        st.backend = CaptureBackend.Unavailable
+        return CaptureFallbackAction.StopUnavailable
+    }
+    st.dxgi_failures += 1u32
+    st.dxgi_available = false
+    st.backend = CaptureBackend.Unavailable
+    CaptureFallbackAction.StopUnavailable
+}
+
+/// Pure state-machine transition after attempting DXGI Desktop Duplication re-init.
+pub fn capture_fallback_on_dxgi_reinit_result(
+    mut st: CaptureFallbackState,
+    ok: bool,
+    hr: i32
+) -> CaptureFallbackAction {
+    st.last_hr = hr
+    if ok && blood_win_com.succeeded(hr) {
+        st.backend = CaptureBackend.DxgiFallback
+        st.dxgi_failures = 0u32
+        return CaptureFallbackAction.Continue
+    }
+    if st.dxgi_available && st.dxgi_reinit_count < st.max_dxgi_reinits {
+        st.dxgi_reinit_count += 1u32
+        return CaptureFallbackAction.ReinitDxgi
+    }
+    st.dxgi_available = false
+    st.backend = CaptureBackend.Unavailable
+    CaptureFallbackAction.StopUnavailable
+}
+
+/// Live helper: initializes DXGI Desktop Duplication fallback using `blood_win_dxgi_mf`.
+pub fn capture_fallback_init_dxgi(
+    mut st: CaptureFallbackState,
+    mut ds: blood_win_dxgi_mf.DxgiDupState
+) -> bool needs { std.Unsafe, blood_win_dxgi_mf.MediaComVtbl, blood_win_dxgi_mf.MediaWinApi } {
+    let ok = blood_win_dxgi_mf.dxgi_dup_init(mut ds)
+    if ok != 0i32 && ds.dupl_ok != 0i32 {
+        st.backend = CaptureBackend.DxgiFallback
+        st.dxgi_available = true
+        st.dxgi_failures = 0u32
+        st.last_hr = blood_win_com.S_OK
+        return true
+    }
+    st.dxgi_available = false
+    st.last_hr = if ds.last_hr != 0i32 { ds.last_hr } else { blood_win_com.E_FAIL }
+    st.backend = CaptureBackend.Unavailable
+    false
+}
+
+/// Live helper: recovers from `DXGI_HR_ACCESS_LOST` by releasing and reopening duplication.
+pub fn capture_fallback_recover_dxgi_lost(
+    mut st: CaptureFallbackState,
+    mut ds: blood_win_dxgi_mf.DxgiDupState
+) -> CaptureFallbackAction needs { std.Unsafe, blood_win_dxgi_mf.MediaComVtbl, blood_win_dxgi_mf.MediaWinApi } {
+    let action = capture_fallback_on_dxgi_result(mut st, blood_win_dxgi_mf.DXGI_HR_ACCESS_LOST)
+    if action != CaptureFallbackAction.ReinitDxgi {
+        blood_win_dxgi_mf.dxgi_dup_destroy(mut ds)
+        return action
+    }
+    let reopened = blood_win_dxgi_mf.dxgi_dup_open(mut ds)
+    if reopened != 0i32 && ds.dupl_ok != 0i32 {
+        return capture_fallback_on_dxgi_reinit_result(mut st, true, blood_win_com.S_OK)
+    }
+    blood_win_dxgi_mf.dxgi_dup_destroy(mut ds)
+    let reinited = blood_win_dxgi_mf.dxgi_dup_init(mut ds)
+    let ok = reinited != 0i32 && ds.dupl_ok != 0i32
+    let hr = if ok { blood_win_com.S_OK } else if ds.last_hr != 0i32 { ds.last_hr } else { blood_win_dxgi_mf.DXGI_HR_ACCESS_LOST }
+    capture_fallback_on_dxgi_reinit_result(mut st, ok, hr)
+}
