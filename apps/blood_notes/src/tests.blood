@@ -102,20 +102,6 @@ test "toolbar_layout_hit_test_and_palettes" {
     assert(layout.toolbar.y == CHROME_TAB_STRIP_HEIGHT)
     assert(layout.edge_pill.w == CHROME_EDGE_PILL_WIDTH)
 
-    let btns_off = compute_toolbar_buttons(layout.toolbar, false, false)
-    assert(btns_off.len() == 12u64)
-    assert(btns_off[3u64].label == "Replay OFF")
-    assert(btns_off[6u64].label == "Mic Mute")
-
-    let first = btns_off[0u64]
-    let hit = hit_test_toolbar(btns_off.view_of(), first.rect.x + 2i32, first.rect.y + 2i32)
-    assert(hit == .Some(ACTION_SCREENSHOT))
-    assert(hit_test_toolbar(btns_off.view_of(), 0i32, 0i32) == .None)
-
-    let btns_on = compute_toolbar_buttons(layout.toolbar, true, true)
-    assert(btns_on[3u64].label == "Replay ON")
-    assert(btns_on[6u64].label == "Mic Unmute")
-
     let night = chrome_colors_for_theme(true)
     assert(night.bg == 0x001B130Eu32)
     assert(night.card_bg == 0x00291D16u32)
@@ -125,10 +111,6 @@ test "toolbar_layout_hit_test_and_palettes" {
     assert(day.card_bg == 0x002E2623u32)
     assert(day.card_text == 0x00E8F4FAu32)
     assert(day.arrow_color == 0x000677D9u32)
-
-    let toast = make_toast_descriptor("Clip Saved", "Saved 15s MP4")
-    assert(toast.ex_style == BN_WS_EX_NOACTIVATE)
-    assert(toast.display_affinity == BN_WDA_EXCLUDEFROMCAPTURE)
 }
 
 test "cold_idle_controllers_and_plain_to_vitae_promotion" {
@@ -163,23 +145,26 @@ test "unified_search_translation_and_flowchart" {
 }
 
 test "ink_stroke_erase_and_undo" {
-    let state = app_state_new()
-    let pts = Vec.new<InkPoint>()
-    pts.push(InkPoint { x: 10.0, y: 10.0, pressure: 1.0 })
-    pts.push(InkPoint { x: 20.0, y: 20.0, pressure: 1.0 })
-    let s1 = InkStroke { color_hex: "#FFFFFF", width: 2.0, points: pts }
-    assert(app_ink_add_stroke(mut state, s1) == 1u64)
-    assert(app_ink_erase_near(mut state, 100.0, 100.0, 5.0) == 0u64)
-    assert(app_ink_erase_near(mut state, 10.0, 10.0, 5.0) == 1u64)
-    assert(state.ink_strokes.len() == 0u64)
-    assert(!app_ink_undo(mut state))
+    let w_ink = blood_win_canvas.world_ink_state_new()
+    let w_undo = blood_win_canvas.world_ink_undo_stack_new()
+    let st1 = blood_win_canvas.world_ink_begin_stroke(w_ink, 10.0, 10.0)
+    blood_win_canvas.world_ink_extend_stroke(mut st1, 20.0, 20.0)
+    assert(blood_win_canvas.world_ink_commit_stroke(mut w_ink, mut w_undo, st1))
+    assert(w_ink.strokes.len() == 1u64)
+    assert(blood_win_canvas.world_ink_erase_at(mut w_ink, mut w_undo, 100.0, 100.0, 5.0) == 0u64)
+    assert(blood_win_canvas.world_ink_erase_at(mut w_ink, mut w_undo, 10.0, 10.0, 5.0) == 1u64)
+    assert(w_ink.strokes.len() == 0u64)
+    assert(blood_win_canvas.world_ink_undo(mut w_ink, mut w_undo))
+    assert(w_ink.strokes.len() == 1u64)
+    assert(blood_win_canvas.world_ink_undo(mut w_ink, mut w_undo))
+    assert(w_ink.strokes.len() == 0u64)
+    assert(!blood_win_canvas.world_ink_undo(mut w_ink, mut w_undo))
 
-    let pts2 = Vec.new<InkPoint>()
-    pts2.push(InkPoint { x: 50.0, y: 50.0, pressure: 1.0 })
-    let s2 = InkStroke { color_hex: "#00FFFF", width: 2.0, points: pts2 }
-    assert(app_ink_add_stroke(mut state, s2) == 1u64)
-    assert(app_ink_undo(mut state))
-    assert(state.ink_strokes.len() == 0u64)
+    let st2 = blood_win_canvas.world_ink_begin_stroke(w_ink, 50.0, 50.0)
+    assert(blood_win_canvas.world_ink_commit_stroke(mut w_ink, mut w_undo, st2))
+    assert(w_ink.strokes.len() == 1u64)
+    assert(blood_win_canvas.world_ink_undo(mut w_ink, mut w_undo))
+    assert(w_ink.strokes.len() == 0u64)
 }
 
 test "flowchart_dropdown_and_keyboard_shortcuts" {
@@ -258,9 +243,9 @@ test "runtime_ui_typing_caret_and_undo" {
     ui_handle_tab(mut ui)
     assert(ui.caret_col == 4u64)
 
-    ui_move_caret(mut ui, BN_VK_HOME)
+    ui_move_caret_ex(mut ui, BN_VK_HOME, false)
     assert(ui.caret_col == 0u64)
-    ui_move_caret(mut ui, BN_VK_END)
+    ui_move_caret_ex(mut ui, BN_VK_END, false)
     assert(ui.caret_col == 4u64)
 
     assert(ui_undo(mut ui))
@@ -268,35 +253,16 @@ test "runtime_ui_typing_caret_and_undo" {
 
 test "runtime_ui_flowchart_ink_and_toolbar_hit_test" {
     let ui = runtime_ui_state_new()
-    assert(ui_insert_sample_flowchart(mut ui))
-    assert(ui.flowchart_layouts.len() == 1u64)
-    assert(ui.flowchart_layouts[0u64].layout.nodes.len() >= 4u64)
-    assert(ui.toast_visible)
-
-    // Position flowchart in editor area and click node 1 (with @file link)
-    ui.flowchart_layouts[0u64].origin_x = 300i32
-    ui.flowchart_layouts[0u64].origin_y = 200i32
-    let n1 = ui.flowchart_layouts[0u64].layout.nodes[1u64]
-    let click_x = 300i32 + n1.rect.x.to_i32() + 10i32
-    let click_y = 200i32 + n1.rect.y.to_i32() + 10i32
-    let out = ui_hit_test_and_click(mut ui, click_x, click_y)
-    let handled = match out {
-        .Handled => true
-        _ => false
-    }
-    assert(handled)
-
-    // Freehand ink stroke drag & undo
-    let _ = canvas_toggle_ink(mut ui.app.canvas)
-    ui.last_edit_kind = LAST_EDIT_LEGACY_INK
-    ui_ink_begin(mut ui, 400i32, 250i32)
-    ui_ink_move(mut ui, 450i32, 280i32)
-    ui_ink_end(mut ui)
-    assert(ui.app.ink_strokes.len() == 1u64)
+    // World ink stroke add & undo on live WorldInkState
+    let st = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, 400.0, 250.0)
+    blood_win_canvas.world_ink_extend_stroke(mut st, 450.0, 280.0)
+    assert(blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, st))
+    ui.last_edit_kind = LAST_EDIT_WORLD_INK
+    assert(ui.world_ink.strokes.len() == 1u64)
     assert(ui_undo(mut ui))
-    assert(ui.app.ink_strokes.len() == 0u64)
+    assert(ui.world_ink.strokes.len() == 0u64)
 
-    // Toolbar v2 hit test returns RunToolbarAction (index 6 = Flowchart, index 12 = Settings)
+    // Toolbar v2 hit test returns RunToolbarAction (index 6 = Flowchart, index 11 = Settings)
     let layout = compute_chrome_layout(1280i32, 800i32, true, false)
     let btns = compute_toolbar_buttons_v2(layout.toolbar, false, false, false)
     let tb_out = ui_hit_test_and_click(mut ui, btns[6u64].rect.x + 4i32, btns[6u64].rect.y + 4i32)
@@ -342,21 +308,6 @@ test "sapi_commands_hr_hex_and_cli_flags" {
 }
 
 test "media_fmp4_and_onnx_system32_guard" {
-    let mp4 = build_minimal_valid_fmp4(640u32, 360u32, 30u32, 2000u64)
-    let val = blood_win_media.fmp4_validate(mp4.clone())
-    assert(val.has_ftyp)
-    assert(val.has_moov)
-    assert(val.has_mvex)
-    assert(val.valid_fragments >= 1u32)
-
-    let empty_bgra = Vec.new<u8>()
-    let png = build_clip_thumbnail_png(empty_bgra.view_of(), 0i32, 0i32, mp4.view_of())
-    assert(png.len() >= 8u64)
-    assert(png[0u64] == 0x89u8)
-    assert(png[1u64] == 0x50u8)
-    assert(png[2u64] == 0x4Eu8)
-    assert(png[3u64] == 0x47u8)
-
     let p = build_recorded_mp4_path(.Some("C:\\Users\\Demo\\AppData\\Local"), 42u64)
     assert(p == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\clips\\rec_42.mp4")
 

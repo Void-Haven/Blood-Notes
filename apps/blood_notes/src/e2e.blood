@@ -243,7 +243,7 @@ pub fn e2e_state_snapshot(state: AppState) -> str {
     }
     let tab = state.tabs[state.active_tab]
     let text = vitae_doc.pt_to_str(tab.doc.active_text)
-    "title=${tab.title}|blocks=${tab.doc.blocks.len()}|ink=${state.ink_strokes.len()}|fc_links=${state.flowchart_links.len()}|text_len=${text.len()}"
+    "title=${tab.title}|blocks=${tab.doc.blocks.len()}|fc_links=${state.flowchart_links.len()}|text_len=${text.len()}"
 }
 
 priv fn e2e_println(msg: str) needs { std.sys.Stdio } {
@@ -353,26 +353,26 @@ pub fn run_e2e_full() -> i32 needs {
     if f5_ok { passed_count += 1u64 } else { failed_count += 1u64 }
     e2e_println(e2e_flow_result_line(5u64, "clickable_flowchart_dropdown", f5_ok, "node link + dropdown verified"))
 
-    // Flow 6: Draw freehand Catmull-Rom Bezier ink stroke anchored over flowchart + spatial erase & undo.
+    // Flow 6: Draw freehand world ink stroke + spatial erase & undo via WorldInkState.
     let _ = canvas_toggle_ink(mut state.canvas)
-    let pts = Vec.new<InkPoint>()
-    pts.push(InkPoint { x: 20.0, y: 40.0, pressure: 0.7 })
-    pts.push(InkPoint { x: 80.0, y: 60.0, pressure: 0.9 })
-    pts.push(InkPoint { x: 140.0, y: 45.0, pressure: 0.8 })
-    let added = app_ink_add_stroke(mut state, InkStroke { color_hex: "#0677D9", width: 2.5, points: pts })
+    let w_ink = blood_win_canvas.world_ink_state_new()
+    let w_undo = blood_win_canvas.world_ink_undo_stack_new()
+    let st1 = blood_win_canvas.world_ink_begin_stroke(w_ink, 20.0, 40.0)
+    blood_win_canvas.world_ink_extend_stroke(mut st1, 80.0, 60.0)
+    blood_win_canvas.world_ink_extend_stroke(mut st1, 140.0, 45.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut w_ink, mut w_undo, st1)
+    let added = w_ink.strokes.len()
     let _ = canvas_record_ink_stroke(mut state.canvas)
-    let erased = app_ink_erase_near(mut state, 80.0, 60.0, 10.0)
+    let erased = blood_win_canvas.world_ink_erase_at(mut w_ink, mut w_undo, 80.0, 60.0, 10.0)
     let _ = canvas_record_ink_erase(mut state.canvas)
     // Add a second stroke and undo it, then keep one final stroke for Flow 7 roundtrip.
-    let pts2 = Vec.new<InkPoint>()
-    pts2.push(InkPoint { x: 10.0, y: 10.0, pressure: 1.0 })
-    let _ = app_ink_add_stroke(mut state, InkStroke { color_hex: "#FFFFFF", width: 2.0, points: pts2 })
-    let undone = app_ink_undo(mut state)
+    let st2 = blood_win_canvas.world_ink_begin_stroke(w_ink, 10.0, 10.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut w_ink, mut w_undo, st2)
+    let undone = blood_win_canvas.world_ink_undo(mut w_ink, mut w_undo)
     let _ = canvas_record_ink_undo(mut state.canvas)
-    let pts3 = Vec.new<InkPoint>()
-    pts3.push(InkPoint { x: 30.0, y: 30.0, pressure: 0.8 })
-    let _ = app_ink_add_stroke(mut state, InkStroke { color_hex: "#00FFAA", width: 2.0, points: pts3 })
-    let f6_ok = added == 1u64 && erased == 1u64 && undone && state.ink_strokes.len() == 1u64
+    let st3 = blood_win_canvas.world_ink_begin_stroke(w_ink, 30.0, 30.0)
+    let _ = blood_win_canvas.world_ink_commit_stroke(mut w_ink, mut w_undo, st3)
+    let f6_ok = added == 1u64 && erased == 1u64 && undone && w_ink.strokes.len() == 1u64
     if f6_ok { passed_count += 1u64 } else { failed_count += 1u64 }
     e2e_println(e2e_flow_result_line(6u64, "ink_bezier_erase_undo", f6_ok, "stroke+spatial_erase+undo verified"))
 

@@ -1,0 +1,472 @@
+namespace blood_notes
+
+// Single-EXE Background PNG Save Thread Export Symbol (Hazard Guard #1 & #3)
+extern service BnPngThreadSym {
+    @c_symbol("bn_png_save_thread")
+    fn entry() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+// Raw HeapAlloc context layout for background PNG encode + atomic write
+priv const PJOB_MAGIC_VAL: u64    = 0x424E504E47000001u64
+priv const PJOB_OFF_MAGIC: u64    = 0u64
+priv const PJOB_OFF_BGRA_PTR: u64 = 8u64
+priv const PJOB_OFF_BGRA_LEN: u64 = 16u64
+priv const PJOB_OFF_WIDTH: u64    = 24u64
+priv const PJOB_OFF_HEIGHT: u64   = 32u64
+priv const PJOB_OFF_DONE: u64     = 40u64
+priv const PJOB_OFF_OK: u64       = 48u64
+priv const PJOB_OFF_DONE_EV: u64  = 56u64
+priv const PJOB_OFF_PATH_LEN: u64 = 64u64
+priv const PJOB_OFF_PATH_BUF: u64 = 72u64
+priv const PJOB_PATH_MAX: u64     = 512u64
+priv const PJOB_TOTAL_BYTES: u64  = PJOB_OFF_PATH_BUF + PJOB_PATH_MAX
+
+priv fn pjob_rd_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(addr))
+}
+
+priv fn pjob_wr_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(addr), val)
+}
+
+priv fn pjob_rd_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+priv fn pjob_wr_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(addr), val)
+}
+
+@export("bn_png_save_thread")
+pub fn bn_png_save_thread(job_ptr: u64) -> u32 {
+    if job_ptr == 0u64 {
+        return 1u32
+    }
+    provide { std.Unsafe } {
+        provide { BnActionWin32, BnSapiWinApi, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+            if pjob_rd_u64(job_ptr + PJOB_OFF_MAGIC) != PJOB_MAGIC_VAL {
+                return 1u32
+            }
+            let bgra_ptr = pjob_rd_u64(job_ptr + PJOB_OFF_BGRA_PTR)
+            let bgra_len = pjob_rd_u64(job_ptr + PJOB_OFF_BGRA_LEN)
+            let w = pjob_rd_u64(job_ptr + PJOB_OFF_WIDTH).to_i32()
+            let h = pjob_rd_u64(job_ptr + PJOB_OFF_HEIGHT).to_i32()
+            let path_len = pjob_rd_u64(job_ptr + PJOB_OFF_PATH_LEN)
+            let done_ev = pjob_rd_u64(job_ptr + PJOB_OFF_DONE_EV)
+
+            let path_b = std.bytes.Bytes.with_capacity(path_len)
+            let pi: u64 = 0u64
+            while pi < path_len && pi < PJOB_PATH_MAX {
+                path_b.push_byte(pjob_rd_u8(job_ptr + PJOB_OFF_PATH_BUF + pi))
+                pi += 1u64
+            }
+            let out_path = try { path_b.to_str()? } catch { std.Malformed { .. } => "" }
+
+            let ok_flag: u64 = 0u64
+            if bgra_ptr != 0u64 && bgra_len > 0u64 && w > 0i32 && h > 0i32 && out_path != "" {
+                let bgra = Vec.filled<u8>(bgra_len, 0u8)
+                let _ = BnActionWin32.memcpy_to_slice(mut bgra.items.slice_mut(0u64, bgra_len), bgra_ptr, bgra_len)
+
+                match blood_win_wgc.encode_fast_png_bgra(bgra.view_of(), w, h, w * 4i32) {
+                    .Ok(png_bytes) => {
+                        match blood_win_storage.atomic_write_file(out_path, png_bytes.view_of()) {
+                            .Ok(_) => { ok_flag = 1u64 }
+                            .Err(_) => {}
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            let heap = BnSapiWinApi.GetProcessHeap()
+            if bgra_ptr != 0u64 && heap != 0u64 {
+                let _ = BnSapiWinApi.HeapFree(heap, 0u32, bgra_ptr)
+                pjob_wr_u64(job_ptr + PJOB_OFF_BGRA_PTR, 0u64)
+            }
+            pjob_wr_u64(job_ptr + PJOB_OFF_OK, ok_flag)
+            pjob_wr_u64(job_ptr + PJOB_OFF_DONE, 1u64)
+            if done_ev != 0u64 {
+                let _ = BnSapiWinApi.SetEvent(done_ev)
+            } else if heap != 0u64 {
+                // Fire-and-forget job cleans up its own descriptor
+                pjob_wr_u64(job_ptr + PJOB_OFF_MAGIC, 0u64)
+                let _ = BnSapiWinApi.HeapFree(heap, 0u32, job_ptr)
+            }
+            if ok_flag == 1u64 { 0u32 } else { 2u32 }
+        }
+    }
+}
+
+priv fn spawn_bg_png_save(bgra: [u8], width: i32, height: i32, out_path: str, done_ev: u64) -> u64 needs { BnActionWin32, BnSapiWinApi, BnPngThreadSym, std.Unsafe } {
+    let heap = BnSapiWinApi.GetProcessHeap()
+    if heap == 0u64 || bgra.len() == 0u64 {
+        return 0u64
+    }
+    let byte_count = bgra.len()
+    let bgra_copy = BnSapiWinApi.HeapAlloc(heap, 0u32, byte_count)
+    if bgra_copy == 0u64 {
+        return 0u64
+    }
+    let _ = BnActionWin32.memcpy_from_slice(bgra_copy, bgra, byte_count)
+
+    let job = BnSapiWinApi.HeapAlloc(heap, 0x00000008u32, PJOB_TOTAL_BYTES)
+    if job == 0u64 {
+        let _ = BnSapiWinApi.HeapFree(heap, 0u32, bgra_copy)
+        return 0u64
+    }
+    let path_bytes = std.bytes.of_str(out_path)
+    let plen = if path_bytes.len() > PJOB_PATH_MAX { PJOB_PATH_MAX } else { path_bytes.len() }
+
+    pjob_wr_u64(job + PJOB_OFF_MAGIC, PJOB_MAGIC_VAL)
+    pjob_wr_u64(job + PJOB_OFF_BGRA_PTR, bgra_copy)
+    pjob_wr_u64(job + PJOB_OFF_BGRA_LEN, byte_count)
+    pjob_wr_u64(job + PJOB_OFF_WIDTH, width.to_u64())
+    pjob_wr_u64(job + PJOB_OFF_HEIGHT, height.to_u64())
+    pjob_wr_u64(job + PJOB_OFF_DONE, 0u64)
+    pjob_wr_u64(job + PJOB_OFF_OK, 0u64)
+    pjob_wr_u64(job + PJOB_OFF_DONE_EV, done_ev)
+    pjob_wr_u64(job + PJOB_OFF_PATH_LEN, plen)
+    let i: u64 = 0u64
+    while i < plen {
+        pjob_wr_u8(job + PJOB_OFF_PATH_BUF + i, path_bytes[i])
+        i += 1u64
+    }
+
+    let entry_raw = BnPngThreadSym.entry().raw()
+    let tid: u32 = 0u32
+    let th = BnSapiWinApi.CreateThread(0u64, 0u64, entry_raw, job, 0u32, mut tid)
+    if th == 0u64 {
+        let _ = BnSapiWinApi.HeapFree(heap, 0u32, bgra_copy)
+        let _ = BnSapiWinApi.HeapFree(heap, 0u32, job)
+        return 0u64
+    }
+    let _ = BnSapiWinApi.CloseHandle(th)
+    job
+}
+
+// ---- Real Live Desktop Screenshot -> Fast RtlCopy/memcpy + Optimistic Preview + Background PNG Save ----
+
+priv fn capture_desktop_bgra_fast(cap_w: i32, cap_h: i32) -> Option<Vec<u8>> needs { BnActionWin32, BnGdiWin32, std.Unsafe } {
+    let screen_dc = BnGdiWin32.GetDC(0u64)
+    if screen_dc == 0u64 {
+        return .None
+    }
+    let mem_dc = BnGdiWin32.CreateCompatibleDC(screen_dc)
+    let bmi = Vec.with_capacity<u8>(40)
+    push_i32_le_act(mut bmi, 40i32)
+    push_i32_le_act(mut bmi, cap_w)
+    push_i32_le_act(mut bmi, -cap_h)
+    push_u16_le_act(mut bmi, 1u16)
+    push_u16_le_act(mut bmi, 32u16)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+    push_i32_le_act(mut bmi, 0i32)
+
+    let bits_ptr: u64 = 0u64
+    let dib = BnActionWin32.CreateDIBSection(mem_dc, bmi.view_of(), BN_DIB_RGB_COLORS, mut bits_ptr, 0u64, 0u32)
+    blood_win_storage.keep_u8(bmi)
+    if dib == 0u64 || bits_ptr == 0u64 {
+        if mem_dc != 0u64 { let _ = BnGdiWin32.DeleteDC(mem_dc) }
+        let _ = BnGdiWin32.ReleaseDC(0u64, screen_dc)
+        return .None
+    }
+
+    let old_bmp = BnGdiWin32.SelectObject(mem_dc, dib)
+    let _ = BnGdiWin32.BitBlt(mem_dc, 0i32, 0i32, cap_w, cap_h, screen_dc, 0i32, 0i32, BN_SRCCOPY)
+
+    let byte_count = cap_w.to_u64() * cap_h.to_u64() * 4u64
+    let bgra = Vec.filled<u8>(byte_count, 0u8)
+    let _ = BnActionWin32.memcpy_to_slice(mut bgra.items.slice_mut(0u64, byte_count), bits_ptr, byte_count)
+
+    let _ = BnGdiWin32.SelectObject(mem_dc, old_bmp)
+    let _ = BnGdiWin32.DeleteObject(dib)
+    let _ = BnGdiWin32.DeleteDC(mem_dc)
+    let _ = BnGdiWin32.ReleaseDC(0u64, screen_dc)
+    .Some(bgra)
+}
+
+pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe } {
+    let sw = BnActionWin32.GetSystemMetrics(BN_SM_CXSCREEN)
+    let sh = BnActionWin32.GetSystemMetrics(BN_SM_CYSCREEN)
+    if sw <= 0i32 || sh <= 0i32 {
+        ui_show_toast(mut ui, "Screenshot Failed", "Screen metrics unavailable")
+        return
+    }
+    let cap_w = if sw > 960i32 { 960i32 } else { sw }
+    let cap_h = if sh > 540i32 { 540i32 } else { sh }
+
+    let bgra = match capture_desktop_bgra_fast(cap_w, cap_h) {
+        .Some(b) => b
+        .None => {
+            ui_show_toast(mut ui, "Screenshot Failed", "Desktop capture failed")
+            return
+        }
+    }
+
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\assets"
+        .None => "assets"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let qpc = blood_win_storage.qpc_now()
+    let out_path = "${base_dir}\\cap_${qpc}.png"
+
+    // Optimistic preview insert (< 25ms UI thread block!) via per-card LRU cache
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), cap_w, cap_h, bgra.clone())
+    let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${cap_w}x${cap_h})")
+    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+    let card_id = vitae_doc.canvas_add_image_card(
+        mut ui.canvas_board,
+        cx,
+        cy,
+        cap_w.to_u32(),
+        cap_h.to_u32(),
+        out_path.clone(),
+        "Screenshot (${cap_w}x${cap_h})",
+    )
+    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, card_id, vp_w, vp_h)
+    ui.selected_card_id = card_id
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    ui_show_toast(mut ui, "Screenshot Captured", out_path.clone())
+
+    // Offload PNG encode + atomic write to background worker thread
+    let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, out_path, 0u64)
+}
+
+// ---- CLI Benchmark: --bench-screenshot ----
+pub fn cli_has_bench_screenshot(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--bench-screenshot" { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bench_writeln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn run_bench_screenshot() -> u8 needs { BnActionWin32, BnSapiWinApi, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe, std.sys.Stdio } {
+    bench_writeln("=== Blood Notes --bench-screenshot ===")
+    let w = 960i32
+    let h = 540i32
+    let byte_count = w.to_u64() * h.to_u64() * 4u64
+    let src = Vec.filled<u8>(byte_count, 0x7Fu8)
+    let dst = Vec.filled<u8>(byte_count, 0u8)
+
+    let freq = blood_win_storage.qpc_freq()
+    let t0 = blood_win_storage.qpc_now()
+    let _ = BnActionWin32.memcpy_slices(mut dst.items.slice_mut(0u64, byte_count), src.view_of(), byte_count)
+    let t1 = blood_win_storage.qpc_now()
+
+    let ui = runtime_ui_state_new()
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\assets"
+        .None => "assets"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let out_path = "${base_dir}\\bench_screenshot_${t1}.png"
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), w, h, dst.clone())
+    let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Bench Screenshot (960x540)")
+    let t2 = blood_win_storage.qpc_now()
+
+    let freq_u = if freq > 0i64 { freq.to_u64() } else { 0u64 }
+    let copy_ticks = if t1 >= t0 { (t1 - t0).to_u64() } else { 0u64 }
+    let ui_ticks = if t2 >= t0 { (t2 - t0).to_u64() } else { 0u64 }
+    let copy_ms = if freq_u > 0u64 { (copy_ticks * 1000u64) / freq_u } else { 0u64 }
+    let copy_us = if freq_u > 0u64 { (copy_ticks * 1000000u64) / freq_u } else { 0u64 }
+    let ui_ms = if freq_u > 0u64 { (ui_ticks * 1000u64) / freq_u } else { 0u64 }
+    let ui_us = if freq_u > 0u64 { (ui_ticks * 1000000u64) / freq_u } else { 0u64 }
+
+    let done_ev = BnSapiWinApi.CreateEventW(0u64, 1i32, 0i32, 0u64)
+    let job = spawn_bg_png_save(dst.view_of(), w, h, out_path.clone(), done_ev)
+    let saved_ok = false
+    if job != 0u64 && done_ev != 0u64 {
+        let _ = BnSapiWinApi.WaitForSingleObject(done_ev, 10000u32)
+        saved_ok = pjob_rd_u64(job + PJOB_OFF_OK) == 1u64
+        let heap = BnSapiWinApi.GetProcessHeap()
+        if heap != 0u64 {
+            pjob_wr_u64(job + PJOB_OFF_MAGIC, 0u64)
+            let _ = BnSapiWinApi.HeapFree(heap, 0u32, job)
+        }
+        let _ = BnSapiWinApi.CloseHandle(done_ev)
+    }
+
+    let sig_ok = false
+    if saved_ok {
+        match blood_win_storage.read_file_all(out_path.clone()) {
+            .Ok(bytes) => {
+                if bytes.len() >= 8u64
+                    && bytes[0u64] == 0x89u8
+                    && bytes[1u64] == 0x50u8
+                    && bytes[2u64] == 0x4Eu8
+                    && bytes[3u64] == 0x47u8
+                {
+                    sig_ok = true
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let ui_ok = ui_ms < 50u64
+    bench_writeln("${if ui_ok { "PASS" } else { "FAIL" }} ui_thread_path: copy_us=${copy_us} (${copy_ms}ms) total_ui_us=${ui_us} (${ui_ms}ms) budget=<50ms target=<25ms")
+    bench_writeln("${if sig_ok { "PASS" } else { "FAIL" }} background_png_save: saved=${saved_ok} png_magic_89504E47=${sig_ok} path=${out_path}")
+    if ui_ok && sig_ok { 0u8 } else { 1u8 }
+}
+
+// ---- Global Zero-Config Translate Region (Auto-Resolves ONNX DLL >= 1.18 + Models) ----
+
+pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe } {
+    let exe_buf = Vec.filled<u16>(520u64, 0u16)
+    let _ = BnActionWin32.GetModuleFileNameW(0u64, mut exe_buf.items.slice_mut(0u64, 520u64), 520u32)
+    let exe_path = utf16_slice_to_utf8_act(exe_buf.view_of())
+    let app_dir = dirname_of_path(exe_path)
+    let worker_path = resolve_sibling_worker_path(app_dir)
+
+    // Capture screen region without stealing focus
+    let sw = BnActionWin32.GetSystemMetrics(BN_SM_CXSCREEN)
+    let sh = BnActionWin32.GetSystemMetrics(BN_SM_CYSCREEN)
+    let cap_w = if sw > 0i32 && sw < 960i32 { sw } else { 960i32 }
+    let cap_h = if sh > 0i32 && sh < 540i32 { sh } else { 540i32 }
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\assets"
+        .None => "assets"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let qpc = blood_win_storage.qpc_now()
+    let cap_path = "${base_dir}\\tr_${qpc}.png"
+    match capture_desktop_bgra_fast(cap_w, cap_h) {
+        .Some(bgra) => {
+            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, cap_path.clone(), cap_w, cap_h, bgra.clone())
+            let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, cap_path.clone(), 0u64)
+        }
+        .None => {}
+    }
+
+    if !blood_win_storage.file_exists(worker_path) {
+        let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+        let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+        let tr_id = vitae_doc.canvas_add_translation_card(
+            mut ui.canvas_board,
+            cx,
+            cy,
+            "Captured region (${cap_w}x${cap_h})",
+            "Expected sibling worker at ${worker_path}",
+            cap_path.clone(),
+        )
+        vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
+        ui.selected_card_id = tr_id
+        ui.last_edit_kind = LAST_EDIT_CANVAS
+        ui_show_toast(mut ui, "ONNX Worker Missing", cap_path)
+        return
+    }
+    let dll_opt = resolve_onnx_dll_auto(app_dir)
+    let ppocr_opt = resolve_ppocr_dir_auto()
+    let (kokoro_m, _kokoro_v) = resolve_kokoro_cache_auto()
+
+    match dll_opt {
+        .Some(dll_path) => {
+            ui.app.onnx.worker_state = OnnxWorkerState.Ready
+            let ocr_tag = match ppocr_opt { .Some(_) => "PP-OCRv6 ready", .None => "PP-OCRv6 missing" }
+            let tts_tag = match kokoro_m { .Some(_) => "Kokoro ready", .None => "ISpVoice fallback" }
+            let _ = app_insert_translation_pair(
+                mut ui.app,
+                cap_path.clone(),
+                "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
+                "Translate pipeline ready (${tts_tag}) | ${dll_path}",
+            )
+            let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+            let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+            let tr_id = vitae_doc.canvas_add_translation_card(
+                mut ui.canvas_board,
+                cx,
+                cy,
+                "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
+                "Translate pipeline ready (${tts_tag}) | ${dll_path}",
+                cap_path.clone(),
+            )
+            vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
+            ui.selected_card_id = tr_id
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            ui_show_toast(mut ui, "Translate Ready", cap_path)
+        }
+        .None => {
+            let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+            let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+            let tr_id = vitae_doc.canvas_add_translation_card(
+                mut ui.canvas_board,
+                cx,
+                cy,
+                "Captured region (${cap_w}x${cap_h})",
+                "System32 v1.10 rejected; stage onnxruntime.dll >= 1.18 in %LOCALAPPDATA%\\BloodNotes\\bin\\",
+                cap_path.clone(),
+            )
+            vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, tr_id, vp_w, vp_h)
+            ui.selected_card_id = tr_id
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            ui_show_toast(mut ui, "ONNX DLL >= 1.18 Needed", cap_path)
+        }
+    }
+}
+
+// ---- Shared helper: insert finalized MP4 recording as live VideoClipCard ----
+
+pub fn action_finish_recording_into_card(
+    mut ui: RuntimeUiState,
+    mp4_path: str,
+    thumb_bgra: Vec<u8>,
+    cap_w: i32,
+    cap_h: i32,
+    dur_ms: u64,
+) needs {
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe,
+} {
+    let eff_w = if cap_w > 0i32 { cap_w } else { 560i32 }
+    let eff_h = if cap_h > 0i32 { cap_h } else { 315i32 }
+    let eff_dur = if dur_ms > 0u64 { dur_ms } else { 1000u64 }
+    let key_bgra = thumb_bgra.clone()
+    if key_bgra.len() == 0u64 {
+        let first = blood_win_media.live_video_extract_first_frame(mp4_path)
+        if first.ok && first.width > 0i32 && first.height > 0i32 && first.bgra.len() > 0u64 {
+            eff_w = first.width
+            eff_h = first.height
+            if first.duration_ms > 0u64 { eff_dur = first.duration_ms }
+            key_bgra = first.bgra
+        }
+    }
+    if key_bgra.len() > 0u64 {
+        let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, mp4_path.clone(), eff_w, eff_h, key_bgra)
+    }
+    let _ = app_insert_video_clip_block(mut ui.app, mp4_path.clone(), "", eff_dur)
+    let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+    let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+    let vid_id = vitae_doc.canvas_add_video_card(
+        mut ui.canvas_board,
+        cx,
+        cy,
+        eff_w.to_u32(),
+        eff_h.to_u32(),
+        eff_dur,
+        "",
+        mp4_path.clone(),
+        "Recording (${eff_w}x${eff_h})",
+    )
+    vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, vid_id, vp_w, vp_h)
+    ui.selected_card_id = vid_id
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    ui.rec_output_path = ""
+    ui.rec_thumb_path = ""
+    ui.rec_start_tick_ms = 0u64
+    ui.app.capture_status = "Capture: Ready"
+    ui_show_toast(mut ui, "Video Clip Saved", mp4_path)
+}

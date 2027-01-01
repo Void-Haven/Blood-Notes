@@ -95,39 +95,6 @@ pub struct ToolbarButton {
     pub rect: ChromeRect,
 }
 
-pub fn compute_toolbar_buttons(
-    toolbar: ChromeRect,
-    replay_armed: bool,
-    mic_muted: bool,
-) -> Vec<ToolbarButton> {
-    let buttons: Vec<ToolbarButton> = Vec.new<ToolbarButton>()
-    let pad_x = 6i32
-    let gap = 4i32
-    let btn_h = if toolbar.h > 8i32 { toolbar.h - 8i32 } else { toolbar.h }
-    let btn_y = toolbar.y + (toolbar.h - btn_h) / 2i32
-    let count = 12i32
-    let avail_w = toolbar.w - pad_x * 2i32 - gap * (count - 1i32)
-    let btn_w = if avail_w > count * 40i32 { avail_w / count } else { 40i32 }
-
-    let replay_label = if replay_armed { "Replay ON" } else { "Replay OFF" }
-    let mic_label = if mic_muted { "Mic Unmute" } else { "Mic Mute" }
-
-    let x = toolbar.x + pad_x
-    buttons.push(ToolbarButton { action_id: ACTION_SCREENSHOT,       label: "Screenshot",  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TRANSLATE_REGION, label: "Translate",   rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_CLIP_REPLAY,      label: "Clip",        rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_REPLAY,    label: replay_label,  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_DICTATION, label: "Dictate",     rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_RECORDING, label: "Record",      rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_MIC_KILL_SWITCH,  label: mic_label,     rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_INSERT_FLOWCHART, label: "Flowchart",   rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_INK,       label: "Ink",         rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_TOGGLE_THEME,     label: "Theme",       rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_EXPORT_MD,        label: "Export .md",  rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } }); x = x + btn_w + gap
-    buttons.push(ToolbarButton { action_id: ACTION_STOP_READING,     label: "Stop TTS",    rect: ChromeRect { x: x, y: btn_y, w: btn_w, h: btn_h } })
-    buttons
-}
-
 pub fn hit_test_toolbar(buttons: [ToolbarButton], x: i32, y: i32) -> Option<u32> {
     let i: u64 = 0u64
     while i < buttons.len() {
@@ -208,58 +175,10 @@ pub fn chrome_colors_for_theme(is_dark: bool) -> ChromeColors {
     }
 }
 
-// ---- Corner Toast Descriptor ----
-pub struct ToastDescriptor {
-    pub title: str,
-    pub body: str,
-    pub ex_style: u32,
-    pub display_affinity: u32,
-}
-
-pub fn make_toast_descriptor(title: str, body: str) -> ToastDescriptor {
-    ToastDescriptor {
-        title: title.clone(),
-        body: body.clone(),
-        ex_style: BN_WS_EX_NOACTIVATE,
-        display_affinity: BN_WDA_EXCLUDEFROMCAPTURE,
-    }
-}
-
 // ---- Render Descriptors (D2D / GDI Ready) ----
 pub fn format_tab_label(title: str, is_dirty: bool) -> str {
     if is_dirty {
         return "* ${title}"
     }
     title.clone()
-}
-
-priv fn format_find_bar_summary(
-    match_count: u64,
-    active_match: u64,
-    case_sensitive: bool,
-    whole_word: bool,
-) -> str {
-    let cs = if case_sensitive { "[Aa]" } else { " Aa " }
-    let ww = if whole_word { "[\\b]" } else { " \\b " }
-    if match_count == 0u64 {
-        return "${cs} ${ww}  0 matches"
-    }
-    let idx = active_match + 1u64
-    "${cs} ${ww}  ${idx}/${match_count}"
-}
-
-priv fn format_status_bar_badge(
-    is_vitae: bool,
-    line: u64,
-    col: u64,
-    has_bom: bool,
-    is_crlf: bool,
-    is_dark: bool,
-    mic_status: str,
-) -> str {
-    let kind = if is_vitae { "Vitae" } else { "Plain" }
-    let enc = if has_bom { "UTF-8 BOM" } else { "UTF-8" }
-    let eol = if is_crlf { "CRLF" } else { "LF" }
-    let theme = if is_dark { "Night" } else { "Day" }
-    "${kind}  |  Ln ${line}, Col ${col}  |  ${enc}  |  ${eol}  |  ${theme}  |  ${mic_status}"
 }

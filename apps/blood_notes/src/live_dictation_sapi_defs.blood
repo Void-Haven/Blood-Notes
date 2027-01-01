@@ -1,0 +1,416 @@
+namespace blood_notes
+
+// ============================================================================
+// Live Windows SAPI5 Dictation — Constants, GUIDs, Memory Helpers & Ring Queue
+// (Pure Blood 0.0.26 — Single-EXE Safe)
+// ============================================================================
+
+pub const BN_WM_APP_VOICE_EVENT: u32 = 0x8002u32
+
+pub const BN_VOICE_EV_INTERIM: u64    = 1u64
+pub const BN_VOICE_EV_FINAL_TEXT: u64 = 2u64
+pub const BN_VOICE_EV_COMMAND: u64    = 3u64
+pub const BN_VOICE_EV_ERROR: u64      = 4u64
+
+pub const BN_SAPI_MODE_NONE: u64   = 0u64
+pub const BN_SAPI_MODE_INPROC: u64 = 1u64
+pub const BN_SAPI_MODE_SHARED: u64 = 2u64
+
+// ---- COM / SAPI5 Constants (verified against Windows SDK 10.0.26100.0 sapi.h) ----
+priv const SAPI_COINIT_MULTITHREADED: u32  = 0x0u32
+priv const SAPI_CLSCTX_ALL: u32            = 23u32
+priv const SAPI_HEAP_ZERO_MEMORY: u32      = 0x00000008u32
+priv const SAPI_INFINITE: u32              = 0xFFFFFFFFu32
+priv const SAPI_WAIT_OBJECT_0: u32         = 0u32
+priv const SAPI_INVALID_HANDLE: u64        = 0xFFFFFFFFFFFFFFFFu64
+priv const SAPI_CP_UTF8: u32               = 65001u32
+
+priv const SAPI_SPEI_RECOGNITION: u16      = 38u16
+priv const SAPI_SPEI_HYPOTHESIS: u16       = 39u16
+priv const SAPI_SPET_LPARAM_IS_OBJECT: u16 = 2u16
+priv const SAPI_SP_NORMAL_CONFIDENCE: i8   = 0i8
+priv const SAPI_SPRAF_TOPLEVEL_ACTIVE: u32 = 3u32
+priv const SAPI_SPRST_ACTIVE: u32          = 1u32
+priv const SAPI_SPRST_ACTIVE_ALWAYS: u32   = 2u32
+priv const SAPI_SPRS_INACTIVE: u32         = 0u32
+priv const SAPI_SPRS_ACTIVE: u32           = 1u32
+priv const SAPI_SPGS_ENABLED: u32          = 1u32
+priv const SAPI_SPWT_LEXICAL: u32          = 1u32
+priv const SAPI_SPLO_STATIC: u32           = 0u32
+priv const SAPI_SPFEI_FLAGCHECK: u64       = 0x0000000240000000u64
+// (1 << 38) | (1 << 39) | SPFEI_FLAGCHECK
+priv const SAPI_SPFEI_RECO_AND_HYPO: u64   = 0x000000C240000000u64
+
+// ---- Shared HeapAlloc Thread Context Layout (Zero cross-thread GC aliasing) ----
+priv const SCTX_MAGIC_VAL: u64         = 0x424E534150490001u64
+priv const SCTX_OFF_MAGIC: u64         = 0u64
+priv const SCTX_OFF_HWND: u64          = 8u64
+priv const SCTX_OFF_STOP_EVENT: u64    = 16u64
+priv const SCTX_OFF_READY_EVENT: u64   = 24u64
+priv const SCTX_OFF_THREAD_HANDLE: u64 = 32u64
+priv const SCTX_OFF_MODE: u64          = 40u64
+priv const SCTX_OFF_LAST_HR: u64       = 48u64
+priv const SCTX_OFF_NOTIFY_HANDLE: u64 = 56u64
+priv const SCTX_OFF_ECHO_GATED: u64    = 64u64
+priv const SCTX_OFF_DICT_ENABLED: u64  = 72u64
+priv const SCTX_OFF_INIT_DONE: u64     = 80u64
+priv const SCTX_OFF_HEAD: u64          = 88u64
+priv const SCTX_OFF_TAIL: u64          = 96u64
+priv const SCTX_OFF_LOCK_FLAG: u64     = 104u64
+priv const SCTX_OFF_MODE_EVENT: u64    = 112u64
+priv const SCTX_OFF_HR_INPUT: u64      = 120u64
+priv const SCTX_OFF_HR_RECO_STATE: u64 = 128u64
+priv const SCTX_OFF_HR_RULE: u64       = 136u64
+priv const SCTX_OFF_HR_ADD_WORD: u64   = 144u64
+priv const SCTX_OFF_HR_COMMIT: u64     = 152u64
+priv const SCTX_OFF_HR_RULE_STATE: u64 = 160u64
+priv const SCTX_OFF_HR_GRAM_STATE: u64 = 168u64
+priv const SCTX_OFF_HR_INTEREST: u64   = 176u64
+priv const SCTX_OFF_HR_NOTIFY: u64     = 184u64
+priv const SCTX_OFF_CMD_COUNT: u64     = 192u64
+priv const SCTX_OFF_CMD_ENABLED: u64   = 200u64
+priv const SCTX_OFF_PROBE_REQ: u64     = 208u64
+priv const SCTX_OFF_PROBE_BITS: u64    = 216u64
+priv const SCTX_OFF_PROBE_DONE: u64    = 224u64
+priv const SCTX_OFF_QUEUE: u64         = 256u64
+
+priv const SCTX_QUEUE_CAP: u64         = 32u64
+priv const SCTX_SLOT_BYTES: u64        = 528u64
+priv const SCTX_SLOT_TEXT_MAX: u64     = 500u64
+priv const SCTX_TOTAL_BYTES: u64       = SCTX_OFF_QUEUE + (SCTX_QUEUE_CAP * SCTX_SLOT_BYTES)
+
+@repr(C) @derive(Copy)
+pub struct BnSapiGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct BnSpEvent {
+    pub e_event_id: u16
+    pub el_param_type: u16
+    pub ul_stream_num: u32
+    pub ull_audio_stream_offset: u64
+    pub w_param: u64
+    pub l_param: u64
+}
+
+pub struct VoiceQueueEvent {
+    pub kind: u64
+    pub cmd_id: u64
+    pub text: str
+}
+
+// ---- Verified SAPI5 GUIDs ----
+priv fn bn_clsid_sp_inproc_reco() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0x41B89B6Bu32, data2: 0x9399u16, data3: 0x11D2u16,
+        data4: [0x96u8, 0x23u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+    }
+}
+
+priv fn bn_clsid_sp_shared_reco() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0x3BEE4890u32, data2: 0x4FE9u16, data3: 0x4A37u16,
+        data4: [0x8Cu8, 0x1Eu8, 0x5Eu8, 0x7Eu8, 0x12u8, 0x79u8, 0xCFu8, 0x95u8],
+    }
+}
+
+priv fn bn_iid_isp_recognizer() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0xC2B5F241u32, data2: 0xDAA0u16, data3: 0x4507u16,
+        data4: [0x9Eu8, 0x16u8, 0x5Au8, 0x1Eu8, 0xAAu8, 0x2Bu8, 0x7Au8, 0x5Cu8],
+    }
+}
+
+priv fn bn_clsid_sp_obj_tok_category() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0xA910187Fu32, data2: 0x0C7Au16, data3: 0x45ACu16,
+        data4: [0x92u8, 0xCCu8, 0x59u8, 0xEDu8, 0xAFu8, 0xB7u8, 0x7Bu8, 0x53u8],
+    }
+}
+
+priv fn bn_iid_isp_obj_tok_cat() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0x2D3D3845u32, data2: 0x39AFu16, data3: 0x4850u16,
+        data4: [0xBBu8, 0xF9u8, 0x40u8, 0xB4u8, 0x97u8, 0x80u8, 0x01u8, 0x1Du8],
+    }
+}
+
+priv fn bn_clsid_sp_object_token() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0xEF411752u32, data2: 0x3736u16, data3: 0x4CB4u16,
+        data4: [0x9Cu8, 0x8Cu8, 0x8Eu8, 0xF4u8, 0xCCu8, 0xB5u8, 0x8Eu8, 0xFEu8],
+    }
+}
+
+priv fn bn_iid_isp_object_token() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0x14056589u32, data2: 0xE16Cu16, data3: 0x11D2u16,
+        data4: [0xBBu8, 0x90u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0xC0u8],
+    }
+}
+
+priv fn bn_clsid_sp_mm_audio_in() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0xCF3D2E50u32, data2: 0x53F2u16, data3: 0x11D2u16,
+        data4: [0x96u8, 0x0Cu8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xE6u8, 0x28u8],
+    }
+}
+
+priv fn bn_iid_iunknown() -> BnSapiGuid {
+    BnSapiGuid {
+        data1: 0x00000000u32, data2: 0x0000u16, data3: 0x0000u16,
+        data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+    }
+}
+
+// ---- Raw Memory Helpers ----
+priv fn sctx_rd_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(addr))
+}
+
+priv fn sctx_wr_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u64>(std.ffi.MutPtr.from_raw<u64>(addr), val)
+}
+
+priv fn sctx_rd_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<u8>(std.ffi.Ptr.from_raw<u8>(addr))
+}
+
+priv fn sctx_wr_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.write<u8>(std.ffi.MutPtr.from_raw<u8>(addr), val)
+}
+
+priv fn sctx_rd_i8(addr: u64) -> i8 needs { std.Unsafe } {
+    std.ffi.Ptr.read<i8>(std.ffi.Ptr.from_raw<i8>(addr))
+}
+
+priv fn sctx_rd_f32(addr: u64) -> f32 needs { std.Unsafe } {
+    std.ffi.Ptr.read<f32>(std.ffi.Ptr.from_raw<f32>(addr))
+}
+
+priv fn sapi_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = sctx_rd_u64(obj)
+    if vtbl == 0u64 { return 0u64 }
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.add<u64>(std.ffi.Ptr.from_raw<u64>(vtbl), slot))
+}
+
+priv fn sapi_utf16z(s: str) -> Vec<u16> {
+    let b = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u16>(b.len() + 1u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push(b[i].to_u16())
+        i += 1u64
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn format_hr_hex(hr: i32) -> str {
+    let u = hr.to_u32()
+    let hex_chars = "0123456789ABCDEF"
+    let hb = std.bytes.of_str(hex_chars)
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    out.push_byte(48u8) // '0'
+    out.push_byte(120u8) // 'x'
+    let shift: i32 = 28i32
+    while shift >= 0i32 {
+        let nib = ((u >> shift.to_u32()) & 0xFu32).to_u64()
+        out.push_byte(hb[nib])
+        shift -= 4i32
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0x00000000" }
+}
+
+// ---- Normalized 9-Command Matcher ----
+priv fn bn_norm_ascii_lower(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let start: u64 = 0u64
+    let end: u64 = b.len()
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 10u8 || b[start] == 13u8 || b[start] == 46u8 || b[start] == 44u8 || b[start] == 33u8 || b[start] == 63u8) {
+        start += 1u64
+    }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 46u8 || b[end - 1u64] == 44u8 || b[end - 1u64] == 33u8 || b[end - 1u64] == 63u8) {
+        end -= 1u64
+    }
+    if start >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let in_ws = false
+    let i = start
+    while i < end {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+            out.push_byte(lc)
+            in_ws = false
+        }
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+pub fn match_live_voice_command(raw: str) -> Option<u32> {
+    let norm = bn_norm_ascii_lower(raw)
+    match_voice_command(norm)
+}
+
+priv fn bn_sapi_command_phrases() -> Vec<str> {
+    let p = Vec.new<str>()
+    p.push("screenshot")
+    p.push("screen shot")
+    p.push("take screenshot")
+    p.push("take a screenshot")
+    p.push("translate this")
+    p.push("clip that")
+    p.push("new note")
+    p.push("stop reading")
+    p.push("start dictation")
+    p.push("stop dictation")
+    p.push("start recording")
+    p.push("stop recording")
+    p
+}
+
+// ---- Thread-Safe Ring Queue Push / Pop ----
+priv fn sctx_push_event(ctx: u64, kind: u64, cmd_id: u64, text: str) needs { BnSapiWinApi, std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
+    }
+    let head = sctx_rd_u64(ctx + SCTX_OFF_HEAD)
+    let tail = sctx_rd_u64(ctx + SCTX_OFF_TAIL)
+    let next_head = (head + 1u64) % SCTX_QUEUE_CAP
+    if next_head == tail {
+        sctx_wr_u64(ctx + SCTX_OFF_TAIL, (tail + 1u64) % SCTX_QUEUE_CAP)
+    }
+    let slot = ctx + SCTX_OFF_QUEUE + (head * SCTX_SLOT_BYTES)
+    let raw = std.bytes.of_str(text)
+    let n = if raw.len() > SCTX_SLOT_TEXT_MAX { SCTX_SLOT_TEXT_MAX } else { raw.len() }
+    sctx_wr_u64(slot + 0u64, kind)
+    sctx_wr_u64(slot + 8u64, cmd_id)
+    sctx_wr_u64(slot + 16u64, n)
+    let i: u64 = 0u64
+    while i < n {
+        sctx_wr_u8(slot + 24u64 + i, raw[i])
+        i += 1u64
+    }
+    sctx_wr_u8(slot + 24u64 + n, 0u8)
+    sctx_wr_u64(ctx + SCTX_OFF_HEAD, next_head)
+
+    let hwnd = sctx_rd_u64(ctx + SCTX_OFF_HWND)
+    if hwnd != 0u64 {
+        let _ = BnSapiWinApi.PostMessageW(hwnd, BN_WM_APP_VOICE_EVENT, 0u64, 0i64)
+    }
+}
+
+pub fn dictation_push_synthetic(ctx: u64, kind: u64, cmd_id: u64, text: str) needs { BnSapiWinApi, std.Unsafe } {
+    sctx_push_event(ctx, kind, cmd_id, text)
+}
+
+pub fn dictation_pop_event(ctx: u64) -> Option<VoiceQueueEvent> needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return .None
+    }
+    let head = sctx_rd_u64(ctx + SCTX_OFF_HEAD)
+    let tail = sctx_rd_u64(ctx + SCTX_OFF_TAIL)
+    if tail == head {
+        return .None
+    }
+    let slot = ctx + SCTX_OFF_QUEUE + (tail * SCTX_SLOT_BYTES)
+    let kind = sctx_rd_u64(slot + 0u64)
+    let cmd_id = sctx_rd_u64(slot + 8u64)
+    let n = sctx_rd_u64(slot + 16u64)
+    let safe_n = if n > SCTX_SLOT_TEXT_MAX { SCTX_SLOT_TEXT_MAX } else { n }
+    let out = std.bytes.Bytes.with_capacity(safe_n)
+    let i: u64 = 0u64
+    while i < safe_n {
+        out.push_byte(sctx_rd_u8(slot + 24u64 + i))
+        i += 1u64
+    }
+    sctx_wr_u64(ctx + SCTX_OFF_TAIL, (tail + 1u64) % SCTX_QUEUE_CAP)
+    let txt = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    .Some(VoiceQueueEvent {
+        kind: kind,
+        cmd_id: cmd_id,
+        text: txt,
+    })
+}
+
+pub fn dictation_set_echo_gate(ctx: u64, gated: bool) needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
+    }
+    sctx_wr_u64(ctx + SCTX_OFF_ECHO_GATED, if gated { 1u64 } else { 0u64 })
+}
+
+pub fn dictation_set_free_speech(ctx: u64, enabled: bool) needs { BnSapiWinApi, std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
+    }
+    sctx_wr_u64(ctx + SCTX_OFF_DICT_ENABLED, if enabled { 1u64 } else { 0u64 })
+    let mode_ev = sctx_rd_u64(ctx + SCTX_OFF_MODE_EVENT)
+    if mode_ev != 0u64 {
+        let _ = BnSapiWinApi.SetEvent(mode_ev)
+    }
+}
+
+pub fn dictation_set_commands_enabled(ctx: u64, enabled: bool) needs { BnSapiWinApi, std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return
+    }
+    sctx_wr_u64(ctx + SCTX_OFF_CMD_ENABLED, if enabled { 1u64 } else { 0u64 })
+    let mode_ev = sctx_rd_u64(ctx + SCTX_OFF_MODE_EVENT)
+    if mode_ev != 0u64 {
+        let _ = BnSapiWinApi.SetEvent(mode_ev)
+    }
+}
+
+priv fn sctx_rd_hr(ctx: u64, off: u64) -> i32 needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return -1i32
+    }
+    sctx_rd_u64(ctx + off).to_i32()
+}
+
+pub fn dictation_last_hr(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_LAST_HR) }
+pub fn dictation_hr_input(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_INPUT) }
+pub fn dictation_hr_reco_state(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_RECO_STATE) }
+pub fn dictation_hr_rule(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_RULE) }
+pub fn dictation_hr_add_word(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_ADD_WORD) }
+pub fn dictation_hr_commit(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_COMMIT) }
+pub fn dictation_hr_rule_state(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_RULE_STATE) }
+pub fn dictation_hr_gram_state(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_GRAM_STATE) }
+pub fn dictation_hr_interest(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_INTEREST) }
+pub fn dictation_hr_notify(ctx: u64) -> i32 needs { std.Unsafe } { sctx_rd_hr(ctx, SCTX_OFF_HR_NOTIFY) }
+
+pub fn dictation_cmd_phrase_count(ctx: u64) -> u64 needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return 0u64
+    }
+    sctx_rd_u64(ctx + SCTX_OFF_CMD_COUNT)
+}
+
+pub fn dictation_mode_name(ctx: u64) -> str needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return "none"
+    }
+    let m = sctx_rd_u64(ctx + SCTX_OFF_MODE)
+    if m == BN_SAPI_MODE_INPROC { "inproc" }
+    else if m == BN_SAPI_MODE_SHARED { "shared" }
+    else { "none" }
+}
+
+pub fn dictation_notify_handle(ctx: u64) -> u64 needs { std.Unsafe } {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return 0u64
+    }
+    sctx_rd_u64(ctx + SCTX_OFF_NOTIFY_HANDLE)
+}

@@ -1,0 +1,209 @@
+namespace blood_notes
+
+pub fn ui_canvas_vp_dims(ui: RuntimeUiState) -> (f64, f64) {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    let vw = if vp.w > 0i32 { vp.w.to_f64() } else { 800.0 }
+    let vh = if vp.h > 0i32 { vp.h.to_f64() } else { 600.0 }
+    (vw, vh)
+}
+
+pub fn ui_pause_active_video(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx != 0u64 {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+    }
+    ui.active_video_playing = false
+}
+
+pub fn ui_close_active_video(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, blood_win_media.CaptureWinApi, std.Unsafe } {
+    if ui.active_video_ctx != 0u64 {
+        blood_win_media.live_video_close(ui.active_video_ctx)
+        ui.active_video_ctx = 0u64
+    }
+    ui.active_video_card_id = ""
+    ui.active_video_playing = false
+    ui.active_video_frame_seq = 0u64
+}
+
+pub fn ui_auto_pause_if_video_offscreen(mut ui: RuntimeUiState) needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx == 0u64 || !ui.active_video_playing || ui.active_video_card_id == "" {
+        return
+    }
+    let (vw, vh) = ui_canvas_vp_dims(ui)
+    if !vitae_doc.canvas_is_card_visible(ui.canvas_board, ui.active_video_card_id, vw, vh) {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        ui.active_video_playing = false
+        ui.app.status_message = "Video paused (off-screen)"
+    }
+}
+
+pub fn ui_poll_active_video_frame(mut ui: RuntimeUiState) -> bool needs { blood_win_media.LiveMediaWinApi, std.Unsafe } {
+    if ui.active_video_ctx == 0u64 || ui.active_video_card_id == "" {
+        return false
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let fw: i32 = 0i32
+    let fh: i32 = 0i32
+    let pos_ms: u64 = 0u64
+    let dur_ms: u64 = 0u64
+    let fseq: u64 = 0u64
+    let is_playing = false
+    let got = blood_win_media.live_video_poll_state(
+        ui.active_video_ctx,
+        mut buf,
+        mut fw,
+        mut fh,
+        mut pos_ms,
+        mut dur_ms,
+        mut fseq,
+        mut is_playing,
+    )
+    ui.active_video_playing = is_playing
+    ui.active_video_frame_seq = fseq
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.active_video_card_id) {
+        .Some(ci) => {
+            ui.canvas_board.cards[ci].video_pos_ms = pos_ms
+            if dur_ms > 0u64 {
+                ui.canvas_board.cards[ci].duration_ms = dur_ms
+            }
+            if got && fw > 0i32 && fh > 0i32 && buf.len() > 0u64 {
+                let key = ui.canvas_board.cards[ci].asset_sha256.clone()
+                let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, key, fw, fh, buf)
+            }
+            return true
+        }
+        .None => return false
+    }
+}
+
+pub fn ui_active_video_toggle_play(hwnd: u64, mut ui: RuntimeUiState, card_idx: u64) needs {
+    blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym, blood_win_media.CaptureWinApi, std.Unsafe
+} {
+    if card_idx >= ui.canvas_board.cards.len() {
+        return
+    }
+    let card_id = ui.canvas_board.cards[card_idx].id.clone()
+    let media_path = ui.canvas_board.cards[card_idx].asset_sha256.clone()
+    if media_path == "" {
+        ui_show_toast(mut ui, "Video Missing", "No MP4 file attached to this card")
+        return
+    }
+    // Strictly 1 active video plays at a time
+    if ui.active_video_ctx != 0u64 && ui.active_video_card_id != card_id {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        blood_win_media.live_video_close(ui.active_video_ctx)
+        ui.active_video_ctx = 0u64
+        ui.active_video_card_id = ""
+        ui.active_video_playing = false
+    }
+    if ui.active_video_ctx == 0u64 {
+        let ctx = blood_win_media.live_video_open(media_path, hwnd, BN_WM_APP_VIDEO_FRAME)
+        if ctx == 0u64 {
+            ui_show_toast(mut ui, "Video Open Failed", media_path)
+            return
+        }
+        ui.active_video_ctx = ctx
+        ui.active_video_card_id = card_id
+        blood_win_media.live_video_set_volume(ctx, ui.canvas_board.cards[card_idx].video_volume)
+        blood_win_media.live_video_set_muted(ctx, ui.canvas_board.cards[card_idx].video_muted)
+        blood_win_media.live_video_set_loop(ctx, ui.canvas_board.cards[card_idx].video_loop)
+        blood_win_media.live_video_play(ctx)
+        ui.active_video_playing = true
+        ui.app.status_message = "Playing video"
+    } else if ui.active_video_playing {
+        blood_win_media.live_video_pause(ui.active_video_ctx)
+        ui.active_video_playing = false
+        ui.app.status_message = "Video paused"
+    } else {
+        blood_win_media.live_video_play(ui.active_video_ctx)
+        ui.active_video_playing = true
+        ui.app.status_message = "Playing video"
+    }
+}
+
+pub fn ui_handle_video_card_click(hwnd: u64, mut ui: RuntimeUiState, mx: i32, my: i32) -> bool needs {
+    blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym, blood_win_media.CaptureWinApi, std.Unsafe
+} {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if !rect_hit(vp, mx, my) || ui.ink_ribbon_open || ui.active_flow_tool != FlowRibbonTool.Select {
+        return false
+    }
+    // Check topmost video card under pointer
+    let n = ui.canvas_board.cards.len()
+    let k: u64 = 0u64
+    while k < n {
+        let ci = n - 1u64 - k
+        let card_id = ui.canvas_board.cards[ci].id.clone()
+        let cx = ui.canvas_board.cards[ci].x
+        let cy = ui.canvas_board.cards[ci].y
+        let cw = ui.canvas_board.cards[ci].w
+        let ch = ui.canvas_board.cards[ci].h
+        let is_video = match ui.canvas_board.cards[ci].kind {
+            .VideoClipCard => true
+            _ => false
+        }
+        if is_video {
+            let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, cx, cy, vp.x.to_f64(), vp.y.to_f64())
+            let (x1, y1) = vitae_doc.world_to_screen(ui.canvas_board.camera, cx + cw, cy + ch, vp.x.to_f64(), vp.y.to_f64())
+            let cr = ChromeRect { x: x0.to_i32(), y: y0.to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32() }
+            if rect_hit(cr, mx, my) {
+                let vc = compute_video_card_controls(cr)
+                let vhit = hit_test_video_card_controls(vc, mx, my)
+                match vhit {
+                    .PlayPause => {
+                        ui.selected_card_id = card_id
+                        ui_active_video_toggle_play(hwnd, mut ui, ci)
+                        return true
+                    }
+                    .VideoArea => {
+                        ui.selected_card_id = card_id
+                        ui_active_video_toggle_play(hwnd, mut ui, ci)
+                        return true
+                    }
+                    .SeekRatio(ratio) => {
+                        ui.selected_card_id = card_id.clone()
+                        let dur = ui.canvas_board.cards[ci].duration_ms
+                        let target_ms = (dur.to_f64() * ratio).to_u64()
+                        ui.canvas_board.cards[ci].video_pos_ms = target_ms
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_seek_ms(ui.active_video_ctx, target_ms)
+                        }
+                        return true
+                    }
+                    .VolumeRatio(ratio) => {
+                        ui.selected_card_id = card_id.clone()
+                        ui.canvas_board.cards[ci].video_volume = ratio
+                        ui.canvas_board.cards[ci].video_muted = false
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_volume(ui.active_video_ctx, ratio)
+                            blood_win_media.live_video_set_muted(ui.active_video_ctx, false)
+                        }
+                        return true
+                    }
+                    .MuteToggle => {
+                        ui.selected_card_id = card_id.clone()
+                        let next_m = !ui.canvas_board.cards[ci].video_muted
+                        ui.canvas_board.cards[ci].video_muted = next_m
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_muted(ui.active_video_ctx, next_m)
+                        }
+                        return true
+                    }
+                    .LoopToggle => {
+                        ui.selected_card_id = card_id.clone()
+                        let next_l = !ui.canvas_board.cards[ci].video_loop
+                        ui.canvas_board.cards[ci].video_loop = next_l
+                        if ui.active_video_ctx != 0u64 && ui.active_video_card_id == card_id {
+                            blood_win_media.live_video_set_loop(ui.active_video_ctx, next_l)
+                        }
+                        return true
+                    }
+                    _ => return false
+                }
+            }
+        }
+        k += 1u64
+    }
+    false
+}
