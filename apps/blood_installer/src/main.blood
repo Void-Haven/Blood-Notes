@@ -1,0 +1,609 @@
+/// 1-Click pure Blood 0.0.26 Windows installer & uninstaller for Blood Notes (`blood-notes-setup.exe`).
+/// Reuses `blood_win_installer_kit` (COM `IShellLinkW` shortcuts, HKCU Uninstall registry, file cleanup).
+/// Zero PowerShell, zero VBScript, zero `cmd.exe`, zero admin elevation required.
+namespace blood_installer
+
+pub const APP_NAME: str = "Blood Notes"
+pub const APP_VERSION: str = "26.00.2"
+pub const APP_PUBLISHER: str = "Void-Haven"
+pub const UNINSTALL_KEY: str = "BloodNotes"
+pub const MAIN_EXE: str = "blood-notes.exe"
+pub const STAGED_MAIN_EXE: str = "blood-notes.new.exe"
+pub const WORKER_EXE: str = "blood-notes-onnx-worker.exe"
+pub const ORT_DLL: str = "onnxruntime.dll"
+pub const SHORTCUT_FILENAME: str = "Blood Notes.lnk"
+pub const SHORTCUT_DESC: str = "Blood Notes — Pure Blood infinite-canvas notes"
+
+const MB_OK: u32 = 0x00000000u32
+const MB_YESNO: u32 = 0x00000004u32
+const MB_ICONERROR: u32 = 0x00000010u32
+const MB_ICONINFORMATION: u32 = 0x00000040u32
+const IDYES: i32 = 6i32
+const ERROR_ALREADY_EXISTS: u32 = 183u32
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010u32
+
+extern service InstallerWin32 {
+    fn MessageBoxW(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], flags: u32) -> i32 = "MessageBoxW"
+    fn CreateDirectoryW(@ptr path: [u16], sec_attrs: u64) -> i32 = "CreateDirectoryW"
+    fn GetFileAttributesW(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn GetLastError() -> u32 = "GetLastError"
+}
+
+pub struct InstallerOptions {
+    pub source_dir: str
+    pub install_dir: str
+    pub silent: bool
+    pub uninstall: bool
+    pub dry_run: bool
+    pub help: bool
+    pub no_shortcuts: bool
+    pub no_registry: bool
+    pub invalid_arg: str
+}
+
+pub fn default_options() -> InstallerOptions {
+    InstallerOptions {
+        source_dir: "",
+        install_dir: "",
+        silent: false,
+        uninstall: false,
+        dry_run: false,
+        help: false,
+        no_shortcuts: false,
+        no_registry: false,
+        invalid_arg: "",
+    }
+}
+
+pub fn parse_args(args: [str]) -> InstallerOptions {
+    let opts = default_options()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--silent" {
+            opts.silent = true
+        } else if a == "--uninstall" {
+            opts.uninstall = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--no-shortcuts" {
+            opts.no_shortcuts = true
+        } else if a == "--no-registry" {
+            opts.no_registry = true
+        } else if a == "--source-dir" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.source_dir = args[i].clone()
+            } else {
+                opts.invalid_arg = "Missing value for --source-dir"
+                return opts
+            }
+        } else if a == "--install-dir" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.install_dir = args[i].clone()
+            } else {
+                opts.invalid_arg = "Missing value for --install-dir"
+                return opts
+            }
+        } else if a.starts_with("-") {
+            opts.invalid_arg = "Unknown option: ${a}"
+            return opts
+        }
+        i += 1u64
+    }
+    opts
+}
+
+pub fn trim_trailing_sep(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let end = b.len()
+    while end > 0u64 {
+        let ch = b[end - 1u64]
+        if ch == 0x5Cu8 || ch == 0x2Fu8 {
+            // Preserve drive root like "C:\"
+            if end == 3u64 && b[1u64] == 0x3Au8 {
+                break
+            }
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == b.len() {
+        return path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(b[i])
+    }
+    try { out.to_str()? } catch { _ => path.clone() }
+}
+
+pub fn join_win_path(base: str, leaf: str) -> str {
+    let clean_base = trim_trailing_sep(base)
+    if clean_base.is_empty() {
+        return leaf.clone()
+    }
+    if leaf.is_empty() {
+        return clean_base
+    }
+    if clean_base.ends_with("\\") || clean_base.ends_with("/") {
+        "${clean_base}${leaf}"
+    } else {
+        "${clean_base}\\${leaf}"
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let clean = trim_trailing_sep(path)
+    let b = std.bytes.of_str(clean)
+    let idx: u64 = b.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if b[idx] == 0x5Cu8 || b[idx] == 0x2Fu8 {
+            if idx == 2u64 && b[1u64] == 0x3Au8 {
+                // Keep "C:\"
+                let root = std.bytes.Bytes.with_capacity(3u64)
+                root.push_byte(b[0u64])
+                root.push_byte(b[1u64])
+                root.push_byte(b[2u64])
+                return try { root.to_str()? } catch { _ => "" }
+            }
+            let out = std.bytes.Bytes.with_capacity(idx)
+            for i in 0..idx {
+                out.push_byte(b[i])
+            }
+            return try { out.to_str()? } catch { _ => "" }
+        }
+    }
+    ""
+}
+
+pub fn default_install_dir(local_appdata: str) -> str {
+    if local_appdata.is_empty() {
+        "%LOCALAPPDATA%\\BloodNotes"
+    } else {
+        join_win_path(local_appdata, "BloodNotes")
+    }
+}
+
+pub fn install_bin_dir(install_dir: str) -> str {
+    join_win_path(install_dir, "bin")
+}
+
+pub fn desktop_shortcut_path(desktop_dir: str) -> str {
+    if desktop_dir.is_empty() {
+        ""
+    } else {
+        join_win_path(desktop_dir, SHORTCUT_FILENAME)
+    }
+}
+
+pub fn start_menu_shortcut_path(programs_dir: str) -> str {
+    if programs_dir.is_empty() {
+        ""
+    } else {
+        join_win_path(programs_dir, SHORTCUT_FILENAME)
+    }
+}
+
+pub fn build_uninstall_entry(
+    install_dir: str,
+    uninstaller_exe: str,
+    total_bytes: u64,
+) -> blood_win_installer_kit.UninstallEntry {
+    let bin_dir = install_bin_dir(install_dir)
+    let main_exe = join_win_path(bin_dir, MAIN_EXE)
+    let uninst_cmd = if uninstaller_exe.is_empty() {
+        "\"${join_win_path(bin_dir, "blood-notes-setup.exe")}\" --uninstall"
+    } else {
+        "\"${uninstaller_exe}\" --uninstall"
+    }
+    blood_win_installer_kit.UninstallEntry {
+        key_name: UNINSTALL_KEY,
+        display_name: APP_NAME,
+        display_version: APP_VERSION,
+        publisher: APP_PUBLISHER,
+        install_location: trim_trailing_sep(install_dir),
+        display_icon: main_exe,
+        uninstall_string: uninst_cmd,
+        estimated_size_kb: blood_win_installer_kit.compute_estimated_size_kb(total_bytes),
+        no_modify: true,
+        no_repair: true,
+    }
+}
+
+pub fn format_usage() -> str {
+    let out = "Blood Notes Setup v${APP_VERSION} (100% Pure Blood 0.0.26)\n"
+    out.push("Usage: blood-notes-setup.exe [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  --source-dir <dir>   Directory containing blood-notes.exe (and optional worker/ORT DLL)\n")
+    out.push("  --install-dir <dir>  Target root directory (default: %LOCALAPPDATA%\\BloodNotes)\n")
+    out.push("  --silent             Run without interactive MessageBox prompts\n")
+    out.push("  --uninstall          Remove shortcuts, registry entry, and <install-dir>\\bin\\\n")
+    out.push("  --no-shortcuts       Skip Desktop and Start Menu shortcut creation/removal\n")
+    out.push("  --no-registry        Skip HKCU Uninstall registry registration/removal\n")
+    out.push("  --dry-run            Print planned actions without modifying disk or registry\n")
+    out.push("  --help, -h           Show this help message and exit\n")
+    out
+}
+
+pub fn format_dry_run_plan(
+    opts: InstallerOptions,
+    install_dir: str,
+    source_dir: str,
+    desktop_lnk: str,
+    start_menu_lnk: str,
+) -> str {
+    let bin_dir = install_bin_dir(install_dir)
+    if opts.uninstall {
+        let out = "Blood Notes Setup v${APP_VERSION} — DRY RUN (UNINSTALL)\n"
+        out.push("  Install dir: ${install_dir}\n")
+        out.push("  Remove bin dir: ${bin_dir}\n")
+        if !opts.no_shortcuts {
+            if !desktop_lnk.is_empty() { out.push("  Remove shortcut: ${desktop_lnk}\n") }
+            if !start_menu_lnk.is_empty() { out.push("  Remove shortcut: ${start_menu_lnk}\n") }
+        } else {
+            out.push("  Shortcuts: skipped (--no-shortcuts)\n")
+        }
+        if !opts.no_registry {
+            out.push("  Remove registry: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${UNINSTALL_KEY}\n")
+        } else {
+            out.push("  Registry: skipped (--no-registry)\n")
+        }
+        out.push("  User notes (.vitae): preserved\n")
+        return out
+    }
+    let out = "Blood Notes Setup v${APP_VERSION} — DRY RUN (INSTALL)\n"
+    out.push("  Source dir: ${source_dir}\n")
+    out.push("  Install dir: ${install_dir}\n")
+    out.push("  Bin dir: ${bin_dir}\n")
+    out.push("  Copy payload: ${join_win_path(source_dir, MAIN_EXE)} -> ${join_win_path(bin_dir, MAIN_EXE)}\n")
+    out.push("  Optional payload: ${WORKER_EXE}, ${ORT_DLL}\n")
+    if !opts.no_shortcuts {
+        if !desktop_lnk.is_empty() { out.push("  Create shortcut: ${desktop_lnk}\n") }
+        if !start_menu_lnk.is_empty() { out.push("  Create shortcut: ${start_menu_lnk}\n") }
+    } else {
+        out.push("  Shortcuts: skipped (--no-shortcuts)\n")
+    }
+    if !opts.no_registry {
+        out.push("  Register registry: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${UNINSTALL_KEY}\n")
+    } else {
+        out.push("  Registry: skipped (--no-registry)\n")
+    }
+    out
+}
+
+priv fn print_out(msg: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => {} }
+}
+
+priv fn show_msg(text: str, caption: str, flags: u32) -> i32 needs { InstallerWin32 } {
+    let tw = blood_win_installer_kit.utf8_to_utf16_vec(text)
+    let cw = blood_win_installer_kit.utf8_to_utf16_vec(caption)
+    defer {
+        blood_win_installer_kit.keep(tw)
+        blood_win_installer_kit.keep(cw)
+    }
+    InstallerWin32.MessageBoxW(0u64, tw.view_of(), cw.view_of(), flags)
+}
+
+priv fn dir_exists_w(path: str) -> bool needs { InstallerWin32 } {
+    let pw = blood_win_installer_kit.utf8_to_utf16_vec(path)
+    defer blood_win_installer_kit.keep(pw)
+    let attrs = InstallerWin32.GetFileAttributesW(pw.view_of())
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
+}
+
+priv fn file_exists_w(path: str) -> bool needs { InstallerWin32 } {
+    let pw = blood_win_installer_kit.utf8_to_utf16_vec(path)
+    defer blood_win_installer_kit.keep(pw)
+    let attrs = InstallerWin32.GetFileAttributesW(pw.view_of())
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+priv fn ensure_dir_recursive(path: str) -> bool needs { InstallerWin32 } {
+    let clean = trim_trailing_sep(path)
+    if clean.is_empty() {
+        return false
+    }
+    if dir_exists_w(clean) {
+        return true
+    }
+    let parent = parent_dir(clean)
+    if !parent.is_empty() && parent != clean {
+        if !ensure_dir_recursive(parent) {
+            return false
+        }
+    }
+    let pw = blood_win_installer_kit.utf8_to_utf16_vec(clean)
+    defer blood_win_installer_kit.keep(pw)
+    let ok = InstallerWin32.CreateDirectoryW(pw.view_of(), 0u64)
+    if ok != 0i32 {
+        return true
+    }
+    InstallerWin32.GetLastError() == ERROR_ALREADY_EXISTS || dir_exists_w(clean)
+}
+
+priv fn copy_file_w(src: str, dst: str) -> bool needs { blood_win_installer_kit.WinInstallerApi } {
+    let sw = blood_win_installer_kit.utf8_to_utf16_vec(src)
+    let dw = blood_win_installer_kit.utf8_to_utf16_vec(dst)
+    defer {
+        blood_win_installer_kit.keep(sw)
+        blood_win_installer_kit.keep(dw)
+    }
+    blood_win_installer_kit.WinInstallerApi.CopyFileW(sw.view_of(), dw.view_of(), 0i32) != 0i32
+}
+
+priv fn file_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let meta = std.sys.Fs.stat(path)?
+        meta.len
+    } catch {
+        _ => 0u64
+    }
+}
+
+priv fn resolve_source_dir(explicit: str) -> str needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi } {
+    if !explicit.is_empty() {
+        return trim_trailing_sep(explicit)
+    }
+    let self_exe = blood_win_installer_kit.get_self_exe_path_w()
+    let self_dir = parent_dir(self_exe)
+    if !self_dir.is_empty() && file_exists_w(join_win_path(self_dir, MAIN_EXE)) {
+        return self_dir
+    }
+    if file_exists_w(join_win_path(".ops\\out\\release", MAIN_EXE)) {
+        return ".ops\\out\\release"
+    }
+    if file_exists_w(join_win_path("apps\\blood_notes", MAIN_EXE)) {
+        return "apps\\blood_notes"
+    }
+    if !self_dir.is_empty() {
+        self_dir
+    } else {
+        ".ops\\out\\release"
+    }
+}
+
+priv fn resolve_install_dir(explicit: str) -> str needs { blood_win_installer_kit.WinInstallerApi, std.sys.Env } {
+    if !explicit.is_empty() {
+        return trim_trailing_sep(explicit)
+    }
+    match blood_win_installer_kit.get_local_appdata_dir() {
+        .Some(d) => default_install_dir(d),
+        .None => {
+            let env_d = std.sys.Env.var("LOCALAPPDATA") ?? ""
+            default_install_dir(env_d)
+        },
+    }
+}
+
+priv fn launch_installed_app(exe_path: str, work_dir: str) needs { blood_win_installer_kit.WinInstallerApi } {
+    let op_w = blood_win_installer_kit.utf8_to_utf16_vec("open")
+    let exe_w = blood_win_installer_kit.utf8_to_utf16_vec(exe_path)
+    let empty_w = blood_win_installer_kit.utf8_to_utf16_vec("")
+    let dir_w = blood_win_installer_kit.utf8_to_utf16_vec(work_dir)
+    defer {
+        blood_win_installer_kit.keep(op_w)
+        blood_win_installer_kit.keep(exe_w)
+        blood_win_installer_kit.keep(empty_w)
+        blood_win_installer_kit.keep(dir_w)
+    }
+    let _ = blood_win_installer_kit.WinInstallerApi.ShellExecuteW(
+        0u64,
+        op_w.view_of(),
+        exe_w.view_of(),
+        empty_w.view_of(),
+        dir_w.view_of(),
+        blood_win_installer_kit.SW_SHOWNORMAL,
+    )
+}
+
+priv fn run_uninstall(
+    opts: InstallerOptions,
+    install_dir: str,
+    desktop_lnk: str,
+    start_menu_lnk: str,
+) -> u8 needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi, std.sys.Stdio } {
+    let bin_dir = install_bin_dir(install_dir)
+    if !opts.no_shortcuts {
+        if !desktop_lnk.is_empty() {
+            let _ = blood_win_installer_kit.delete_file_w(desktop_lnk)
+        }
+        if !start_menu_lnk.is_empty() {
+            let _ = blood_win_installer_kit.delete_file_w(start_menu_lnk)
+        }
+    }
+    if !opts.no_registry {
+        match blood_win_installer_kit.remove_uninstall_entry(UNINSTALL_KEY) {
+            .Some(warn) => print_out("Warning: ${warn}\n"),
+            .None => {},
+        }
+    }
+    if dir_exists_w(bin_dir) {
+        blood_win_installer_kit.delete_tree_w(bin_dir, "")
+        let _ = blood_win_installer_kit.remove_dir_w(bin_dir)
+    }
+    // Remove install root only if empty (preserves any user .vitae notes)
+    if dir_exists_w(install_dir) {
+        let _ = blood_win_installer_kit.remove_dir_w(install_dir)
+    }
+    print_out("Blood Notes uninstalled cleanly from ${bin_dir}. User notes were preserved.\n")
+    if !opts.silent {
+        let _ = show_msg(
+            "Blood Notes has been uninstalled cleanly.\n\nYour .vitae notes were preserved.",
+            "Blood Notes Setup",
+            MB_OK | MB_ICONINFORMATION,
+        )
+    }
+    0u8
+}
+
+priv fn run_install(
+    opts: InstallerOptions,
+    source_dir: str,
+    install_dir: str,
+    desktop_lnk: str,
+    start_menu_lnk: str,
+) -> u8 needs { InstallerWin32, blood_win_installer_kit.WinInstallerApi, std.sys.Stdio, std.sys.Fs, std.Unsafe } {
+    let src_main = join_win_path(source_dir, MAIN_EXE)
+    if !file_exists_w(src_main) {
+        let err = "Could not find ${MAIN_EXE} in source directory: ${source_dir}\n"
+        print_out("Error: ${err}")
+        if !opts.silent {
+            let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
+        }
+        return 2u8
+    }
+
+    let bin_dir = install_bin_dir(install_dir)
+    if !ensure_dir_recursive(bin_dir) {
+        let err = "Failed to create installation directory: ${bin_dir}\n"
+        print_out("Error: ${err}")
+        if !opts.silent {
+            let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
+        }
+        return 3u8
+    }
+
+    let dst_main = join_win_path(bin_dir, MAIN_EXE)
+    let staged_main = join_win_path(bin_dir, STAGED_MAIN_EXE)
+    let total_bytes: u64 = file_size_bytes(src_main)
+    let staged = false
+
+    if !copy_file_w(src_main, dst_main) {
+        // Destination may be locked/running; stage instead of force-killing user's open notes.
+        if !copy_file_w(src_main, staged_main) {
+            let err = "Failed to copy ${MAIN_EXE} into ${bin_dir}\n"
+            print_out("Error: ${err}")
+            if !opts.silent {
+                let _ = show_msg(err, "Blood Notes Setup", MB_OK | MB_ICONERROR)
+            }
+            return 4u8
+        }
+        staged = true
+        print_out("Note: ${MAIN_EXE} is currently running. Staged update to ${staged_main}\n")
+    }
+
+    // Copy optional companion binaries when present.
+    let src_worker = join_win_path(source_dir, WORKER_EXE)
+    if file_exists_w(src_worker) {
+        total_bytes += file_size_bytes(src_worker)
+        let _ = copy_file_w(src_worker, join_win_path(bin_dir, WORKER_EXE))
+    }
+    let src_ort = join_win_path(source_dir, ORT_DLL)
+    if file_exists_w(src_ort) {
+        total_bytes += file_size_bytes(src_ort)
+        let _ = copy_file_w(src_ort, join_win_path(bin_dir, ORT_DLL))
+    }
+
+    // Copy installer itself into bin dir so Apps & Features uninstall works cleanly.
+    let self_exe = blood_win_installer_kit.get_self_exe_path_w()
+    let dst_uninstaller = join_win_path(bin_dir, "blood-notes-setup.exe")
+    if !self_exe.is_empty() && file_exists_w(self_exe) {
+        let _ = copy_file_w(self_exe, dst_uninstaller)
+    }
+
+    if !opts.no_shortcuts {
+        if !desktop_lnk.is_empty() {
+            match blood_win_installer_kit.create_shortcut(blood_win_installer_kit.ShortcutOptions {
+                lnk_path: desktop_lnk.clone(),
+                target_path: dst_main.clone(),
+                arguments: "",
+                working_dir: bin_dir.clone(),
+                icon_path: dst_main.clone(),
+                icon_index: 0i32,
+                description: SHORTCUT_DESC,
+            }) {
+                .Ok(_) => {},
+                .Err(hr) => print_out("Warning: Desktop shortcut failed (HRESULT ${hr}).\n"),
+            }
+        }
+        if !start_menu_lnk.is_empty() {
+            match blood_win_installer_kit.create_shortcut(blood_win_installer_kit.ShortcutOptions {
+                lnk_path: start_menu_lnk.clone(),
+                target_path: dst_main.clone(),
+                arguments: "",
+                working_dir: bin_dir.clone(),
+                icon_path: dst_main.clone(),
+                icon_index: 0i32,
+                description: SHORTCUT_DESC,
+            }) {
+                .Ok(_) => {},
+                .Err(hr) => print_out("Warning: Start Menu shortcut failed (HRESULT ${hr}).\n"),
+            }
+        }
+    }
+
+    if !opts.no_registry {
+        let entry = build_uninstall_entry(install_dir, dst_uninstaller, total_bytes)
+        let warns = blood_win_installer_kit.register_uninstall_entry(entry)
+        for i in 0..warns.len() {
+            print_out("Warning: ${warns[i]}\n")
+        }
+    }
+
+    if staged {
+        print_out("Blood Notes v${APP_VERSION} update staged at ${staged_main}\n")
+    } else {
+        print_out("Blood Notes v${APP_VERSION} installed to ${dst_main}\n")
+    }
+
+    if !opts.silent {
+        let msg = if staged {
+            "Blood Notes v${APP_VERSION} has been staged as blood-notes.new.exe because Blood Notes is currently running.\n\nLaunch Blood Notes now?"
+        } else {
+            "Blood Notes v${APP_VERSION} has been installed to:\n${bin_dir}\n\nLaunch Blood Notes now?"
+        }
+        let ans = show_msg(msg, "Blood Notes Setup", MB_YESNO | MB_ICONINFORMATION)
+        if ans == IDYES {
+            launch_installed_app(dst_main, bin_dir)
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, InstallerWin32, blood_win_installer_kit.WinInstallerApi } {
+            let args = std.os.args()
+            let opts = parse_args(args.view_of())
+            if !opts.invalid_arg.is_empty() {
+                print_out("Error: ${opts.invalid_arg}\n\n")
+                print_out(format_usage())
+                return 1u8
+            }
+            if opts.help {
+                print_out(format_usage())
+                return 0u8
+            }
+
+            let install_dir = resolve_install_dir(opts.install_dir)
+            let source_dir = resolve_source_dir(opts.source_dir)
+            let desktop_lnk = match blood_win_installer_kit.get_desktop_dir() {
+                .Some(d) => desktop_shortcut_path(d),
+                .None => "",
+            }
+            let start_menu_lnk = match blood_win_installer_kit.get_start_menu_programs_dir() {
+                .Some(d) => start_menu_shortcut_path(d),
+                .None => "",
+            }
+
+            if opts.dry_run {
+                print_out(format_dry_run_plan(opts, install_dir, source_dir, desktop_lnk, start_menu_lnk))
+                return 0u8
+            }
+
+            if opts.uninstall {
+                run_uninstall(opts, install_dir, desktop_lnk, start_menu_lnk)
+            } else {
+                run_install(opts, source_dir, install_dir, desktop_lnk, start_menu_lnk)
+            }
+        }
+    }
+}

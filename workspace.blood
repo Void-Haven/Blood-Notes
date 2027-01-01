@@ -23,6 +23,7 @@ Workspace {
         "kits/blood-win-canvas",
         "apps/blood_notes",
         "apps/blood_onnx_worker",
+        "apps/blood_installer",
         "bench",
     ],
 }

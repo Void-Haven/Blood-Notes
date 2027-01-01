@@ -1,0 +1,24 @@
+Package {
+    name: "blood_installer",
+    version: "26.0.2",
+    entry: "blood_installer.main",
+    deps: [
+        Dep { name: "blood_win_installer_kit", allow_ffi: true },
+    ],
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "user32",
+                "shell32",
+                "advapi32",
+                "ole32",
+                "uuid",
+            ],
+        },
+    },
+}

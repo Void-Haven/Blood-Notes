@@ -1,0 +1,112 @@
+namespace blood_installer
+
+test "path resolution helpers" {
+    assert(trim_trailing_sep("C:\\Apps\\BloodNotes\\") == "C:\\Apps\\BloodNotes")
+    assert(trim_trailing_sep("C:\\") == "C:\\")
+    assert(join_win_path("C:\\Apps\\BloodNotes\\", "bin") == "C:\\Apps\\BloodNotes\\bin")
+    assert(join_win_path("C:\\", "BloodNotes") == "C:\\BloodNotes")
+    assert(parent_dir("C:\\Apps\\BloodNotes\\bin\\blood-notes.exe") == "C:\\Apps\\BloodNotes\\bin")
+    assert(parent_dir("C:\\blood-notes.exe") == "C:\\")
+    assert(default_install_dir("C:\\Users\\Demo\\AppData\\Local") == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes")
+    assert(install_bin_dir("C:\\Users\\Demo\\AppData\\Local\\BloodNotes") == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin")
+    assert(desktop_shortcut_path("C:\\Users\\Demo\\Desktop") == "C:\\Users\\Demo\\Desktop\\Blood Notes.lnk")
+    assert(start_menu_shortcut_path("C:\\Users\\Demo\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs") == "C:\\Users\\Demo\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Blood Notes.lnk")
+}
+
+test "parse args install flags" {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("--silent")
+    args.push("--dry-run")
+    args.push("--no-shortcuts")
+    args.push("--no-registry")
+    args.push("--source-dir")
+    args.push("D:\\payload")
+    args.push("--install-dir")
+    args.push("D:\\target")
+
+    let opts = parse_args(args.view_of())
+    assert(opts.silent)
+    assert(opts.dry_run)
+    assert(opts.no_shortcuts)
+    assert(opts.no_registry)
+    assert(!opts.uninstall)
+    assert(!opts.help)
+    assert(opts.source_dir == "D:\\payload")
+    assert(opts.install_dir == "D:\\target")
+    assert(opts.invalid_arg.is_empty())
+}
+
+test "parse args uninstall and help" {
+    let uargs: Vec<str> = Vec.new<str>()
+    uargs.push("--uninstall")
+    uargs.push("--silent")
+    let uopts = parse_args(uargs.view_of())
+    assert(uopts.uninstall)
+    assert(uopts.silent)
+    assert(uopts.invalid_arg.is_empty())
+
+    let hargs: Vec<str> = Vec.new<str>()
+    hargs.push("-h")
+    let hopts = parse_args(hargs.view_of())
+    assert(hopts.help)
+    assert(hopts.invalid_arg.is_empty())
+
+    let bad: Vec<str> = Vec.new<str>()
+    bad.push("--unknown-flag")
+    let bopts = parse_args(bad.view_of())
+    assert(!bopts.invalid_arg.is_empty())
+}
+
+test "uninstall entry formatting" {
+    let entry = build_uninstall_entry(
+        "C:\\Users\\Demo\\AppData\\Local\\BloodNotes",
+        "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes-setup.exe",
+        3723264u64,
+    )
+    assert(entry.key_name == "BloodNotes")
+    assert(entry.display_name == "Blood Notes")
+    assert(entry.display_version == "26.00.2")
+    assert(entry.publisher == "Void-Haven")
+    assert(entry.install_location == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes")
+    assert(entry.display_icon == "C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes.exe")
+    assert(entry.uninstall_string == "\"C:\\Users\\Demo\\AppData\\Local\\BloodNotes\\bin\\blood-notes-setup.exe\" --uninstall")
+    assert(entry.no_modify)
+    assert(entry.no_repair)
+    assert(entry.estimated_size_kb == 3636u32)
+
+    let subkey = blood_win_installer_kit.uninstall_subkey_path(entry.key_name)
+    assert(subkey == .Some("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BloodNotes"))
+}
+
+test "dry run plan and usage" {
+    let opts = default_options()
+    opts.dry_run = true
+    let plan = format_dry_run_plan(
+        opts,
+        "C:\\Temp\\BN",
+        "D:\\payload",
+        "C:\\Users\\Demo\\Desktop\\Blood Notes.lnk",
+        "C:\\Users\\Demo\\Start Menu\\Blood Notes.lnk",
+    )
+    assert(plan.contains("DRY RUN (INSTALL)"))
+    assert(plan.contains("C:\\Temp\\BN\\bin"))
+    assert(plan.contains("blood-notes.exe"))
+    assert(plan.contains("Blood Notes.lnk"))
+
+    opts.uninstall = true
+    opts.no_shortcuts = true
+    opts.no_registry = true
+    let uplan = format_dry_run_plan(opts, "C:\\Temp\\BN", "D:\\payload", "", "")
+    assert(uplan.contains("DRY RUN (UNINSTALL)"))
+    assert(uplan.contains("skipped (--no-shortcuts)"))
+    assert(uplan.contains("skipped (--no-registry)"))
+    assert(uplan.contains("preserved"))
+
+    let usage = format_usage()
+    assert(usage.contains("--source-dir"))
+    assert(usage.contains("--install-dir"))
+    assert(usage.contains("--silent"))
+    assert(usage.contains("--uninstall"))
+    assert(usage.contains("--dry-run"))
+    assert(usage.contains("--help"))
+}
