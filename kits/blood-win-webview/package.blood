@@ -1,0 +1,31 @@
+Package {
+    name: "blood_win_webview",
+    version: "0.1.0",
+    deps: [
+        Dep {
+            name: "blood_win_com",
+            source: .Path { path: "../../vendor/blood-win-kits/blood-win-com" },
+            allow_ffi: true,
+        },
+        Dep {
+            name: "blood_win_storage",
+            source: .Path { path: "../blood-win-storage" },
+            allow_ffi: true,
+        },
+    ],
+    ffi: Ffi {
+        symbols: [
+            "*",
+            "@indirect",
+        ],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "user32",
+                "ole32",
+                "advapi32",
+                "winhttp",
+            ],
+        },
+    },
+}

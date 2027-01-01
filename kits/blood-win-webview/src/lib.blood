@@ -1,0 +1,9 @@
+/// Pure-Blood native Windows Edge WebView2 COM kit & WinHTTP YouTube metadata/thumbnail fetcher.
+///
+/// Single-.exe safe: uses `@export` + `@c_symbol` + `std.ffi.CFn.raw()` (never `com_callback_alloc_from_exports`),
+/// keeps `@indirect` COM vtable calls strictly isolated in `Wv2ComVtbl`, and loads Windows' pre-installed
+/// `EmbeddedBrowserWebView.dll` dynamically via registry discovery.
+namespace blood_win_webview
+
+pub const PACKAGE_NAME: str = "blood_win_webview"
+pub const PACKAGE_VERSION: str = "0.1.0"
