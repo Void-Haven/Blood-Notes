@@ -1,0 +1,887 @@
+namespace vitae_doc
+
+pub const CANVAS_SCHEMA_VERSION: u32 = 1u32
+pub const CANVAS_SIDECAR_ENTRY: str = "canvas.json"
+
+pub const CANVAS_ZOOM_MIN: f64 = 0.25
+pub const CANVAS_ZOOM_MAX: f64 = 3.0
+
+pub const DEFAULT_SCREENSHOT_W: f64 = 560.0
+pub const DEFAULT_SCREENSHOT_H: f64 = 315.0
+pub const DEFAULT_TEXT_CARD_W: f64 = 320.0
+pub const DEFAULT_TEXT_CARD_H: f64 = 120.0
+pub const DEFAULT_FLOW_NODE_W: f64 = 180.0
+pub const DEFAULT_FLOW_NODE_H: f64 = 72.0
+
+pub const CARD_MIN_W: f64 = 96.0
+pub const CARD_MIN_H: f64 = 48.0
+
+pub const DELETE_BTN_SIZE: f64 = 22.0
+pub const RESIZE_GRIP_SIZE: f64 = 18.0
+pub const CONNECTOR_HIT_RADIUS: f64 = 8.0
+
+@derive(Copy, std.Json)
+pub struct CanvasCamera {
+    pub cam_x: f64
+    pub cam_y: f64
+    pub zoom: f64
+}
+
+pub fn canvas_camera_default() -> CanvasCamera {
+    CanvasCamera {
+        cam_x: 0.0,
+        cam_y: 0.0,
+        zoom: 1.0,
+    }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn sqrt_f64(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
+    }
+    let x = if v >= 1.0 { v } else { 1.0 }
+    for _i in 0u64..16u64 {
+        x = 0.5 * (x + v / x)
+    }
+    x
+}
+
+pub fn screen_to_world(cam: CanvasCamera, sx: f64, sy: f64, origin_x: f64, origin_y: f64) -> (f64, f64) {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let wx = (sx - origin_x) / z + cam.cam_x
+    let wy = (sy - origin_y) / z + cam.cam_y
+    (wx, wy)
+}
+
+pub fn world_to_screen(cam: CanvasCamera, wx: f64, wy: f64, origin_x: f64, origin_y: f64) -> (f64, f64) {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let sx = (wx - cam.cam_x) * z + origin_x
+    let sy = (wy - cam.cam_y) * z + origin_y
+    (sx, sy)
+}
+
+pub fn camera_zoom_at_cursor(
+    cam: CanvasCamera,
+    factor: f64,
+    cursor_sx: f64,
+    cursor_sy: f64,
+    origin_x: f64,
+    origin_y: f64,
+) -> CanvasCamera {
+    let (anchor_wx, anchor_wy) = screen_to_world(cam, cursor_sx, cursor_sy, origin_x, origin_y)
+    let old_z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let safe_factor = if factor > 0.0 { factor } else { 1.0 }
+    let new_z = clamp_f64(old_z * safe_factor, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    let new_cam_x = anchor_wx - (cursor_sx - origin_x) / new_z
+    let new_cam_y = anchor_wy - (cursor_sy - origin_y) / new_z
+    CanvasCamera {
+        cam_x: new_cam_x,
+        cam_y: new_cam_y,
+        zoom: new_z,
+    }
+}
+
+pub fn camera_pan_by_screen_delta(cam: CanvasCamera, dx_px: f64, dy_px: f64) -> CanvasCamera {
+    let z = clamp_f64(cam.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+    CanvasCamera {
+        cam_x: cam.cam_x - dx_px / z,
+        cam_y: cam.cam_y - dy_px / z,
+        zoom: z,
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum CanvasViewMode {
+    Canvas
+    Doc
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum FlowLayoutMode {
+    Free
+    Spine
+    Grid
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum CanvasCardKind {
+    TextCard
+    ImageCard
+    VideoClipCard
+    TranslationCard
+    FlowStart
+    FlowStep
+    FlowDecision
+    FlowService
+    FlowEnd
+}
+
+@derive(std.Json)
+pub struct CanvasCard {
+    pub id: str
+    pub kind: CanvasCardKind
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub aspect_locked: bool
+    pub aspect_ratio: f64
+    pub title: str
+    pub body: str
+    pub notes: str
+    pub link: str
+    pub asset_sha256: str
+    pub thumb_sha256: str
+    pub source_text: str
+    pub target_text: str
+    pub duration_ms: u64
+}
+
+@derive(std.Json)
+pub struct CanvasConnector {
+    pub id: str
+    pub from_id: str
+    pub to_id: str
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct CanvasBoard {
+    pub schema_version: u32
+    pub view_mode: CanvasViewMode
+    pub layout_mode: FlowLayoutMode
+    pub camera: CanvasCamera
+    pub cards: Vec<CanvasCard>
+    pub connectors: Vec<CanvasConnector>
+    pub next_seq: u64
+}
+
+pub enum CanvasHitTarget {
+    Empty
+    CardBody(str)
+    CardDeleteX(str)
+    CardResizeGrip(str)
+    Connector(str)
+}
+
+pub struct CanvasUndoHistory {
+    pub snapshots: Vec<str>
+    pub max_depth: u64
+}
+
+pub fn canvas_board_new() -> CanvasBoard {
+    CanvasBoard {
+        schema_version: CANVAS_SCHEMA_VERSION,
+        view_mode: CanvasViewMode.Canvas,
+        layout_mode: FlowLayoutMode.Free,
+        camera: canvas_camera_default(),
+        cards: Vec.new<CanvasCard>(),
+        connectors: Vec.new<CanvasConnector>(),
+        next_seq: 1u64,
+    }
+}
+
+priv fn next_id(mut board: CanvasBoard, prefix: str) -> str {
+    let seq = board.next_seq
+    board.next_seq = seq + 1u64
+    "${prefix}-${seq}"
+}
+
+priv fn fit_media_size(src_w: u32, src_h: u32) -> (f64, f64, f64) {
+    let sw = if src_w > 0u32 { src_w.to_f64() } else { DEFAULT_SCREENSHOT_W }
+    let sh = if src_h > 0u32 { src_h.to_f64() } else { DEFAULT_SCREENSHOT_H }
+    let ratio = sw / sh
+    let default_ratio = DEFAULT_SCREENSHOT_W / DEFAULT_SCREENSHOT_H
+    let (w, h) = if ratio >= default_ratio {
+        (DEFAULT_SCREENSHOT_W, DEFAULT_SCREENSHOT_W / ratio)
+    } else {
+        (DEFAULT_SCREENSHOT_H * ratio, DEFAULT_SCREENSHOT_H)
+    }
+    let cw = if w < CARD_MIN_W { CARD_MIN_W } else { w }
+    let ch = if h < CARD_MIN_H { CARD_MIN_H } else { h }
+    (cw, ch, ratio)
+}
+
+pub fn canvas_add_text_card_at(mut board: CanvasBoard, wx: f64, wy: f64, initial_text: str) -> str {
+    let id = next_id(mut board, "card")
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.TextCard,
+        x: wx,
+        y: wy,
+        w: DEFAULT_TEXT_CARD_W,
+        h: DEFAULT_TEXT_CARD_H,
+        aspect_locked: false,
+        aspect_ratio: DEFAULT_TEXT_CARD_W / DEFAULT_TEXT_CARD_H,
+        title: "",
+        body: initial_text.clone(),
+        notes: "",
+        link: "",
+        asset_sha256: "",
+        thumb_sha256: "",
+        source_text: "",
+        target_text: "",
+        duration_ms: 0u64,
+    })
+    id
+}
+
+pub fn canvas_add_image_card(
+    mut board: CanvasBoard,
+    wx: f64,
+    wy: f64,
+    src_w: u32,
+    src_h: u32,
+    asset_sha256: str,
+    caption: str,
+) -> str {
+    let id = next_id(mut board, "img")
+    let (w, h, ratio) = fit_media_size(src_w, src_h)
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.ImageCard,
+        x: wx,
+        y: wy,
+        w: w,
+        h: h,
+        aspect_locked: true,
+        aspect_ratio: ratio,
+        title: caption.clone(),
+        body: "",
+        notes: "",
+        link: "",
+        asset_sha256: asset_sha256.clone(),
+        thumb_sha256: "",
+        source_text: "",
+        target_text: "",
+        duration_ms: 0u64,
+    })
+    id
+}
+
+pub fn canvas_add_video_card(
+    mut board: CanvasBoard,
+    wx: f64,
+    wy: f64,
+    src_w: u32,
+    src_h: u32,
+    duration_ms: u64,
+    thumb_sha256: str,
+    asset_sha256: str,
+    caption: str,
+) -> str {
+    let id = next_id(mut board, "vid")
+    let (w, h, ratio) = fit_media_size(src_w, src_h)
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.VideoClipCard,
+        x: wx,
+        y: wy,
+        w: w,
+        h: h,
+        aspect_locked: true,
+        aspect_ratio: ratio,
+        title: caption.clone(),
+        body: "",
+        notes: "",
+        link: "",
+        asset_sha256: asset_sha256.clone(),
+        thumb_sha256: thumb_sha256.clone(),
+        source_text: "",
+        target_text: "",
+        duration_ms: duration_ms,
+    })
+    id
+}
+
+pub fn canvas_add_translation_card(
+    mut board: CanvasBoard,
+    wx: f64,
+    wy: f64,
+    source_text: str,
+    target_text: str,
+    screenshot_sha256: str,
+) -> str {
+    let id = next_id(mut board, "tr")
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: CanvasCardKind.TranslationCard,
+        x: wx,
+        y: wy,
+        w: DEFAULT_TEXT_CARD_W,
+        h: DEFAULT_TEXT_CARD_H + 40.0,
+        aspect_locked: false,
+        aspect_ratio: DEFAULT_TEXT_CARD_W / (DEFAULT_TEXT_CARD_H + 40.0),
+        title: "Translation",
+        body: "",
+        notes: "",
+        link: "",
+        asset_sha256: screenshot_sha256.clone(),
+        thumb_sha256: "",
+        source_text: source_text.clone(),
+        target_text: target_text.clone(),
+        duration_ms: 0u64,
+    })
+    id
+}
+
+pub fn canvas_add_flow_node_at(
+    mut board: CanvasBoard,
+    kind: CanvasCardKind,
+    wx: f64,
+    wy: f64,
+    title: str,
+) -> str {
+    let id = next_id(mut board, "flow")
+    board.cards.push(CanvasCard {
+        id: id.clone(),
+        kind: kind,
+        x: wx,
+        y: wy,
+        w: DEFAULT_FLOW_NODE_W,
+        h: DEFAULT_FLOW_NODE_H,
+        aspect_locked: false,
+        aspect_ratio: DEFAULT_FLOW_NODE_W / DEFAULT_FLOW_NODE_H,
+        title: title.clone(),
+        body: "",
+        notes: "",
+        link: "",
+        asset_sha256: "",
+        thumb_sha256: "",
+        source_text: "",
+        target_text: "",
+        duration_ms: 0u64,
+    })
+    id
+}
+
+priv fn find_card_index(board: CanvasBoard, card_id: str) -> Option<u64> {
+    for i in 0u64..board.cards.len() {
+        if board.cards[i].id == card_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn canvas_add_connector(
+    mut board: CanvasBoard,
+    from_id: str,
+    to_id: str,
+    label: str,
+) -> Option<str> {
+    if from_id == to_id {
+        return .None
+    }
+    if find_card_index(board, from_id).is_none() || find_card_index(board, to_id).is_none() {
+        return .None
+    }
+    for i in 0u64..board.connectors.len() {
+        if board.connectors[i].from_id == from_id && board.connectors[i].to_id == to_id {
+            return .None
+        }
+    }
+    let id = next_id(mut board, "conn")
+    board.connectors.push(CanvasConnector {
+        id: id.clone(),
+        from_id: from_id.clone(),
+        to_id: to_id.clone(),
+        label: label.clone(),
+    })
+    .Some(id)
+}
+
+pub fn canvas_cycle_connector_label(mut board: CanvasBoard, conn_id: str) -> str {
+    for i in 0u64..board.connectors.len() {
+        if board.connectors[i].id == conn_id {
+            let next_lbl = if board.connectors[i].label == "" {
+                "YES"
+            } else if board.connectors[i].label == "YES" {
+                "NO"
+            } else {
+                ""
+            }
+            board.connectors[i].label = next_lbl.clone()
+            return next_lbl
+        }
+    }
+    ""
+}
+
+priv fn point_in_rect(px: f64, py: f64, rx: f64, ry: f64, rw: f64, rh: f64) -> bool {
+    px >= rx && px <= rx + rw && py >= ry && py <= ry + rh
+}
+
+priv fn point_to_segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let len_sq = abx * abx + aby * aby
+    if len_sq <= 0.0001 {
+        let dx = px - ax
+        let dy = py - ay
+        return sqrt_f64(dx * dx + dy * dy)
+    }
+    let t = clamp_f64(((px - ax) * abx + (py - ay) * aby) / len_sq, 0.0, 1.0)
+    let cx = ax + t * abx
+    let cy = ay + t * aby
+    let dx = px - cx
+    let dy = py - cy
+    sqrt_f64(dx * dx + dy * dy)
+}
+
+pub fn canvas_hit_test(
+    board: CanvasBoard,
+    sx: f64,
+    sy: f64,
+    origin_x: f64,
+    origin_y: f64,
+    selected_card_id: str,
+) -> CanvasHitTarget {
+    let n = board.cards.len()
+    if n > 0u64 {
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            let c = board.cards[i]
+            let (x0, y0) = world_to_screen(board.camera, c.x, c.y, origin_x, origin_y)
+            let (x1, y1) = world_to_screen(board.camera, c.x + c.w, c.y + c.h, origin_x, origin_y)
+            let rw = x1 - x0
+            let rh = y1 - y0
+            if c.id == selected_card_id {
+                let del_x = x1 - DELETE_BTN_SIZE
+                let del_y = y0
+                if point_in_rect(sx, sy, del_x, del_y, DELETE_BTN_SIZE, DELETE_BTN_SIZE) {
+                    return .CardDeleteX(c.id.clone())
+                }
+                let grip_x = x1 - RESIZE_GRIP_SIZE
+                let grip_y = y1 - RESIZE_GRIP_SIZE
+                if point_in_rect(sx, sy, grip_x, grip_y, RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE) {
+                    return .CardResizeGrip(c.id.clone())
+                }
+            }
+            if point_in_rect(sx, sy, x0, y0, rw, rh) {
+                return .CardBody(c.id.clone())
+            }
+        }
+    }
+
+    for i in 0u64..board.connectors.len() {
+        let conn = board.connectors[i]
+        let from_idx = find_card_index(board, conn.from_id)
+        let to_idx = find_card_index(board, conn.to_id)
+        match from_idx {
+            .Some(fi) => {
+                match to_idx {
+                    .Some(ti) => {
+                        let fc = board.cards[fi]
+                        let tc = board.cards[ti]
+                        let (ax, ay) = world_to_screen(
+                            board.camera,
+                            fc.x + fc.w * 0.5,
+                            fc.y + fc.h * 0.5,
+                            origin_x,
+                            origin_y,
+                        )
+                        let (bx, by) = world_to_screen(
+                            board.camera,
+                            tc.x + tc.w * 0.5,
+                            tc.y + tc.h * 0.5,
+                            origin_x,
+                            origin_y,
+                        )
+                        let dist = point_to_segment_dist(sx, sy, ax, ay, bx, by)
+                        if dist <= CONNECTOR_HIT_RADIUS {
+                            return .Connector(conn.id.clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    .Empty
+}
+
+pub fn canvas_move_card(mut board: CanvasBoard, card_id: str, new_wx: f64, new_wy: f64) -> bool {
+    for i in 0u64..board.cards.len() {
+        if board.cards[i].id == card_id {
+            board.cards[i].x = new_wx
+            board.cards[i].y = new_wy
+            return true
+        }
+    }
+    false
+}
+
+pub fn canvas_resize_card(
+    mut board: CanvasBoard,
+    card_id: str,
+    proposed_w: f64,
+    proposed_h: f64,
+    shift_held: bool,
+) -> bool {
+    for i in 0u64..board.cards.len() {
+        if board.cards[i].id == card_id {
+            let locked = board.cards[i].aspect_locked && !shift_held
+            let ratio = if board.cards[i].aspect_ratio > 0.01 {
+                board.cards[i].aspect_ratio
+            } else {
+                1.0
+            }
+            let nw = if proposed_w < CARD_MIN_W { CARD_MIN_W } else { proposed_w }
+            let nh = if locked {
+                let derived_h = nw / ratio
+                if derived_h < CARD_MIN_H {
+                    CARD_MIN_H
+                } else {
+                    derived_h
+                }
+            } else {
+                if proposed_h < CARD_MIN_H { CARD_MIN_H } else { proposed_h }
+            }
+            let final_w = if locked && nh == CARD_MIN_H && (nw / ratio) < CARD_MIN_H {
+                CARD_MIN_H * ratio
+            } else {
+                nw
+            }
+            board.cards[i].w = final_w
+            board.cards[i].h = nh
+            if !locked && nh > 0.0 {
+                board.cards[i].aspect_ratio = final_w / nh
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn canvas_delete_card(mut board: CanvasBoard, card_id: str) -> bool {
+    let found = false
+    let kept_cards = Vec.with_capacity<CanvasCard>(board.cards.len())
+    for i in 0u64..board.cards.len() {
+        if board.cards[i].id == card_id {
+            found = true
+        } else {
+            kept_cards.push(board.cards[i].clone())
+        }
+    }
+    if !found {
+        return false
+    }
+    board.cards = kept_cards
+
+    let kept_conns = Vec.with_capacity<CanvasConnector>(board.connectors.len())
+    for i in 0u64..board.connectors.len() {
+        let conn = board.connectors[i]
+        if conn.from_id != card_id && conn.to_id != card_id {
+            kept_conns.push(conn.clone())
+        }
+    }
+    board.connectors = kept_conns
+    true
+}
+
+pub fn canvas_delete_connector(mut board: CanvasBoard, conn_id: str) -> bool {
+    let found = false
+    let kept = Vec.with_capacity<CanvasConnector>(board.connectors.len())
+    for i in 0u64..board.connectors.len() {
+        if board.connectors[i].id == conn_id {
+            found = true
+        } else {
+            kept.push(board.connectors[i].clone())
+        }
+    }
+    if !found {
+        return false
+    }
+    board.connectors = kept
+    true
+}
+
+pub fn canvas_undo_history_new(max_depth: u64) -> CanvasUndoHistory {
+    let cap = if max_depth == 0u64 { 64u64 } else { max_depth }
+    CanvasUndoHistory {
+        snapshots: Vec.new<str>(),
+        max_depth: cap,
+    }
+}
+
+pub fn canvas_undo_push(mut hist: CanvasUndoHistory, board: CanvasBoard) {
+    let snap = encode_canvas_json(board)
+    hist.snapshots.push(snap)
+    while hist.snapshots.len() > hist.max_depth {
+        let trimmed = Vec.with_capacity<str>(hist.snapshots.len() - 1u64)
+        for i in 1u64..hist.snapshots.len() {
+            trimmed.push(hist.snapshots[i].clone())
+        }
+        hist.snapshots = trimmed
+    }
+}
+
+pub fn canvas_undo_pop(mut hist: CanvasUndoHistory) -> Option<CanvasBoard> {
+    let n = hist.snapshots.len()
+    if n == 0u64 {
+        return .None
+    }
+    let raw = hist.snapshots[n - 1u64].clone()
+    let kept = Vec.with_capacity<str>(n - 1u64)
+    for i in 0u64..(n - 1u64) {
+        kept.push(hist.snapshots[i].clone())
+    }
+    hist.snapshots = kept
+    match decode_canvas_json(raw) {
+        .Ok(b) => .Some(b)
+        .Err(_) => .None
+    }
+}
+
+pub fn canvas_auto_organize(mut board: CanvasBoard, mode: FlowLayoutMode) {
+    board.layout_mode = mode
+    match mode {
+        .Free => {}
+        .Spine => {
+            let cur_x: f64 = 40.0
+            let cur_y: f64 = 40.0
+            let gap_x: f64 = 48.0
+            for i in 0u64..board.cards.len() {
+                board.cards[i].x = cur_x
+                board.cards[i].y = cur_y
+                cur_x += board.cards[i].w + gap_x
+            }
+        }
+        .Grid => {
+            let cols: u64 = 3u64
+            let start_x: f64 = 40.0
+            let cur_x: f64 = start_x
+            let cur_y: f64 = 40.0
+            let row_h: f64 = 0.0
+            let gap_x: f64 = 36.0
+            let gap_y: f64 = 36.0
+            let col: u64 = 0u64
+            for i in 0u64..board.cards.len() {
+                let cw = board.cards[i].w
+                let ch = board.cards[i].h
+                board.cards[i].x = cur_x
+                board.cards[i].y = cur_y
+                cur_x += cw + gap_x
+                if ch > row_h {
+                    row_h = ch
+                }
+                col += 1u64
+                if col >= cols {
+                    col = 0u64
+                    cur_x = start_x
+                    cur_y += row_h + gap_y
+                    row_h = 0.0
+                }
+            }
+        }
+    }
+}
+
+priv fn str_to_flow_kind(s: str) -> CanvasCardKind {
+    if s == "start" {
+        CanvasCardKind.FlowStart
+    } else if s == "decision" {
+        CanvasCardKind.FlowDecision
+    } else if s == "service" {
+        CanvasCardKind.FlowService
+    } else if s == "end" {
+        CanvasCardKind.FlowEnd
+    } else {
+        CanvasCardKind.FlowStep
+    }
+}
+
+priv fn flow_kind_to_str(kind: CanvasCardKind) -> str {
+    match kind {
+        .FlowStart => "start"
+        .FlowDecision => "decision"
+        .FlowService => "service"
+        .FlowEnd => "end"
+        _ => "step"
+    }
+}
+
+priv fn is_flow_kind(kind: CanvasCardKind) -> bool {
+    match kind {
+        .FlowStart => true
+        .FlowStep => true
+        .FlowDecision => true
+        .FlowService => true
+        .FlowEnd => true
+        _ => false
+    }
+}
+
+pub fn canvas_from_note_json(note: NoteJson) -> CanvasBoard {
+    let board = canvas_board_new()
+    let cur_y: f64 = 40.0
+    let gap_y: f64 = 28.0
+    for i in 0u64..note.blocks.len() {
+        let b = note.blocks[i]
+        match b {
+            .Text(tb) => {
+                let _id = canvas_add_text_card_at(mut board, 40.0, cur_y, tb.text)
+                cur_y += DEFAULT_TEXT_CARD_H + gap_y
+            }
+            .Image(ib) => {
+                let _id = canvas_add_image_card(mut board, 40.0, cur_y, ib.width, ib.height, ib.asset_sha256, ib.caption)
+                cur_y += DEFAULT_SCREENSHOT_H + gap_y
+            }
+            .VideoClip(vb) => {
+                let _id = canvas_add_video_card(mut board, 40.0, cur_y, 16u32, 9u32, vb.duration_ms, vb.thumb_sha256, vb.asset_sha256, vb.caption)
+                cur_y += DEFAULT_SCREENSHOT_H + gap_y
+            }
+            .TranslationPair(tp) => {
+                let _id = canvas_add_translation_card(mut board, 40.0, cur_y, tp.source_text, tp.target_text, tp.screenshot_sha256)
+                cur_y += DEFAULT_TEXT_CARD_H + 40.0 + gap_y
+            }
+            .Flowchart(fc) => {
+                for j in 0u64..fc.nodes.len() {
+                    let n = fc.nodes[j]
+                    let kind = str_to_flow_kind(n.kind)
+                    let id = next_id(mut board, "flow")
+                    board.cards.push(CanvasCard {
+                        id: n.id.clone(),
+                        kind: kind,
+                        x: n.x,
+                        y: n.y,
+                        w: DEFAULT_FLOW_NODE_W,
+                        h: DEFAULT_FLOW_NODE_H,
+                        aspect_locked: false,
+                        aspect_ratio: DEFAULT_FLOW_NODE_W / DEFAULT_FLOW_NODE_H,
+                        title: n.title.clone(),
+                        body: "",
+                        notes: n.notes.clone(),
+                        link: n.link.clone(),
+                        asset_sha256: "",
+                        thumb_sha256: "",
+                        source_text: "",
+                        target_text: "",
+                        duration_ms: 0u64,
+                    })
+                    let _ = id
+                }
+                for j in 0u64..fc.edges.len() {
+                    let e = fc.edges[j]
+                    let _c = canvas_add_connector(mut board, e.from_id, e.to_id, e.label)
+                }
+                cur_y += DEFAULT_FLOW_NODE_H + gap_y
+            }
+            .Drawing(_) => {}
+        }
+    }
+    board
+}
+
+pub fn canvas_sync_to_note_json(board: CanvasBoard, existing: NoteJson) -> NoteJson {
+    let blocks = Vec.new<Block>()
+    let flow_nodes = Vec.new<FlowchartNode>()
+    let flow_edges = Vec.new<FlowchartEdge>()
+
+    for i in 0u64..board.cards.len() {
+        let c = board.cards[i]
+        if is_flow_kind(c.kind) {
+            flow_nodes.push(FlowchartNode {
+                id: c.id.clone(),
+                kind: flow_kind_to_str(c.kind),
+                title: c.title.clone(),
+                notes: c.notes.clone(),
+                link: c.link.clone(),
+                x: c.x,
+                y: c.y,
+            })
+        } else {
+            match c.kind {
+                .TextCard => {
+                    blocks.push(Block.Text(TextBlockData {
+                        id: c.id.clone(),
+                        text: c.body.clone(),
+                    }))
+                }
+                .ImageCard => {
+                    blocks.push(Block.Image(ImageBlockData {
+                        id: c.id.clone(),
+                        asset_sha256: c.asset_sha256.clone(),
+                        width: c.w.to_u32(),
+                        height: c.h.to_u32(),
+                        alt: c.title.clone(),
+                        caption: c.title.clone(),
+                    }))
+                }
+                .VideoClipCard => {
+                    blocks.push(Block.VideoClip(VideoClipData {
+                        id: c.id.clone(),
+                        duration_ms: c.duration_ms,
+                        thumb_sha256: c.thumb_sha256.clone(),
+                        asset_sha256: c.asset_sha256.clone(),
+                        caption: c.title.clone(),
+                    }))
+                }
+                .TranslationCard => {
+                    blocks.push(Block.TranslationPair(TranslationPairData {
+                        id: c.id.clone(),
+                        source_text: c.source_text.clone(),
+                        target_text: c.target_text.clone(),
+                        source_lang: "auto",
+                        target_lang: "en",
+                        screenshot_sha256: c.asset_sha256.clone(),
+                    }))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if flow_nodes.len() > 0u64 {
+        for i in 0u64..board.connectors.len() {
+            let conn = board.connectors[i]
+            flow_edges.push(FlowchartEdge {
+                from_id: conn.from_id.clone(),
+                to_id: conn.to_id.clone(),
+                label: conn.label.clone(),
+            })
+        }
+        blocks.push(Block.Flowchart(FlowchartBlockData {
+            id: "canvas-flow",
+            nodes: flow_nodes,
+            edges: flow_edges,
+        }))
+    }
+
+    NoteJson {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: existing.title.clone(),
+        theme: existing.theme.clone(),
+        blocks: blocks,
+    }
+}
+
+pub fn encode_canvas_json(board: CanvasBoard) -> str {
+    std.json.encode(board)
+}
+
+pub fn decode_canvas_json(raw: str) -> Result<CanvasBoard, str> {
+    try {
+        .Ok(std.json.decode<CanvasBoard>(raw)?)
+    } catch {
+        _ => .Err("invalid canvas.json")
+    }
+}

@@ -1,0 +1,225 @@
+namespace vitae_doc
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+priv fn rects_overlap(a: CanvasCard, b: CanvasCard) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+test "canvas_camera_zoom_anchor_and_pan" {
+    let cam = canvas_camera_default()
+    assert(approx_eq(cam.cam_x, 0.0, 0.001))
+    assert(approx_eq(cam.cam_y, 0.0, 0.001))
+    assert(approx_eq(cam.zoom, 1.0, 0.001))
+
+    let cursor_sx: f64 = 420.0
+    let cursor_sy: f64 = 260.0
+    let origin_x: f64 = 100.0
+    let origin_y: f64 = 60.0
+
+    let (before_wx, before_wy) = screen_to_world(cam, cursor_sx, cursor_sy, origin_x, origin_y)
+    let zoomed = camera_zoom_at_cursor(cam, 2.0, cursor_sx, cursor_sy, origin_x, origin_y)
+    let (after_wx, after_wy) = screen_to_world(zoomed, cursor_sx, cursor_sy, origin_x, origin_y)
+    assert(approx_eq(zoomed.zoom, 2.0, 0.001))
+    assert(approx_eq(before_wx, after_wx, 0.001))
+    assert(approx_eq(before_wy, after_wy, 0.001))
+
+    // Clamp max zoom to 3.0
+    let over = camera_zoom_at_cursor(zoomed, 5.0, cursor_sx, cursor_sy, origin_x, origin_y)
+    assert(approx_eq(over.zoom, CANVAS_ZOOM_MAX, 0.001))
+
+    // Clamp min zoom to 0.25
+    let under = camera_zoom_at_cursor(over, 0.01, cursor_sx, cursor_sy, origin_x, origin_y)
+    assert(approx_eq(under.zoom, CANVAS_ZOOM_MIN, 0.001))
+
+    // Screen delta pan scales by zoom
+    let panned = camera_pan_by_screen_delta(zoomed, 40.0, -20.0)
+    assert(approx_eq(panned.cam_x, zoomed.cam_x - 20.0, 0.001))
+    assert(approx_eq(panned.cam_y, zoomed.cam_y + 10.0, 0.001))
+}
+
+test "canvas_text_card_arbitrary_coords" {
+    let board = canvas_board_new()
+    let id1 = canvas_add_text_card_at(mut board, -250.0, -120.0, "Negative space")
+    let id2 = canvas_add_text_card_at(mut board, 640.0, 320.0, "Positive space")
+    assert(id1 != id2)
+    assert(board.cards.len() == 2u64)
+    assert(approx_eq(board.cards[0u64].x, -250.0, 0.001))
+    assert(approx_eq(board.cards[0u64].y, -120.0, 0.001))
+    assert(board.cards[0u64].body == "Negative space")
+    assert(approx_eq(board.cards[1u64].x, 640.0, 0.001))
+    assert(approx_eq(board.cards[1u64].y, 320.0, 0.001))
+}
+
+test "canvas_media_default_560x315_and_resize_modes" {
+    let board = canvas_board_new()
+    let img_16_9 = canvas_add_image_card(mut board, 0.0, 0.0, 1920u32, 1080u32, "sha1", "Wide")
+    assert(approx_eq(board.cards[0u64].w, DEFAULT_SCREENSHOT_W, 0.01))
+    assert(approx_eq(board.cards[0u64].h, DEFAULT_SCREENSHOT_H, 0.01))
+    assert(board.cards[0u64].aspect_locked)
+
+    let _img_sq = canvas_add_image_card(mut board, 600.0, 0.0, 1000u32, 1000u32, "sha2", "Square")
+    assert(approx_eq(board.cards[1u64].w, 315.0, 0.01))
+    assert(approx_eq(board.cards[1u64].h, 315.0, 0.01))
+
+    // Aspect-locked resize (shift_held = false)
+    assert(canvas_resize_card(mut board, img_16_9, 400.0, 100.0, false))
+    assert(approx_eq(board.cards[0u64].w, 400.0, 0.01))
+    assert(approx_eq(board.cards[0u64].h, 225.0, 0.01))
+
+    // Free resize (shift_held = true)
+    assert(canvas_resize_card(mut board, img_16_9, 240.0, 180.0, true))
+    assert(approx_eq(board.cards[0u64].w, 240.0, 0.01))
+    assert(approx_eq(board.cards[0u64].h, 180.0, 0.01))
+
+    // Min-size floor
+    assert(canvas_resize_card(mut board, img_16_9, 10.0, 10.0, true))
+    assert(approx_eq(board.cards[0u64].w, CARD_MIN_W, 0.01))
+    assert(approx_eq(board.cards[0u64].h, CARD_MIN_H, 0.01))
+}
+
+test "canvas_flow_nodes_connectors_and_hit_testing" {
+    let board = canvas_board_new()
+    let s = canvas_add_flow_node_at(mut board, CanvasCardKind.FlowStart, 0.0, 0.0, "Start")
+    let st = canvas_add_flow_node_at(mut board, CanvasCardKind.FlowStep, 300.0, 0.0, "Step")
+    let _d = canvas_add_flow_node_at(mut board, CanvasCardKind.FlowDecision, 600.0, 0.0, "Decision")
+    let _sv = canvas_add_flow_node_at(mut board, CanvasCardKind.FlowService, 900.0, 0.0, "Service")
+    let _e = canvas_add_flow_node_at(mut board, CanvasCardKind.FlowEnd, 1200.0, 0.0, "End")
+    assert(board.cards.len() == 5u64)
+
+    // Self-loop rejected
+    assert(canvas_add_connector(mut board, s, s, "").is_none())
+
+    // Valid connector accepted
+    let conn_id = match canvas_add_connector(mut board, s, st, "") {
+        .Some(id) => id
+        .None => {
+            assert(false)
+            return
+        }
+    }
+
+    // Duplicate connector rejected
+    assert(canvas_add_connector(mut board, s, st, "dup").is_none())
+
+    // Label cycling: "" -> "YES" -> "NO" -> ""
+    assert(canvas_cycle_connector_label(mut board, conn_id) == "YES")
+    assert(canvas_cycle_connector_label(mut board, conn_id) == "NO")
+    assert(canvas_cycle_connector_label(mut board, conn_id) == "")
+
+    // Hit test delete X (top-right of selected Start node: x=180, y=0)
+    match canvas_hit_test(board, 175.0, 6.0, 0.0, 0.0, s) {
+        .CardDeleteX(id) => assert(id == s)
+        _ => assert(false)
+    }
+
+    // Hit test resize grip (bottom-right of selected Start node: x=180, y=72)
+    match canvas_hit_test(board, 175.0, 66.0, 0.0, 0.0, s) {
+        .CardResizeGrip(id) => assert(id == s)
+        _ => assert(false)
+    }
+
+    // Hit test body
+    match canvas_hit_test(board, 50.0, 30.0, 0.0, 0.0, s) {
+        .CardBody(id) => assert(id == s)
+        _ => assert(false)
+    }
+
+    // Hit test connector midpoint between Start center (90,36) and Step center (390,36)
+    match canvas_hit_test(board, 240.0, 36.0, 0.0, 0.0, "") {
+        .Connector(id) => assert(id == conn_id)
+        _ => assert(false)
+    }
+}
+
+test "canvas_delete_cascade_and_undo" {
+    let board = canvas_board_new()
+    let hist = canvas_undo_history_new(64u64)
+    let a = canvas_add_text_card_at(mut board, 0.0, 0.0, "A")
+    let b = canvas_add_text_card_at(mut board, 400.0, 0.0, "B")
+    let _c = canvas_add_connector(mut board, a, b, "next")
+    assert(board.cards.len() == 2u64)
+    assert(board.connectors.len() == 1u64)
+
+    canvas_undo_push(mut hist, board)
+    assert(canvas_delete_card(mut board, a))
+    assert(board.cards.len() == 1u64)
+    assert(board.connectors.len() == 0u64)
+
+    let restored = match canvas_undo_pop(mut hist) {
+        .Some(rb) => rb
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(restored.cards.len() == 2u64)
+    assert(restored.connectors.len() == 1u64)
+}
+
+test "canvas_auto_organize_no_overlaps" {
+    let board = canvas_board_new()
+    let _c1 = canvas_add_text_card_at(mut board, 0.0, 0.0, "One")
+    let _c2 = canvas_add_text_card_at(mut board, 0.0, 0.0, "Two")
+    let _c3 = canvas_add_text_card_at(mut board, 0.0, 0.0, "Three")
+    let _c4 = canvas_add_image_card(mut board, 0.0, 0.0, 1280u32, 720u32, "sha", "Shot")
+
+    canvas_auto_organize(mut board, FlowLayoutMode.Spine)
+    for i in 0u64..board.cards.len() {
+        for j in (i + 1u64)..board.cards.len() {
+            assert(!rects_overlap(board.cards[i], board.cards[j]))
+        }
+    }
+
+    canvas_auto_organize(mut board, FlowLayoutMode.Grid)
+    for i in 0u64..board.cards.len() {
+        for j in (i + 1u64)..board.cards.len() {
+            assert(!rects_overlap(board.cards[i], board.cards[j]))
+        }
+    }
+}
+
+test "canvas_note_sync_and_sidecar_roundtrip" {
+    let blocks = Vec.new<Block>()
+    blocks.push(Block.Text(TextBlockData {
+        id: "t1",
+        text: "Hello canvas",
+    }))
+    blocks.push(Block.Image(ImageBlockData {
+        id: "i1",
+        asset_sha256: "abc123",
+        width: 1920u32,
+        height: 1080u32,
+        alt: "alt",
+        caption: "cap",
+    }))
+    let note = NoteJson {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        title: "My Note",
+        theme: "night",
+        blocks: blocks,
+    }
+
+    let board = canvas_from_note_json(note)
+    assert(board.cards.len() == 2u64)
+
+    let raw = encode_canvas_json(board)
+    let decoded = match decode_canvas_json(raw) {
+        .Ok(b) => b
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(decoded.cards.len() == 2u64)
+    assert(decoded.cards[0u64].body == "Hello canvas")
+    assert(decoded.cards[1u64].asset_sha256 == "abc123")
+
+    let synced = canvas_sync_to_note_json(decoded, note)
+    assert(synced.title == "My Note")
+    assert(synced.blocks.len() == 2u64)
+}
