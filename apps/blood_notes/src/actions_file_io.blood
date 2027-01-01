@@ -1,0 +1,528 @@
+namespace blood_notes
+
+// ---- Win32 Action FFI Service (Direct C ABI, Zero @indirect) ----
+pub extern service BnActionWin32 {
+    fn GetOpenFileNameW(@ptr mut ofn: [u8]) -> i32 = "GetOpenFileNameW";
+    fn GetSaveFileNameW(@ptr mut ofn: [u8]) -> i32 = "GetSaveFileNameW";
+    fn DragQueryFileW(h_drop: u64, i_file: u32, @ptr mut lpsz_file: [u16], cch: u32) -> u32 = "DragQueryFileW";
+    fn DragFinish(h_drop: u64) = "DragFinish";
+    fn ShellExecuteW(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn GetSystemMetrics(idx: i32) -> i32 = "GetSystemMetrics";
+    fn CreateDIBSection(hdc: u64, @ptr pbmi: [u8], usage: u32, mut ppv_bits: u64, hsection: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn GetModuleFileNameW(hmod: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn ptr_of_u16_act(@ptr buf: [u16], val: i32, count: u64) -> u64 = "memset";
+    fn memcpy_to_slice(@ptr mut dst: [u8], src: u64, count: u64) -> u64 = "memcpy";
+    fn memcpy_from_slice(dst: u64, @ptr src: [u8], count: u64) -> u64 = "memcpy";
+    fn memcpy_slices(@ptr mut dst: [u8], @ptr src: [u8], count: u64) -> u64 = "memcpy";
+}
+
+priv const BN_SM_CXSCREEN: i32 = 0i32
+priv const BN_SM_CYSCREEN: i32 = 1i32
+priv const BN_OFN_OVERWRITEPROMPT: u32 = 0x00000002u32
+
+priv fn push_u16_le_act(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le_act(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_i32_le_act(mut out: Vec<u8>, v: i32) {
+    push_u32_le_act(mut out, v.to_u32())
+}
+
+priv fn push_u64_le_act(mut out: Vec<u8>, v: u64) {
+    push_u32_le_act(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le_act(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn utf16_slice_to_utf8_act(buf: [u16]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < buf.len() && buf[i] != 0u16 {
+        let cp = buf[i].to_u32()
+        if cp < 0x80u32 {
+            bytes.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            bytes.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            bytes.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+            bytes.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+            bytes.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i = i + 1u64
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf16>"
+    }
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let b = raw.view_of()
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 || b[i] == 47u8 {
+            last_sep = i + 1u64
+            found = true
+        }
+    }
+    if !found {
+        return path.clone()
+    }
+    try {
+        std.text.from_utf8_slice(b[last_sep..b.len()])?
+    } catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+priv fn dirname_of_path(path: str) -> str {
+    let raw = std.bytes.of_str(path)
+    let b = raw.view_of()
+    let last_sep: u64 = 0u64
+    let found = false
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 || b[i] == 47u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    try {
+        std.text.from_utf8_slice(b[0u64..last_sep])?
+    } catch {
+        std.Malformed { .. } => "."
+    }
+}
+
+priv fn sanitize_filename_stem(title: str) -> str {
+    let raw = std.bytes.of_str(title)
+    let b = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 || c == 46u8
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "note" }
+    if s == "" { "note" } else { s }
+}
+
+// ---- Vault Loading on Launch ----
+
+pub fn action_refresh_vault_sidebar(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo } {
+    ui.app.sidebar.notes.clear()
+    let root = match blood_win_storage.default_vault_root() {
+        .Ok(r) => r
+        .Err(_) => return
+    }
+    let vault = match blood_win_storage.new_vault(root) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    match blood_win_storage.vault_list_notes(vault) {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let ent = entries[i]
+                if !ent.is_dir && (ent.name.ends_with(".vitae") || ent.name.ends_with(".md") || ent.name.ends_with(".txt")) {
+                    ui.app.sidebar.notes.push(ent.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+// ---- Real Win32 Open / Save File Dialogs (152-byte OPENFILENAMEW x64) ----
+
+priv fn build_filter_u16() -> Vec<u16> {
+    // "Blood Notes & Text (*.vitae;*.txt;*.md;*.blood)\0*.vitae;*.txt;*.md;*.blood\0All Files (*.*)\0*.*\0\0"
+    let s1 = "Blood Notes & Text (*.vitae;*.txt;*.md;*.blood)"
+    let s2 = "*.vitae;*.txt;*.md;*.blood"
+    let s3 = "All Files (*.*)"
+    let s4 = "*.*"
+    let out = Vec.with_capacity<u16>(160)
+    for cp in s1.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s2.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s3.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    for cp in s4.chars() { out.push(cp.to_u16()) }
+    out.push(0u16)
+    out.push(0u16)
+    out
+}
+
+priv fn build_ofn_bytes(hwnd: u64, filter_ptr: u64, file_ptr: u64, max_file: u32, flags: u32) -> Vec<u8> {
+    // OPENFILENAMEW on x64 = 152 bytes exact layout
+    let ofn = Vec.with_capacity<u8>(152)
+    push_u32_le_act(mut ofn, 152u32)      // 0:   lStructSize
+    push_u32_le_act(mut ofn, 0u32)        // 4:   padding
+    push_u64_le_act(mut ofn, hwnd)        // 8:   hwndOwner
+    push_u64_le_act(mut ofn, 0u64)        // 16:  hInstance
+    push_u64_le_act(mut ofn, filter_ptr)  // 24:  lpstrFilter
+    push_u64_le_act(mut ofn, 0u64)        // 32:  lpstrCustomFilter
+    push_u32_le_act(mut ofn, 0u32)        // 40:  nMaxCustFilter
+    push_u32_le_act(mut ofn, 1u32)        // 44:  nFilterIndex
+    push_u64_le_act(mut ofn, file_ptr)    // 48:  lpstrFile
+    push_u32_le_act(mut ofn, max_file)    // 56:  nMaxFile
+    push_u32_le_act(mut ofn, 0u32)        // 60:  padding
+    push_u64_le_act(mut ofn, 0u64)        // 64:  lpstrFileTitle
+    push_u32_le_act(mut ofn, 0u32)        // 72:  nMaxFileTitle
+    push_u32_le_act(mut ofn, 0u32)        // 76:  padding
+    push_u64_le_act(mut ofn, 0u64)        // 80:  lpstrInitialDir
+    push_u64_le_act(mut ofn, 0u64)        // 88:  lpstrTitle
+    push_u32_le_act(mut ofn, flags)       // 96:  Flags
+    push_u16_le_act(mut ofn, 0u16)        // 100: nFileOffset
+    push_u16_le_act(mut ofn, 0u16)        // 102: nFileExtension
+    push_u64_le_act(mut ofn, 0u64)        // 104: lpstrDefExt
+    push_u64_le_act(mut ofn, 0u64)        // 112: lCustData
+    push_u64_le_act(mut ofn, 0u64)        // 120: lpfnHook
+    push_u64_le_act(mut ofn, 0u64)        // 128: lpTemplateName
+    push_u64_le_act(mut ofn, 0u64)        // 136: pvReserved
+    push_u32_le_act(mut ofn, 0u32)        // 144: dwReserved
+    push_u32_le_act(mut ofn, 0u32)        // 148: FlagsEx
+    ofn
+}
+
+pub fn run_open_file_dialog(hwnd: u64) -> Option<str> needs { BnActionWin32 } {
+    if hwnd == 0u64 {
+        return .None
+    }
+    let filter_w = build_filter_u16()
+    let file_w = Vec.filled<u16>(520u64, 0u16)
+    let filter_ptr = BnActionWin32.ptr_of_u16_act(filter_w.view_of(), 0i32, 0u64)
+    let file_ptr = BnActionWin32.ptr_of_u16_act(file_w.view_of(), 0i32, 0u64)
+    let ofn = build_ofn_bytes(hwnd, filter_ptr, file_ptr, 520u32, open_file_dialog_flags())
+    let ok = BnActionWin32.GetOpenFileNameW(mut ofn[0u64..152u64])
+    blood_win_storage.keep_u16(filter_w)
+    if ok == 0i32 {
+        blood_win_storage.keep_u16(file_w)
+        return .None
+    }
+    let path = utf16_slice_to_utf8_act(file_w.view_of())
+    blood_win_storage.keep_u16(file_w)
+    if path == "" { .None } else { .Some(path) }
+}
+
+// ---- Open File / Vault Note / Drop File ----
+
+pub fn action_open_path_in_tab(mut ui: RuntimeUiState, path: str) needs { blood_win_storage.WinStorageIo } {
+    let raw = match blood_win_storage.read_file_all(path) {
+        .Ok(b) => b
+        .Err(e) => {
+            ui_show_toast(mut ui, "Open Failed", e)
+            return
+        }
+    }
+    let title = basename_of_path(path)
+    // If `.vitae` ZIP archive, decode note.json and load blocks + active text!
+    if path.ends_with(".vitae") && raw.len() >= 4u64 && raw[0u64] == 0x50u8 && raw[1u64] == 0x4Bu8 {
+        match vitae_doc.decode_vitae_archive(raw.view_of(), vitae_doc.default_zip_limits()) {
+            .Ok(arch) => {
+                let note_res: Result<vitae_doc.NoteJson, str> = try {
+                    let note_bytes = arch.entries.get("note.json")?
+                    let note_str = std.text.from_utf8_slice(note_bytes.view_of())?
+                    vitae_doc.decode_note_json(note_str)
+                } catch {
+                    std.NotFound { .. } => .Err("note.json missing in archive")
+                    std.Malformed { .. } => .Err("invalid UTF-8 in note.json")
+                }
+                match note_res {
+                    .Ok(note_json) => {
+                        let doc = vitae_doc.doc_from_note_json(note_json)
+                        let id = ui.app.next_tab_id
+                        ui.app.next_tab_id = id + 1u64
+                        ui.app.tabs.push(TabEntry {
+                            id: id,
+                            path: path.clone(),
+                            title: title.clone(),
+                            doc: doc,
+                            dirty: false,
+                            is_vitae: true,
+                            encoding: "UTF-8",
+                            line_ending_label: "LF",
+                        })
+                        ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+                        // Optional canvas.json sidecar (backward compatible if missing)
+                        let canvas_opt: Option<vitae_doc.CanvasBoard> = try {
+                            let cbytes = arch.entries.get(vitae_doc.CANVAS_SIDECAR_ENTRY)?
+                            let cstr = std.text.from_utf8_slice(cbytes.view_of())?
+                            match vitae_doc.decode_canvas_json(cstr) {
+                                .Ok(cb) => .Some(cb)
+                                .Err(_) => .None
+                            }
+                        } catch {
+                            std.NotFound { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                        match canvas_opt {
+                            .Some(cb) => {
+                                ui.canvas_board = cb
+                            }
+                            .None => {}
+                        }
+                        // Optional ink.json sidecar (backward compatible if missing)
+                        let ink_opt: Option<blood_win_canvas.WorldInkState> = try {
+                            let ibytes = arch.entries.get(blood_win_canvas.INK_SIDECAR_ENTRY)?
+                            let istr = std.text.from_utf8_slice(ibytes.view_of())?
+                            match blood_win_canvas.decode_world_ink_json(istr) {
+                                .Ok(ws) => .Some(ws)
+                                .Err(_) => .None
+                            }
+                        } catch {
+                            std.NotFound { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                        match ink_opt {
+                            .Some(ws) => {
+                                ui.world_ink = ws
+                            }
+                            .None => {}
+                        }
+                        ui_show_toast(mut ui, "Opened Vitae Note", title)
+                        return
+                    }
+                    .Err(e) => {
+                        ui_show_toast(mut ui, "Vitae Decode Error", e)
+                        return
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // Plain text / code / markdown file
+    match app_open_file_tab(mut ui.app, path, title, raw.view_of()) {
+        .Ok(_) => {
+            ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+            ui_show_toast(mut ui, "Opened File", title)
+        }
+        .Err(e) => ui_show_toast(mut ui, "Open Failed", e)
+    }
+}
+
+pub fn action_open_sidebar_note(mut ui: RuntimeUiState, filename: str) needs { blood_win_storage.WinStorageIo } {
+    let root = match blood_win_storage.default_vault_root() {
+        .Ok(r) => r
+        .Err(e) => {
+            ui_show_toast(mut ui, "Vault Error", e)
+            return
+        }
+    }
+    let full = "${root}\\${filename}"
+    action_open_path_in_tab(mut ui, full)
+}
+
+pub fn action_save_active_tab(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let target = ui.app.tabs[idx].path.clone()
+    if target == "" {
+        let root = match blood_win_storage.default_vault_root() {
+            .Ok(r) => r
+            .Err(e) => {
+                ui_show_toast(mut ui, "Save Failed", e)
+                return
+            }
+        }
+        let _ = blood_win_storage.ensure_dir_all(root)
+        let stem = sanitize_filename_stem(ui.app.tabs[idx].title)
+        let fname = if stem.ends_with(".vitae") { stem } else { "${stem}.vitae" }
+        target = "${root}\\${fname}"
+        ui.app.tabs[idx].path = target.clone()
+    }
+
+    if ui.app.tabs[idx].is_vitae && target.ends_with(".vitae") {
+        let note = vitae_doc.doc_to_note_json(ui.app.tabs[idx].doc)
+        let synced_note = if ui.canvas_board.cards.len() > 0u64 {
+            let sn = vitae_doc.canvas_sync_to_note_json(ui.canvas_board, note)
+            let synced_doc = vitae_doc.doc_from_note_json(sn)
+            // Keep active_text synced with the canvas TextCards for lossless plain/markdown export.
+            let combined = std.bytes.Bytes.new()
+            let first_t = true
+            let ci: u64 = 0u64
+            while ci < ui.canvas_board.cards.len() {
+                if ui.canvas_board.cards[ci].kind == vitae_doc.CanvasCardKind.TextCard {
+                    if !first_t {
+                        combined.push_byte(10u8)
+                        combined.push_byte(10u8)
+                    }
+                    let tb = std.bytes.of_str(ui.canvas_board.cards[ci].body)
+                    if tb.len() > 0u64 {
+                        combined.push_bytes(tb.view_of())
+                    }
+                    first_t = false
+                }
+                ci += 1u64
+            }
+            if !first_t {
+                let merged_str = try { combined.to_str()? } catch { std.Malformed { .. } => "" }
+                synced_doc.active_text = vitae_doc.piece_table_from_str(merged_str)
+            }
+            ui.app.tabs[idx].doc = synced_doc
+            sn
+        } else {
+            note
+        }
+        let note_str = vitae_doc.encode_note_json(synced_note)
+        let note_bytes = std.bytes.of_str(note_str)
+        let entries = Vec.new<vitae_doc.ZipEntryInput>()
+        entries.push(vitae_doc.ZipEntryInput {
+            name: "note.json",
+            data: note_bytes,
+            compress: true,
+        })
+        let canvas_str = vitae_doc.encode_canvas_json(ui.canvas_board)
+        entries.push(vitae_doc.ZipEntryInput {
+            name: vitae_doc.CANVAS_SIDECAR_ENTRY,
+            data: std.bytes.of_str(canvas_str),
+            compress: true,
+        })
+        let ink_str = blood_win_canvas.encode_world_ink_json(ui.world_ink)
+        entries.push(vitae_doc.ZipEntryInput {
+            name: blood_win_canvas.INK_SIDECAR_ENTRY,
+            data: std.bytes.of_str(ink_str),
+            compress: true,
+        })
+        match vitae_doc.encode_vitae_archive(entries.view_of()) {
+            .Ok(zip_bytes) => {
+                match blood_win_storage.atomic_write_file(target, zip_bytes.view_of()) {
+                    .Ok(_) => {
+                        ui.app.tabs[idx].dirty = false
+                        action_refresh_vault_sidebar(mut ui)
+                        ui_show_toast(mut ui, "Saved Vitae Note", target)
+                    }
+                    .Err(e) => ui_show_toast(mut ui, "Save Failed", e)
+                }
+            }
+            .Err(e) => ui_show_toast(mut ui, "Encode Failed", e)
+        }
+    } else {
+        let bytes = vitae_doc.doc_save_plain(ui.app.tabs[idx].doc)
+        match blood_win_storage.atomic_write_file(target, bytes.view_of()) {
+            .Ok(_) => {
+                ui.app.tabs[idx].dirty = false
+                action_refresh_vault_sidebar(mut ui)
+                ui_show_toast(mut ui, "Saved File", target)
+            }
+            .Err(e) => ui_show_toast(mut ui, "Save Failed", e)
+        }
+    }
+}
+
+// ---- Real Export Markdown -> %LOCALAPPDATA%\BloodNotes\exports\ ----
+
+pub fn action_export_markdown(mut ui: RuntimeUiState) needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+    let base_dir = match blood_win_storage.get_env_var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodNotes\\exports"
+        .None => "exports"
+    }
+    let _ = blood_win_storage.ensure_dir_all(base_dir)
+    let res = match app_export_active_md(ui.app, "${base_dir}\\assets") {
+        .Ok(r) => r
+        .Err(e) => {
+            ui_show_toast(mut ui, "Export Failed", e)
+            return
+        }
+    }
+    let stem = if ui_has_active_tab(ui) { sanitize_filename_stem(ui.app.tabs[ui.app.active_tab].title) } else { "note" }
+    let out_path = "${base_dir}\\${stem}.md"
+    match blood_win_storage.atomic_write_text(out_path, res.markdown) {
+        .Ok(_) => ui_show_toast(mut ui, "Exported Markdown", out_path)
+        .Err(e) => ui_show_toast(mut ui, "Export Failed", e)
+    }
+}
+
+// ---- Drag-and-Drop (WM_DROPFILES) ----
+
+pub fn action_handle_dropfiles(mut ui: RuntimeUiState, h_drop: u64) needs {
+    BnActionWin32,
+    blood_win_storage.WinStorageIo,
+    blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
+    blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
+    blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi,
+    blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,
+    blood_win_media.CaptureComVtbl, blood_win_media.CaptureWinApi,
+    std.Unsafe,
+} {
+    if h_drop == 0u64 {
+        return
+    }
+    let dummy = Vec.filled<u16>(2u64, 0u16)
+    let count = BnActionWin32.DragQueryFileW(h_drop, 0xFFFFFFFFu32, mut dummy.items.slice_mut(0u64, 2u64), 0u32)
+    let i: u32 = 0u32
+    while i < count {
+        let buf = Vec.filled<u16>(520u64, 0u16)
+        let n = BnActionWin32.DragQueryFileW(h_drop, i, mut buf.items.slice_mut(0u64, 520u64), 520u32)
+        if n > 0u32 {
+            let path = utf16_slice_to_utf8_act(buf.view_of())
+            if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
+                let dec = blood_win_text.wic_decode_file_bgra(path)
+                let iw = if dec.ok && dec.width > 0u32 { dec.width } else { 560u32 }
+                let ih = if dec.ok && dec.height > 0u32 { dec.height } else { 315u32 }
+                if dec.ok && dec.bgra.len() > 0u64 {
+                    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, path.clone(), iw.to_i32(), ih.to_i32(), dec.bgra)
+                }
+                let _ = app_insert_image_block(mut ui.app, path.clone(), basename_of_path(path))
+                let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+                let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+                let cid = vitae_doc.canvas_add_image_card(mut ui.canvas_board, cx, cy, iw, ih, path.clone(), basename_of_path(path))
+                vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, cid, vp_w, vp_h)
+                ui.selected_card_id = cid
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                ui_show_toast(mut ui, "Image Inserted", path)
+            } else if path.ends_with(".mp4") {
+                let first = blood_win_media.live_video_extract_first_frame(path)
+                let vw = if first.ok && first.width > 0i32 { first.width } else { 560i32 }
+                let vh = if first.ok && first.height > 0i32 { first.height } else { 315i32 }
+                let dur = if first.ok && first.duration_ms > 0u64 { first.duration_ms } else { 15000u64 }
+                if first.ok && first.bgra.len() > 0u64 {
+                    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, path.clone(), vw, vh, first.bgra)
+                }
+                let _ = app_insert_video_clip_block(mut ui.app, path.clone(), "", dur)
+                let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
+                let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
+                let vid = vitae_doc.canvas_add_video_card(mut ui.canvas_board, cx, cy, vw.to_u32(), vh.to_u32(), dur, "", path.clone(), basename_of_path(path))
+                vitae_doc.canvas_scroll_card_into_view(mut ui.canvas_board, vid, vp_w, vp_h)
+                ui.selected_card_id = vid
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                ui_show_toast(mut ui, "Video Clip Inserted", path)
+            } else {
+                action_open_path_in_tab(mut ui, path)
+            }
+        }
+        i = i + 1u32
+    }
+    BnActionWin32.DragFinish(h_drop)
+}
+
+pub fn action_open_external_uri(hwnd: u64, uri: str) needs { BnActionWin32 } {
+    let op = blood_win_storage.utf8_to_utf16_z("open")
+    let file = blood_win_storage.utf8_to_utf16_z(uri)
+    let _ = BnActionWin32.ShellExecuteW(hwnd, op.view_of(), file.view_of(), 0u64, 0u64, BN_SW_SHOW)
+    blood_win_storage.keep_u16(op)
+    blood_win_storage.keep_u16(file)
+}

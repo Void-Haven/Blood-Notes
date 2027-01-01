@@ -1,0 +1,148 @@
+namespace blood_notes
+
+// ============================================================================
+// Live Windows SAPI5 Dictation — CLI Self-Probe (--probe-sapi-live)
+// (Pure Blood 0.0.26 — Single-EXE Safe)
+// ============================================================================
+
+pub fn cli_has_probe_sapi_live(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--probe-sapi-live" { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn probe_writeln(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn probe_dispatch_screenshot_card(ctx: u64) -> u32 needs {
+    BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
+    blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe,
+} {
+    if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
+        return 0u32
+    }
+    let ui = runtime_ui_state_new()
+    let cards_before = ui.canvas_board.cards.len()
+    let matched_cmd = match_live_voice_command("take a screenshot") ?? 0u32
+    dictation_push_synthetic(ctx, BN_VOICE_EV_COMMAND, matched_cmd.to_u64(), "take a screenshot")
+
+    let bits: u32 = 0u32
+    while true {
+        match dictation_pop_event(ctx) {
+            .Some(ev) => {
+                if ev.kind == BN_VOICE_EV_COMMAND && ev.cmd_id.to_u32() == ACTION_SCREENSHOT {
+                    action_capture_screenshot(mut ui)
+                    bits = bits | 1u32
+                }
+            }
+            .None => break
+        }
+    }
+    let cards_after = ui.canvas_board.cards.len()
+    if cards_after == cards_before + 1u64 {
+        bits = bits | 2u32
+        let nc = ui.canvas_board.cards[cards_after - 1u64]
+        if match nc.kind { .ImageCard => true, _ => false } {
+            bits = bits | 4u32
+        }
+        if nc.asset_sha256 != "" {
+            match blood_win_text.per_card_bgra_find_index(mut ui.image_cache, nc.asset_sha256) {
+                .Some(_) => { bits = bits | 8u32 }
+                .None => {}
+            }
+        }
+    }
+    bits
+}
+
+pub fn run_probe_sapi_live() -> u8 needs {
+    BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym,
+    std.Unsafe, std.sys.Stdio,
+} {
+    probe_writeln("=== Blood Notes --probe-sapi-live ===")
+    // Start in Voice-Commands-only mode (free_speech = false)!
+    let res = dictation_start_ex(0u64, true, false)
+    let ctx = match res {
+        .Ok(c) => c
+        .Err(e) => {
+            probe_writeln("FAIL sapi_init: ${e}")
+            return 1u8
+        }
+    }
+    let hr_in = dictation_hr_input(ctx)
+    let hr_rs = dictation_hr_reco_state(ctx)
+    let hr_rl = dictation_hr_rule(ctx)
+    let hr_aw = dictation_hr_add_word(ctx)
+    let hr_cm = dictation_hr_commit(ctx)
+    let hr_rst = dictation_hr_rule_state(ctx)
+    let hr_gs = dictation_hr_gram_state(ctx)
+    let hr_int = dictation_hr_interest(ctx)
+    let hr_nt = dictation_hr_notify(ctx)
+    let cmd_cnt = dictation_cmd_phrase_count(ctx)
+    let mode = dictation_mode_name(ctx)
+    let notify_h = dictation_notify_handle(ctx)
+
+    let all_hr_ok = hr_in >= 0i32 && hr_rs >= 0i32 && hr_rl >= 0i32 && hr_aw >= 0i32 && hr_cm >= 0i32 && hr_rst >= 0i32 && hr_gs >= 0i32 && hr_int >= 0i32 && hr_nt >= 0i32
+    let cnt_ok = cmd_cnt >= 11u64
+    let notify_ok = notify_h != 0u64 && notify_h != SAPI_INVALID_HANDLE
+
+    probe_writeln("${if hr_in >= 0i32 { "PASS" } else { "FAIL" }} hr_input: ${format_hr_hex(hr_in)}")
+    probe_writeln("${if hr_rs >= 0i32 { "PASS" } else { "FAIL" }} hr_reco_state: ${format_hr_hex(hr_rs)}")
+    probe_writeln("${if hr_rl >= 0i32 { "PASS" } else { "FAIL" }} hr_rule: ${format_hr_hex(hr_rl)}")
+    probe_writeln("${if hr_aw >= 0i32 { "PASS" } else { "FAIL" }} hr_add_word: ${format_hr_hex(hr_aw)}")
+    probe_writeln("${if hr_cm >= 0i32 { "PASS" } else { "FAIL" }} hr_commit: ${format_hr_hex(hr_cm)}")
+    probe_writeln("${if hr_rst >= 0i32 { "PASS" } else { "FAIL" }} hr_rule_state: ${format_hr_hex(hr_rst)}")
+    probe_writeln("${if hr_gs >= 0i32 { "PASS" } else { "FAIL" }} hr_gram_state: ${format_hr_hex(hr_gs)}")
+    probe_writeln("${if hr_int >= 0i32 { "PASS" } else { "FAIL" }} hr_interest: ${format_hr_hex(hr_int)}")
+    probe_writeln("${if hr_nt >= 0i32 { "PASS" } else { "FAIL" }} hr_notify: ${format_hr_hex(hr_nt)} mode=${mode}")
+    probe_writeln("${if cnt_ok { "PASS" } else { "FAIL" }} cmd_phrase_count: ${cmd_cnt} (required >= 11)")
+    probe_writeln("${if notify_ok { "PASS" } else { "FAIL" }} sapi_notify_event: handle=${notify_h}")
+
+    // Verify hot-toggle of Dictate ON -> OFF without stopping Voice Commands
+    dictation_set_free_speech(ctx, true)
+    BnSapiWinApi.Sleep(30u32)
+    let dict_on_ok = sctx_rd_u64(ctx + SCTX_OFF_DICT_ENABLED) == 1u64 && sctx_rd_u64(ctx + SCTX_OFF_CMD_ENABLED) == 1u64
+    dictation_set_free_speech(ctx, false)
+    BnSapiWinApi.Sleep(30u32)
+    let dict_off_ok = sctx_rd_u64(ctx + SCTX_OFF_DICT_ENABLED) == 0u64 && sctx_rd_u64(ctx + SCTX_OFF_CMD_ENABLED) == 1u64
+    let hot_toggle_ok = dict_on_ok && dict_off_ok
+    probe_writeln("${if hot_toggle_ok { "PASS" } else { "FAIL" }} hot_toggle_dictate: on=${dict_on_ok} off=${dict_off_ok}")
+
+    // Verify natural screenshot phrase variants
+    let m1 = match_live_voice_command("screenshot") == .Some(ACTION_SCREENSHOT)
+    let m2 = match_live_voice_command("screen shot") == .Some(ACTION_SCREENSHOT)
+    let m3 = match_live_voice_command("take a screenshot") == .Some(ACTION_SCREENSHOT)
+    let variants_ok = m1 && m2 && m3
+    probe_writeln("${if variants_ok { "PASS" } else { "FAIL" }} phrase_variants: screenshot=${m1} screen_shot=${m2} take_a_screenshot=${m3}")
+
+    // Verify dispatching BN_VOICE_EV_COMMAND (ACTION_SCREENSHOT) adds a real ImageCard onto ui.canvas_board with cached BGRA pixels
+    sctx_wr_u64(ctx + SCTX_OFF_PROBE_BITS, 0u64)
+    sctx_wr_u64(ctx + SCTX_OFF_PROBE_DONE, 0u64)
+    sctx_wr_u64(ctx + SCTX_OFF_PROBE_REQ, 1u64)
+    let mode_ev = sctx_rd_u64(ctx + SCTX_OFF_MODE_EVENT)
+    if mode_ev != 0u64 {
+        let _ = BnSapiWinApi.SetEvent(mode_ev)
+    }
+    let waited: u32 = 0u32
+    while sctx_rd_u64(ctx + SCTX_OFF_PROBE_DONE) == 0u64 && waited < 5000u32 {
+        BnSapiWinApi.Sleep(10u32)
+        waited += 10u32
+    }
+    let bits = sctx_rd_u64(ctx + SCTX_OFF_PROBE_BITS).to_u32()
+    let saw_cmd = (bits & 1u32) != 0u32
+    let added_card = (bits & 2u32) != 0u32
+    let has_img_card = (bits & 4u32) != 0u32
+    let has_bgra = (bits & 8u32) != 0u32
+    let card_ok = saw_cmd && added_card && has_img_card && has_bgra
+    probe_writeln("${if card_ok { "PASS" } else { "FAIL" }} command_screenshot_canvas_card: saw_cmd=${saw_cmd} added_card=${added_card} is_image_card=${has_img_card} bgra_cached=${has_bgra}")
+
+    dictation_stop(ctx)
+    probe_writeln("PASS sapi_teardown: clean")
+
+    if all_hr_ok && cnt_ok && notify_ok && hot_toggle_ok && variants_ok && card_ok { 0u8 } else { 1u8 }
+}

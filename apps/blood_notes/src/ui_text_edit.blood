@@ -1,0 +1,740 @@
+namespace blood_notes
+
+pub fn ui_active_text_card_caret_screen(ui: RuntimeUiState) -> (i32, i32, bool) {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if ui_active_tab_is_canvas(ui) {
+        if ui.editing_card_id != "" {
+            match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+                .Some(ci) => {
+                    let card = ui.canvas_board.cards[ci]
+                    let z = ui.canvas_board.camera.zoom
+                    let (x0, y0) = vitae_doc.world_to_screen(ui.canvas_board.camera, card.x, card.y, vp.x.to_f64(), vp.y.to_f64())
+                    let is_txt = ui_card_is_text_body(card.kind)
+                    if is_txt {
+                        let (ln, col_b) = ui_byte_to_line_col_str(card.body, ui.editing_caret_byte)
+                        let gutter_px = (NOTE_GUTTER_WIDTH.to_f64() * z).to_i32()
+                        let pad_x = (NOTE_PAD_X.to_f64() * z).to_i32()
+                        let pad_y = (NOTE_PAD_Y.to_f64() * z).to_i32()
+                        let lh = (EDITOR_LINE_HEIGHT.to_f64() * z).to_i32()
+                        let cw = (EDITOR_CHAR_WIDTH.to_f64() * z).to_i32()
+                        let cx = x0.to_i32() + gutter_px + pad_x + (col_b.to_i32() * (if cw > 1i32 { cw } else { 1i32 }))
+                        let cy = y0.to_i32() + pad_y + (ln.to_i32() * (if lh > 1i32 { lh } else { 1i32 }))
+                        return (cx, cy, true)
+                    }
+                    let c_pos = ui.editing_caret_byte.to_i32()
+                    let cx = x0.to_i32() + 12i32 + c_pos * 7i32
+                    let cy = y0.to_i32() + 10i32
+                    return (cx, cy, true)
+                }
+                .None => {}
+            }
+        }
+        if ui.armed_click_active {
+            let (ax, ay) = vitae_doc.world_to_screen(ui.canvas_board.camera, ui.armed_world_x, ui.armed_world_y, vp.x.to_f64(), vp.y.to_f64())
+            return (ax.to_i32(), ay.to_i32(), true)
+        }
+        return (0i32, 0i32, false)
+    }
+    if ui_has_active_tab(ui) {
+        let cx = vp.x + EDITOR_GUTTER_WIDTH + EDITOR_PAD_X + (ui.caret_col.to_i32() * EDITOR_CHAR_WIDTH)
+        let cy = vp.y + EDITOR_PAD_Y - ui.scroll_y + (ui.caret_line.to_i32() * EDITOR_LINE_HEIGHT)
+        return (cx, cy, true)
+    }
+    (0i32, 0i32, false)
+}
+
+pub fn ui_select_all(mut ui: RuntimeUiState) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let text = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                ui.editing_sel_anchor = 0u64
+                ui.editing_caret_byte = std.bytes.of_str(text).len()
+            }
+            .None => {}
+        }
+        return
+    }
+    if ui_has_active_tab(ui) {
+        let len = vitae_doc.pt_byte_len(ui.app.tabs[ui.app.active_tab].doc.active_text)
+        ui.sel_anchor_byte = 0u64
+        ui.caret_byte = len
+        ui_sync_caret(mut ui)
+    }
+}
+
+pub fn ui_byte_to_line_col_str(s: str, byte_pos: u64) -> (u64, u64) {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let limit = if byte_pos > n { n } else { byte_pos }
+    let line: u64 = 0u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if b[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line, limit - line_start)
+}
+
+pub fn ui_line_col_to_byte_str(s: str, target_line: u64, target_col_bytes: u64) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let cur_line: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && cur_line < target_line {
+        if b[i] == 10u8 {
+            cur_line += 1u64
+        }
+        i += 1u64
+    }
+    let line_start = i
+    let line_end = i
+    while line_end < n && b[line_end] != 10u8 {
+        line_end += 1u64
+    }
+    let max_col = line_end - line_start
+    let col = if target_col_bytes > max_col { max_col } else { target_col_bytes }
+    let pos = line_start + col
+    while pos > line_start && pos < n && (b[pos] & 0xC0u8) == 0x80u8 {
+        pos -= 1u64
+    }
+    pos
+}
+
+pub fn ui_new_plain_doc_tab(mut ui: RuntimeUiState) -> u64 {
+    let n = ui.app.next_tab_id
+    ui.app.next_tab_id = n + 1u64
+    let title = "Doc ${n}.txt"
+    let doc = vitae_doc.Document {
+        mode: vitae_doc.DocMode.Plain,
+        line_ending: vitae_doc.LineEnding.Lf,
+        has_utf8_bom: false,
+        title: title.clone(),
+        theme: ui.app.theme,
+        active_text: vitae_doc.piece_table_from_str(""),
+        blocks: Vec.new<vitae_doc.Block>(),
+        caret_byte: 0u64,
+        scroll_y: 0.0,
+    }
+    ui.app.tabs.push(TabEntry {
+        id: n,
+        path: "",
+        title: title.clone(),
+        doc: doc,
+        dirty: false,
+        is_vitae: false,
+        encoding: "UTF-8",
+        line_ending_label: "LF",
+    })
+    ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+    ui.app.status_message = "New doc: ${title}"
+    n
+}
+
+pub fn ui_splice_utf8(s: str, start_b: u64, end_b: u64, insert: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    let lo = if start_b > n { n } else { start_b }
+    let hi = if end_b > n { n } else { end_b }
+    let a = if lo <= hi { lo } else { hi }
+    let z = if lo <= hi { hi } else { lo }
+    let out = std.bytes.Bytes.new()
+    if a > 0u64 { out.push_bytes(b[0u64..a]) }
+    let ins_b = std.bytes.of_str(insert)
+    if ins_b.len() > 0u64 { out.push_bytes(ins_b.view_of()) }
+    if z < n { out.push_bytes(b[z..n]) }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ui_sync_caret(mut ui: RuntimeUiState) {
+    if !ui_has_active_tab(ui) {
+        ui.caret_line = 0u64
+        ui.caret_col = 0u64
+        ui.caret_byte = 0u64
+        return
+    }
+    let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    if ui.caret_byte > max_b {
+        ui.caret_byte = max_b
+    }
+    let (ln, col) = vitae_doc.pt_byte_to_line_col(ui.app.tabs[idx].doc.active_text, ui.caret_byte)
+    ui.caret_line = ln
+    ui.caret_col = col
+    ui.app.tabs[idx].doc.caret_byte = ui.caret_byte
+}
+
+pub fn ui_switch_to_tab(mut ui: RuntimeUiState, index: u64) {
+    if index >= ui.app.tabs.len() {
+        return
+    }
+    ui.app.active_tab = index
+    ui.caret_byte = ui.app.tabs[index].doc.caret_byte
+    ui.sel_anchor_byte = ui.caret_byte
+    ui.scroll_y = 0i32
+    ui.dropdown_open = false
+    ui.dropdown_node_id = ""
+    ui_sync_caret(mut ui)
+    ui_rebuild_flowchart_cache(mut ui)
+    ui_sync_canvas_from_active_tab(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+priv fn codepoint_to_utf8_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "?"
+    }
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let b = raw.view_of()
+    let n = b.len()
+    if n == 0u64 {
+        return ""
+    }
+    let cut = n - 1u64
+    while cut > 0u64 && (b[cut] & 0xC0u8) == 0x80u8 {
+        cut = cut - 1u64
+    }
+    try {
+        std.text.from_utf8_slice(b[0u64..cut])?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
+    if text == "" {
+        return
+    }
+    if ui.app.find.open && ui.find_focused {
+        ui.app.find.query = "${ui.app.find.query}${text}"
+        let _ = app_find_matches(mut ui.app)
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.app.find.replacement = "${ui.app.find.replacement}${text}"
+        return
+    }
+    if ui_active_tab_is_canvas(ui) {
+        if ui.armed_click_active {
+            let _ = ui_spawn_note_at_armed(mut ui)
+        }
+        if ui.editing_card_id != "" || ui.selected_card_id != "" {
+            if ui_canvas_append_to_selected_card(mut ui, text) {
+                return
+            }
+        }
+    }
+    ui.armed_click_active = false
+    if !ui_has_active_tab(ui) {
+        let _ = app_new_vitae_tab(mut ui.app, "Untitled.vitae", "")
+        ui.caret_byte = 0u64
+        ui.sel_anchor_byte = 0u64
+    }
+    let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    let sa = if ui.sel_anchor_byte > max_b { max_b } else { ui.sel_anchor_byte }
+    let sb = if ui.caret_byte > max_b { max_b } else { ui.caret_byte }
+    let before = if sa <= sb { sa } else { sb }
+    if sa != sb {
+        let hi = if sa <= sb { sb } else { sa }
+        let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, before, hi - before, sb, before)
+    }
+    let byte_len = std.bytes.of_str(text).len()
+    let after = before + byte_len
+    vitae_doc.pt_insert_tx(mut ui.app.tabs[idx].doc.active_text, before, text, before, after, true)
+    ui.caret_byte = after
+    ui.sel_anchor_byte = after
+    ui.app.tabs[idx].dirty = true
+    ui.last_edit_kind = LAST_EDIT_TEXT
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_insert_char(mut ui: RuntimeUiState, cp: u32) {
+    // Ignore control characters (handled in WM_KEYDOWN) except printable >= 0x20.
+    if cp < 0x20u32 || cp == 0x7Fu32 {
+        return
+    }
+    let s = codepoint_to_utf8_str(cp)
+    ui_insert_text(mut ui, s)
+}
+
+pub fn ui_handle_enter(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        if ui.app.find.match_count > 0u64 {
+            ui.app.find.active_match = (ui.app.find.active_match + 1u64) % ui.app.find.match_count
+        }
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        let count = app_replace_all(mut ui.app)
+        ui_show_toast(mut ui, "Replace All", "Replaced ${count} occurrence(s)")
+        return
+    }
+    if ui.selected_conn_id != "" {
+        let lbl = vitae_doc.canvas_cycle_connector_label(mut ui.canvas_board, ui.selected_conn_id)
+        ui.app.status_message = if lbl == "" { "Connector label cleared" } else { "Connector label: ${lbl}" }
+        return
+    }
+    if ui_active_tab_is_canvas(ui) && (ui.editing_card_id != "" || ui.selected_card_id != "") {
+        let _ = ui_canvas_append_to_selected_card(mut ui, "\n")
+        return
+    }
+    ui_insert_text(mut ui, "\n")
+}
+
+pub fn ui_handle_tab(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        ui.find_focused = false
+        ui.replace_focused = true
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.replace_focused = false
+        ui.find_focused = true
+        return
+    }
+    ui_insert_text(mut ui, "    ")
+}
+
+pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
+    if ui.app.find.open && ui.find_focused {
+        ui.app.find.query = pop_last_utf8_char(ui.app.find.query)
+        let _ = app_find_matches(mut ui.app)
+        return
+    }
+    if ui.app.find.open && ui.replace_focused {
+        ui.app.find.replacement = pop_last_utf8_char(ui.app.find.replacement)
+        return
+    }
+    if ui_active_tab_is_canvas(ui) && (ui.editing_card_id != "" || ui.selected_card_id != "") {
+        if ui_canvas_backspace_selected_card(mut ui) {
+            return
+        }
+    }
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let max_b = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    let sa = if ui.sel_anchor_byte > max_b { max_b } else { ui.sel_anchor_byte }
+    let sb = if ui.caret_byte > max_b { max_b } else { ui.caret_byte }
+    if sa != sb {
+        let lo = if sa <= sb { sa } else { sb }
+        let hi = if sa <= sb { sb } else { sa }
+        let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, lo, hi - lo, sb, lo)
+        ui.caret_byte = lo
+        ui.sel_anchor_byte = lo
+        ui.app.tabs[idx].dirty = true
+        ui.last_edit_kind = LAST_EDIT_TEXT
+        ui_sync_caret(mut ui)
+        if ui.app.find.open {
+            let _ = app_find_matches(mut ui.app)
+        }
+        return
+    }
+    if ui.caret_byte == 0u64 {
+        return
+    }
+    let full = vitae_doc.pt_to_str(ui.app.tabs[idx].doc.active_text)
+    let raw = std.bytes.of_str(full)
+    let b = raw.view_of()
+    let pos = if ui.caret_byte > b.len() { b.len() } else { ui.caret_byte }
+    if pos == 0u64 {
+        return
+    }
+    let prev = pos - 1u64
+    while prev > 0u64 && (b[prev] & 0xC0u8) == 0x80u8 {
+        prev = prev - 1u64
+    }
+    let del_len = pos - prev
+    let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, prev, del_len, pos, prev)
+    ui.caret_byte = prev
+    ui.sel_anchor_byte = prev
+    ui.app.tabs[idx].dirty = true
+    ui.last_edit_kind = LAST_EDIT_TEXT
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_handle_delete(mut ui: RuntimeUiState) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                let raw = std.bytes.of_str(cur)
+                let b = raw.view_of()
+                let n = b.len()
+                let sa = if ui.editing_sel_anchor > n { n } else { ui.editing_sel_anchor }
+                let sb = if ui.editing_caret_byte > n { n } else { ui.editing_caret_byte }
+                if sa != sb {
+                    let lo = if sa <= sb { sa } else { sb }
+                    let hi = if sa <= sb { sb } else { sa }
+                    let updated = ui_splice_utf8(cur, lo, hi, "")
+                    if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                        ui.canvas_board.cards[ci].body = updated
+                    } else {
+                        ui.canvas_board.cards[ci].title = updated
+                    }
+                    ui.editing_caret_byte = lo
+                    ui.editing_sel_anchor = lo
+                    ui.last_edit_kind = LAST_EDIT_CANVAS
+                    return
+                } else if sb < n {
+                    let next = sb + 1u64
+                    while next < n && (b[next] & 0xC0u8) == 0x80u8 {
+                        next += 1u64
+                    }
+                    let updated = ui_splice_utf8(cur, sb, next, "")
+                    if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                        ui.canvas_board.cards[ci].body = updated
+                    } else {
+                        ui.canvas_board.cards[ci].title = updated
+                    }
+                    ui.editing_sel_anchor = sb
+                    ui.last_edit_kind = LAST_EDIT_CANVAS
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    if (ui.selected_card_id != "" || ui.selected_conn_id != "") {
+        let _ = ui_canvas_delete_selected(mut ui)
+        return
+    }
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let full = vitae_doc.pt_to_str(ui.app.tabs[idx].doc.active_text)
+    let raw = std.bytes.of_str(full)
+    let b = raw.view_of()
+    let pos = ui.caret_byte
+    if pos >= b.len() {
+        return
+    }
+    let next = pos + 1u64
+    while next < b.len() && (b[next] & 0xC0u8) == 0x80u8 {
+        next = next + 1u64
+    }
+    let del_len = next - pos
+    let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, pos, del_len, pos, pos)
+    ui.app.tabs[idx].dirty = true
+    ui_sync_caret(mut ui)
+    if ui.app.find.open {
+        let _ = app_find_matches(mut ui.app)
+    }
+}
+
+pub fn ui_move_caret_ex(mut ui: RuntimeUiState, vk: u64, shift_held: bool) {
+    if ui.editing_card_id != "" {
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.editing_card_id) {
+            .Some(ci) => {
+                let cur = if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                    ui.canvas_board.cards[ci].body.clone()
+                } else {
+                    ui.canvas_board.cards[ci].title.clone()
+                }
+                let raw = std.bytes.of_str(cur)
+                let b = raw.view_of()
+                let n = b.len()
+                let p = if ui.editing_caret_byte > n { n } else { ui.editing_caret_byte }
+                if vk == BN_VK_LEFT {
+                    if p > 0u64 {
+                        p = p - 1u64
+                        while p > 0u64 && (b[p] & 0xC0u8) == 0x80u8 { p = p - 1u64 }
+                    }
+                } else if vk == BN_VK_RIGHT {
+                    if p < n {
+                        p = p + 1u64
+                        while p < n && (b[p] & 0xC0u8) == 0x80u8 { p = p + 1u64 }
+                    }
+                } else if vk == BN_VK_HOME {
+                    let (ln, _) = ui_byte_to_line_col_str(cur, p)
+                    p = ui_line_col_to_byte_str(cur, ln, 0u64)
+                } else if vk == BN_VK_END {
+                    let (ln, _) = ui_byte_to_line_col_str(cur, p)
+                    p = ui_line_col_to_byte_str(cur, ln, 1000000u64)
+                } else if vk == BN_VK_UP {
+                    let (ln, col_b) = ui_byte_to_line_col_str(cur, p)
+                    if ln > 0u64 {
+                        p = ui_line_col_to_byte_str(cur, ln - 1u64, col_b)
+                    }
+                } else if vk == BN_VK_DOWN {
+                    let (ln, col_b) = ui_byte_to_line_col_str(cur, p)
+                    let total_ln = ui_count_text_lines(cur)
+                    if ln + 1u64 < total_ln {
+                        p = ui_line_col_to_byte_str(cur, ln + 1u64, col_b)
+                    }
+                }
+                ui.editing_caret_byte = p
+                if !shift_held {
+                    ui.editing_sel_anchor = p
+                }
+                return
+            }
+            .None => {}
+        }
+    }
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let pt = ui.app.tabs[idx].doc.active_text
+    let max_b = vitae_doc.pt_byte_len(pt)
+    let total_lines = vitae_doc.pt_line_count(pt)
+
+    if vk == BN_VK_LEFT {
+        if ui.caret_byte > 0u64 {
+            let full = vitae_doc.pt_to_str(pt)
+            let raw = std.bytes.of_str(full)
+            let b = raw.view_of()
+            let p = ui.caret_byte - 1u64
+            while p > 0u64 && (b[p] & 0xC0u8) == 0x80u8 {
+                p = p - 1u64
+            }
+            ui.caret_byte = p
+        }
+    } else if vk == BN_VK_RIGHT {
+        if ui.caret_byte < max_b {
+            let full = vitae_doc.pt_to_str(pt)
+            let raw = std.bytes.of_str(full)
+            let b = raw.view_of()
+            let p = ui.caret_byte + 1u64
+            while p < b.len() && (b[p] & 0xC0u8) == 0x80u8 {
+                p = p + 1u64
+            }
+            ui.caret_byte = p
+        }
+    } else if vk == BN_VK_UP {
+        if ui.caret_line > 0u64 {
+            ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line - 1u64, ui.caret_col)
+        }
+    } else if vk == BN_VK_DOWN {
+        if ui.caret_line + 1u64 < total_lines {
+            ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line + 1u64, ui.caret_col)
+        }
+    } else if vk == BN_VK_HOME {
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line, 0u64)
+    } else if vk == BN_VK_END {
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, ui.caret_line, 1000000u64)
+    } else if vk == BN_VK_PRIOR {
+        let target = if ui.caret_line > 10u64 { ui.caret_line - 10u64 } else { 0u64 }
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, target, ui.caret_col)
+    } else if vk == BN_VK_NEXT {
+        let target = ui.caret_line + 10u64
+        ui.caret_byte = vitae_doc.pt_line_col_to_byte(pt, target, ui.caret_col)
+    }
+    if !shift_held {
+        ui.sel_anchor_byte = ui.caret_byte
+    }
+    ui_sync_caret(mut ui)
+}
+
+pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
+    if ui.last_edit_kind == LAST_EDIT_WORLD_INK && ui.world_ink_undo.undo_snapshots.len() > 0u64 {
+        if blood_win_canvas.world_ink_undo(mut ui.world_ink, mut ui.world_ink_undo) {
+            ui.app.status_message = "Undid ink stroke"
+            return true
+        }
+    }
+    if ui.last_edit_kind == LAST_EDIT_CANVAS && ui.canvas_undo.snapshots.len() > 0u64 {
+        match vitae_doc.canvas_undo_pop(mut ui.canvas_undo) {
+            .Some(restored) => {
+                ui.canvas_board = restored
+                ui.selected_card_id = ""
+                ui.selected_conn_id = ""
+                ui.editing_card_id = ""
+                ui.app.status_message = "Undid canvas edit"
+                return true
+            }
+            .None => {}
+        }
+    }
+    if !ui_has_active_tab(ui) {
+        return false
+    }
+    let idx = ui.app.active_tab
+    match vitae_doc.pt_undo(mut ui.app.tabs[idx].doc.active_text) {
+        .Some(new_caret) => {
+            ui.caret_byte = new_caret
+            ui.sel_anchor_byte = new_caret
+            ui.app.tabs[idx].dirty = true
+            ui_sync_caret(mut ui)
+            ui.app.status_message = "Undid text edit"
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn ui_handle_escape(mut ui: RuntimeUiState) {
+    if ui.fullscreen_card_id != "" {
+        ui.fullscreen_card_id = ""
+        ui.app.status_message = "Returned to canvas"
+        return
+    }
+    if ui.settings_open {
+        ui.settings_open = false
+        return
+    }
+    if ui.dropdown_open {
+        ui.dropdown_open = false
+        ui.dropdown_node_id = ""
+        canvas_close_dropdown(mut ui.app.canvas)
+        return
+    }
+    if ui.app.find.open {
+        ui.app.find.open = false
+        ui.find_focused = false
+        ui.replace_focused = false
+        return
+    }
+    if ui.connect_from_card_id != "" {
+        ui.connect_from_card_id = ""
+        ui.active_flow_tool = FlowRibbonTool.Select
+        return
+    }
+    if ui.active_flow_tool != FlowRibbonTool.Select {
+        ui.active_flow_tool = FlowRibbonTool.Select
+        return
+    }
+    if ui.ink_ribbon_open || ui.app.canvas.ink_mode {
+        ui.ink_ribbon_open = false
+        ui.app.canvas.ink_mode = false
+        ui.ink_dragging = false
+        ui.world_ink_dragging = false
+        ui.active_world_stroke = .None
+        ui.app.status_message = "Ink mode OFF"
+        return
+    }
+    if ui.flowchart_ribbon_open {
+        ui.flowchart_ribbon_open = false
+        return
+    }
+    if ui.selected_card_id != "" || ui.selected_conn_id != "" {
+        ui.selected_card_id = ""
+        ui.selected_conn_id = ""
+        ui.editing_card_id = ""
+        return
+    }
+    ui.toast_visible = false
+}
+
+pub fn ui_scroll_wheel(mut ui: RuntimeUiState, delta: i32) {
+    let step = -(delta / 120i32) * (EDITOR_LINE_HEIGHT * 3i32)
+    let next = ui.scroll_y + step
+    let max_scroll = if ui.content_total_h > 300i32 { ui.content_total_h - 300i32 } else { 0i32 }
+    if next < 0i32 {
+        ui.scroll_y = 0i32
+    } else if next > max_scroll {
+        ui.scroll_y = max_scroll
+    } else {
+        ui.scroll_y = next
+    }
+}
+
+// ---- Flowchart Graph Construction & Layout Cache ----
+
+pub fn build_flowchart_graph_from_block(fc: vitae_doc.FlowchartBlockData) -> blood_win_canvas.FlowchartGraph {
+    // If stored as a single DSL root node, parse its DSL; otherwise convert structured nodes/edges.
+    if fc.nodes.len() == 1u64 && fc.nodes[0u64].kind == "dsl" {
+        return blood_win_canvas.parse_flowchart_dsl(fc.nodes[0u64].title)
+    }
+    let out_nodes = Vec.with_capacity<blood_win_canvas.VitaeFlowchartNode>(fc.nodes.len())
+    for i in 0u64..fc.nodes.len() {
+        let n = fc.nodes[i]
+        out_nodes.push(blood_win_canvas.VitaeFlowchartNode {
+            id: n.id.clone(),
+            kind: n.kind.clone(),
+            title: n.title.clone(),
+            notes: n.notes.clone(),
+            link: n.link.clone(),
+            x: n.x,
+            y: n.y,
+        })
+    }
+    let out_edges = Vec.with_capacity<blood_win_canvas.VitaeFlowchartEdge>(fc.edges.len())
+    for i in 0u64..fc.edges.len() {
+        let e = fc.edges[i]
+        out_edges.push(blood_win_canvas.VitaeFlowchartEdge {
+            from_id: e.from_id.clone(),
+            to_id: e.to_id.clone(),
+            label: e.label.clone(),
+        })
+    }
+    let vblock = blood_win_canvas.VitaeFlowchartBlockData {
+        id: fc.id.clone(),
+        nodes: out_nodes,
+        edges: out_edges,
+    }
+    blood_win_canvas.flowchart_from_vitae_block(vblock)
+}
+
+pub fn ui_rebuild_flowchart_cache(mut ui: RuntimeUiState) {
+    ui.flowchart_layouts.clear()
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let blocks = ui.app.tabs[idx].doc.blocks
+    for bi in 0u64..blocks.len() {
+        match blocks[bi] {
+            .Flowchart(fc) => {
+                let graph = build_flowchart_graph_from_block(fc)
+                let layout = blood_win_canvas.compile_flowchart_layout(graph, 1.0)
+                ui.flowchart_layouts.push(CachedFlowchart {
+                    block_index: bi,
+                    origin_x: 0i32,
+                    origin_y: 0i32,
+                    layout: layout,
+                })
+            }
+            _ => {}
+        }
+    }
+}
