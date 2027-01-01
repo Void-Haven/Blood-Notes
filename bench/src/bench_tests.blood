@@ -1,0 +1,198 @@
+namespace blood_bench.tests
+
+// ============================================================================
+// bench_tests.blood — Unit & live self-PID test suite for blood_bench
+// ============================================================================
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0u64 {
+        return true
+    }
+    if n.len() > h.len() {
+        return false
+    }
+    let limit = h.len() - n.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < n.len() {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---- 1. bytes_to_mb_x100 & format_fixed2 ----
+
+test "bytes_to_mb_x100 and format_fixed2" {
+    assert blood_bench.format.bytes_to_mb_x100(0u64) == 0u64
+    assert blood_bench.format.bytes_to_mb_x100(1024u64 * 1024u64) == 100u64
+    assert blood_bench.format.bytes_to_mb_x100(512u64 * 1024u64) == 50u64
+    assert blood_bench.format.bytes_to_mb_x100(10u64 * 1024u64 * 1024u64) == 1000u64
+
+    assert blood_bench.format.format_fixed2(0u64) == "0.00"
+    assert blood_bench.format.format_fixed2(5u64) == "0.05"
+    assert blood_bench.format.format_fixed2(50u64) == "0.50"
+    assert blood_bench.format.format_fixed2(100u64) == "1.00"
+    assert blood_bench.format.format_fixed2(52354u64) == "523.54"
+}
+
+// ---- 2. calc_cpu_pct_x100 ----
+
+test "calc_cpu_pct_x100" {
+    // Zero wall time -> (0, 0)
+    let (z_total, z_one) = blood_bench.format.calc_cpu_pct_x100(1000000u64, 0u64, 12u32)
+    assert z_total == 0u64
+    assert z_one == 0u64
+
+    // 1 core at 100%: 1000ms wall = 10_000_000 100ns units -> one_core = 10000 (100.00%)
+    let (c1_total, c1_one) = blood_bench.format.calc_cpu_pct_x100(10000000u64, 1000u64, 1u32)
+    assert c1_one == 10000u64
+    assert c1_total == 10000u64
+
+    // 12 cores at ~0.78% total (936 / 12 = 78 -> 0.78% total, 9.36% 1-core)
+    let (c12_total, c12_one) = blood_bench.format.calc_cpu_pct_x100(936000u64, 1000u64, 12u32)
+    assert c12_one == 936u64
+    assert c12_total == 78u64
+
+    // Zero logical cores falls back to 1
+    let (c0_total, c0_one) = blood_bench.format.calc_cpu_pct_x100(500000u64, 1000u64, 0u32)
+    assert c0_one == 500u64
+    assert c0_total == 500u64
+}
+
+// ---- 3. parse_cli_args ----
+
+test "parse_cli_args defaults and flags" {
+    let empty: Vec<str> = []
+    let def_res = blood_bench.format.parse_cli_args(empty.view_of())
+    assert def_res.is_ok()
+    let .Ok(d) = def_res else { return }
+    assert d.pid == 0u32
+    assert d.process_name == "blood.exe"
+    assert !d.use_self
+    assert d.samples == 5u32
+    assert d.interval_ms == 500u32
+    assert !d.json_output
+
+    let full: Vec<str> = [
+        "--pid", "4321",
+        "--process", "notes.exe",
+        "--self",
+        "--samples", "10",
+        "--interval-ms", "250",
+        "--json"
+    ]
+    let full_res = blood_bench.format.parse_cli_args(full.view_of())
+    assert full_res.is_ok()
+    let .Ok(f) = full_res else { return }
+    assert f.pid == 4321u32
+    assert f.process_name == "notes.exe"
+    assert f.use_self
+    assert f.samples == 10u32
+    assert f.interval_ms == 250u32
+    assert f.json_output
+}
+
+test "parse_cli_args invalid inputs" {
+    let bad_flag: Vec<str> = ["--unknown"]
+    assert blood_bench.format.parse_cli_args(bad_flag.view_of()).is_err()
+
+    let missing_pid: Vec<str> = ["--pid"]
+    assert blood_bench.format.parse_cli_args(missing_pid.view_of()).is_err()
+
+    let zero_pid: Vec<str> = ["--pid", "0"]
+    assert blood_bench.format.parse_cli_args(zero_pid.view_of()).is_err()
+
+    let non_num_pid: Vec<str> = ["--pid", "abc"]
+    assert blood_bench.format.parse_cli_args(non_num_pid.view_of()).is_err()
+
+    let zero_samples: Vec<str> = ["--samples", "0"]
+    assert blood_bench.format.parse_cli_args(zero_samples.view_of()).is_err()
+
+    let missing_proc: Vec<str> = ["--process"]
+    assert blood_bench.format.parse_cli_args(missing_proc.view_of()).is_err()
+
+    let missing_interval: Vec<str> = ["--interval-ms"]
+    assert blood_bench.format.parse_cli_args(missing_interval.view_of()).is_err()
+}
+
+// ---- 4. format_markdown & format_json ----
+
+test "format_markdown and format_json" {
+    let sample = blood_bench.format.ProcSample {
+        pid: 1234u32,
+        process_name: "blood\"notes.exe",
+        private_bytes: 52u64 * 1024u64 * 1024u64,
+        working_set_bytes: 64u64 * 1024u64 * 1024u64,
+        cpu_total_pct_x100: 78u64,
+        cpu_one_core_pct_x100: 936u64,
+        threads: 8u32,
+        handles: 240u32,
+        gdi_objects: 12u32,
+        user_objects: 9u32,
+        vram_dedicated_bytes: 128u64 * 1024u64 * 1024u64,
+        vram_shared_bytes: 16u64 * 1024u64 * 1024u64,
+        gpu_available: true,
+        gpu_name: "Test GPU\\0",
+        gpu_total_bytes: 8192u64 * 1024u64 * 1024u64,
+        gpu_used_bytes: 1024u64 * 1024u64 * 1024u64,
+        gpu_free_bytes: 7168u64 * 1024u64 * 1024u64,
+        logical_cores: 12u32,
+        samples_taken: 5u32,
+    }
+
+    let md = blood_bench.format.format_markdown(sample)
+    assert str_contains(md, "PrivateUsage (MB)")
+    assert str_contains(md, "52.00")
+    assert str_contains(md, "WorkingSetSize (MB)")
+    assert str_contains(md, "64.00")
+    assert str_contains(md, "0.78% / 9.36%")
+    assert str_contains(md, "Dedicated VRAM (MB)")
+    assert str_contains(md, "128.00")
+    assert str_contains(md, "Test GPU\\0")
+
+    let js = blood_bench.format.format_json(sample)
+    assert str_contains(js, "\"pid\":1234")
+    assert str_contains(js, "\"process_name\":\"blood\\\"notes.exe\"")
+    assert str_contains(js, "\"gpu_available\":true")
+    assert str_contains(js, "\"gpu_name\":\"Test GPU\\\\0\"")
+    assert str_contains(js, "\"threads\":8")
+    assert str_contains(js, "\"handles\":240")
+    assert str_contains(js, "\"samples_taken\":5")
+}
+
+// ---- 5. Live self-PID measurement ----
+
+test "live self-pid measurement" {
+    provide { std.Unsafe } {
+        provide {
+            blood_bench.win32_proc.BenchWin32,
+            blood_bench.nvml.NvmlWin32,
+            blood_bench.nvml.NvmlIndirect,
+        } {
+            let pid = blood_bench.win32_proc.get_current_pid()
+            assert pid > 0u32
+
+            let res = blood_bench.win32_proc.measure_process(pid, "self", 2u32, 50u32)
+            assert res.is_ok()
+            let .Ok(s) = res else { return }
+            assert s.pid == pid
+            assert s.private_bytes > 0u64
+            assert s.working_set_bytes > 0u64
+            assert s.threads >= 1u32
+            assert s.handles >= 1u32
+        }
+    }
+}

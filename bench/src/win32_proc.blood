@@ -1,0 +1,290 @@
+namespace blood_bench.win32_proc
+
+// ============================================================================
+// win32_proc.blood — Win32 process telemetry + NVML VRAM sampling
+// ============================================================================
+
+priv const PROCESS_QUERY_INFORMATION: u32         = 0x0400u32
+priv const PROCESS_VM_READ: u32                   = 0x0010u32
+priv const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const INVALID_HANDLE_VALUE: u64              = 0xFFFFFFFFFFFFFFFFu64
+
+priv const TH32CS_SNAPPROCESS: u32                = 0x00000002u32
+priv const TH32CS_SNAPTHREAD: u32                 = 0x00000004u32
+
+priv const GR_GDIOBJECTS: u32                     = 0u32
+priv const GR_USEROBJECTS: u32                    = 1u32
+
+priv const SYSTEM_INFO_SIZE: u64                  = 48u64
+priv const PROCESS_MEMORY_COUNTERS_EX_SIZE: u32   = 80u32
+priv const PROCESSENTRY32_SIZE: u32               = 304u32
+priv const THREADENTRY32_SIZE: u32                = 28u32
+
+pub extern service BenchWin32 {
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId";
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle";
+    fn Sleep(ms: u32) = "Sleep";
+    fn GetTickCount64() -> u64 = "GetTickCount64";
+    fn GetSystemInfo(@ptr mut buf: [u8]) = "GetSystemInfo";
+    fn GetProcessMemoryInfo(h: u64, @ptr mut buf: [u8], cb: u32) -> i32 = "GetProcessMemoryInfo";
+    fn GetProcessTimes(
+        h: u64,
+        @ptr mut creation: [u8],
+        @ptr mut exit_t: [u8],
+        @ptr mut kernel: [u8],
+        @ptr mut user: [u8],
+    ) -> i32 = "GetProcessTimes";
+    fn GetProcessHandleCount(h: u64, @ptr mut out_count: [u8]) -> i32 = "GetProcessHandleCount";
+    fn GetGuiResources(h: u64, flags: u32) -> u32 = "GetGuiResources";
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn Process32First(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32First";
+    fn Process32Next(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32Next";
+    fn Thread32First(snap: u64, @ptr mut entry: [u8]) -> i32 = "Thread32First";
+    fn Thread32Next(snap: u64, @ptr mut entry: [u8]) -> i32 = "Thread32Next";
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn write_u32_le(mut buf: [u8], off: u64, val: u32) {
+    buf[off] = (val & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((val >> 8) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((val >> 16) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((val >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn cstr_eq_ascii_ci(buf: [u8], off: u64, target: str) -> bool {
+    let tbytes = std.bytes.of_str(target)
+    let tlen = tbytes.len()
+    let i: u64 = 0u64
+    while i < tlen {
+        if off + i >= buf.len() {
+            return false
+        }
+        let b = buf[off + i]
+        if b == 0u8 {
+            return false
+        }
+        if ascii_lower(b) != ascii_lower(tbytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    if off + tlen < buf.len() {
+        buf[off + tlen] == 0u8
+    } else {
+        true
+    }
+}
+
+priv fn get_logical_cores() -> u32 needs { BenchWin32 } {
+    let buf = Vec.filled<u8>(SYSTEM_INFO_SIZE, 0u8)
+    BenchWin32.GetSystemInfo(mut buf.items.slice_mut(0u64, SYSTEM_INFO_SIZE))
+    let cores = read_u32_le(buf.view_of(), 32u64)
+    if cores == 0u32 { 1u32 } else { cores }
+}
+
+priv fn read_proc_times_100ns(h: u64) -> Option<u64> needs { BenchWin32 } {
+    let creation = Vec.filled<u8>(8u64, 0u8)
+    let exit_t = Vec.filled<u8>(8u64, 0u8)
+    let kernel = Vec.filled<u8>(8u64, 0u8)
+    let user = Vec.filled<u8>(8u64, 0u8)
+    let ok = BenchWin32.GetProcessTimes(
+        h,
+        mut creation.items.slice_mut(0u64, 8u64),
+        mut exit_t.items.slice_mut(0u64, 8u64),
+        mut kernel.items.slice_mut(0u64, 8u64),
+        mut user.items.slice_mut(0u64, 8u64),
+    )
+    if ok == 0i32 {
+        return .None
+    }
+    let k = read_u64_le(kernel.view_of(), 0u64)
+    let u = read_u64_le(user.view_of(), 0u64)
+    .Some(k + u)
+}
+
+priv fn count_threads_for_pid(pid: u32) -> u32 needs { BenchWin32 } {
+    let snap = BenchWin32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0u32)
+    if snap == 0u64 || snap == INVALID_HANDLE_VALUE {
+        return 0u32
+    }
+    defer { let _ = BenchWin32.CloseHandle(snap) }
+
+    let entry = Vec.filled<u8>(THREADENTRY32_SIZE.to_u64(), 0u8)
+    write_u32_le(mut entry.items.slice_mut(0u64, THREADENTRY32_SIZE.to_u64()), 0u64, THREADENTRY32_SIZE)
+
+    let count: u32 = 0u32
+    let ok = BenchWin32.Thread32First(snap, mut entry.items.slice_mut(0u64, THREADENTRY32_SIZE.to_u64()))
+    while ok != 0i32 {
+        let owner_pid = read_u32_le(entry.view_of(), 12u64)
+        if owner_pid == pid {
+            count += 1u32
+        }
+        write_u32_le(mut entry.items.slice_mut(0u64, THREADENTRY32_SIZE.to_u64()), 0u64, THREADENTRY32_SIZE)
+        ok = BenchWin32.Thread32Next(snap, mut entry.items.slice_mut(0u64, THREADENTRY32_SIZE.to_u64()))
+    }
+    count
+}
+
+pub fn get_current_pid() -> u32 needs { BenchWin32 } {
+    BenchWin32.GetCurrentProcessId()
+}
+
+pub fn find_pid_by_name(target: str) -> Option<u32> needs { BenchWin32 } {
+    let snap = BenchWin32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u32)
+    if snap == 0u64 || snap == INVALID_HANDLE_VALUE {
+        return .None
+    }
+    defer { let _ = BenchWin32.CloseHandle(snap) }
+
+    let entry = Vec.filled<u8>(PROCESSENTRY32_SIZE.to_u64(), 0u8)
+    write_u32_le(mut entry.items.slice_mut(0u64, PROCESSENTRY32_SIZE.to_u64()), 0u64, PROCESSENTRY32_SIZE)
+
+    let ok = BenchWin32.Process32First(snap, mut entry.items.slice_mut(0u64, PROCESSENTRY32_SIZE.to_u64()))
+    while ok != 0i32 {
+        if cstr_eq_ascii_ci(entry.view_of(), 44u64, target) {
+            let pid = read_u32_le(entry.view_of(), 8u64)
+            return .Some(pid)
+        }
+        write_u32_le(mut entry.items.slice_mut(0u64, PROCESSENTRY32_SIZE.to_u64()), 0u64, PROCESSENTRY32_SIZE)
+        ok = BenchWin32.Process32Next(snap, mut entry.items.slice_mut(0u64, PROCESSENTRY32_SIZE.to_u64()))
+    }
+    .None
+}
+
+pub fn measure_process(
+    pid: u32,
+    process_name: str,
+    samples: u32,
+    interval_ms: u32,
+) -> Result<blood_bench.format.ProcSample, str> needs {
+    BenchWin32,
+    blood_bench.nvml.NvmlWin32,
+    blood_bench.nvml.NvmlIndirect,
+} {
+    if pid == 0u32 {
+        return .Err("invalid pid: 0")
+    }
+    let count = if samples == 0u32 { 1u32 } else { samples }
+
+    let h = BenchWin32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0i32, pid)
+    if h == 0u64 {
+        h = BenchWin32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    }
+    if h == 0u64 {
+        return .Err("OpenProcess failed")
+    }
+    defer { let _ = BenchWin32.CloseHandle(h) }
+
+    let logical_cores = get_logical_cores()
+    let t0_proc = match read_proc_times_100ns(h) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    let t0_wall = BenchWin32.GetTickCount64()
+
+    let mem_buf = Vec.filled<u8>(PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64(), 0u8)
+    let handle_buf = Vec.filled<u8>(4u64, 0u8)
+
+    let sum_private: u64 = 0u64
+    let sum_ws: u64 = 0u64
+    let sum_handles: u64 = 0u64
+    let sum_gdi: u64 = 0u64
+    let sum_user: u64 = 0u64
+    let sum_threads: u64 = 0u64
+
+    for i in 0u32..count {
+        write_u32_le(
+            mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+            0u64,
+            PROCESS_MEMORY_COUNTERS_EX_SIZE,
+        )
+        let mem_ok = BenchWin32.GetProcessMemoryInfo(
+            h,
+            mut mem_buf.items.slice_mut(0u64, PROCESS_MEMORY_COUNTERS_EX_SIZE.to_u64()),
+            PROCESS_MEMORY_COUNTERS_EX_SIZE,
+        )
+        if mem_ok != 0i32 {
+            sum_ws += read_u64_le(mem_buf.view_of(), 16u64)
+            sum_private += read_u64_le(mem_buf.view_of(), 72u64)
+        }
+
+        let h_ok = BenchWin32.GetProcessHandleCount(h, mut handle_buf.items.slice_mut(0u64, 4u64))
+        if h_ok != 0i32 {
+            sum_handles += read_u32_le(handle_buf.view_of(), 0u64).to_u64()
+        }
+
+        sum_gdi += BenchWin32.GetGuiResources(h, GR_GDIOBJECTS).to_u64()
+        sum_user += BenchWin32.GetGuiResources(h, GR_USEROBJECTS).to_u64()
+        sum_threads += count_threads_for_pid(pid).to_u64()
+
+        if i + 1u32 < count && interval_ms > 0u32 {
+            BenchWin32.Sleep(interval_ms)
+        }
+    }
+
+    let t1_proc = match read_proc_times_100ns(h) {
+        .Some(v) => v
+        .None => t0_proc
+    }
+    let t1_wall = BenchWin32.GetTickCount64()
+
+    let delta_proc = if t1_proc >= t0_proc { t1_proc - t0_proc } else { 0u64 }
+    let delta_wall = if t1_wall >= t0_wall { t1_wall - t0_wall } else { 0u64 }
+    let (cpu_total_pct_x100, cpu_one_core_pct_x100) = blood_bench.format.calc_cpu_pct_x100(
+        delta_proc,
+        delta_wall,
+        logical_cores,
+    )
+
+    let gpu = blood_bench.nvml.query_gpu_for_pid(pid)
+    let gpu_available = gpu.available
+    let gpu_name = gpu.name
+    let gpu_total_bytes = gpu.total_bytes
+    let gpu_used_bytes = gpu.used_bytes
+    let gpu_free_bytes = gpu.free_bytes
+    let vram_dedicated_bytes = gpu.pid_vram_bytes
+
+    let n = count.to_u64()
+    .Ok(blood_bench.format.ProcSample {
+        pid: pid,
+        process_name: process_name.clone(),
+        private_bytes: sum_private / n,
+        working_set_bytes: sum_ws / n,
+        cpu_total_pct_x100: cpu_total_pct_x100,
+        cpu_one_core_pct_x100: cpu_one_core_pct_x100,
+        threads: (sum_threads / n).to_u32(),
+        handles: (sum_handles / n).to_u32(),
+        gdi_objects: (sum_gdi / n).to_u32(),
+        user_objects: (sum_user / n).to_u32(),
+        vram_dedicated_bytes: vram_dedicated_bytes,
+        vram_shared_bytes: 0u64,
+        gpu_available: gpu_available,
+        gpu_name: gpu_name,
+        gpu_total_bytes: gpu_total_bytes,
+        gpu_used_bytes: gpu_used_bytes,
+        gpu_free_bytes: gpu_free_bytes,
+        logical_cores: logical_cores,
+        samples_taken: count,
+    })
+}
