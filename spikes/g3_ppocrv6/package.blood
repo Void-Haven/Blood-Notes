@@ -1,0 +1,14 @@
+Package {
+    name: "g3_ppocrv6",
+    version: "0.1.0",
+    entry: "main",
+    ffi: Ffi {
+        symbols: ["*", "@indirect"],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "psapi",
+            ],
+        },
+    },
+}

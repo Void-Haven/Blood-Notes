@@ -1,0 +1,191 @@
+// Gate G3 Spike: PP-OCRv6_small_{det,rec}_onnx Pure-Blood 0.0.26 Harness.
+// Zero machine-local paths, zero secrets, zero committed binaries.
+
+pub fn run_all_offline_checks() -> bool {
+    let db_ok = run_dbnet_tests()
+    let (bw, bh) = bucket_dims(1280u64, 720u64, 960u64)
+    let prep_ok = (bw == 960u64) && (bh == 544u64)
+
+    let ver_ok = is_version_supported(1u32, 32u32) && !is_version_supported(1u32, 10u32)
+
+    let dict = parse_dict_text("a\nb\nc\n")
+    // 4 timesteps, 4 classes (0=blank, 1='a', 2='b', 3='c'): [a, a, blank, b] -> "ab"
+    let logits: [f32; 16] = [
+        0.0f32, 5.0f32, 0.0f32, 0.0f32,
+        0.0f32, 4.0f32, 0.0f32, 0.0f32,
+        5.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 5.0f32, 0.0f32,
+    ]
+    let ctc = ctc_greedy_decode(logits[0u64..16u64], 4u64, 4u64, dict)
+    let ctc_ok = ctc.text == "ab"
+
+    let q: [Point2f; 4] = [
+        Point2f { x: 0.0, y: 0.0 },
+        Point2f { x: 100.0, y: 0.0 },
+        Point2f { x: 100.0, y: 40.0 },
+        Point2f { x: 0.0, y: 40.0 },
+    ]
+    let h_opt = solve_homography(q, q)
+    let h = h_opt ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let warp_ok = h[0] > 0.99 && h[4] > 0.99 && h[8] > 0.99
+
+    db_ok && prep_ok && ver_ok && ctc_ok && warp_ok
+}
+
+priv fn run_live_ort_bench() -> i32 needs { std.Unsafe, OrtKernelApi, OrtPsapi, OrtVtbl, std.sys.Stdio } {
+    let rt = match load_ort_from_env() {
+        .Ok(r) => r,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("[g3_ppocrv6] live ORT load skipped (set BLOOD_ORT_DLL)")
+            return 0
+        }
+    }
+    let opts = match create_cpu_session_options(rt.api_ptr, 4) {
+        .Ok(o) => o,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("[g3_ppocrv6] create_cpu_session_options FAILED")
+            release_runtime(rt)
+            return 2
+        }
+    }
+    // "\\det\\inference.onnx"
+    let det_sub: [u8; 19] = [
+        92u8, 100u8, 101u8, 116u8, 92u8,
+        105u8, 110u8, 102u8, 101u8, 114u8, 101u8, 110u8, 99u8, 101u8,
+        46u8, 111u8, 110u8, 110u8, 120u8,
+    ]
+    let rec_sub: [u8; 19] = [
+        92u8, 114u8, 101u8, 99u8, 92u8,
+        105u8, 110u8, 102u8, 101u8, 114u8, 101u8, 110u8, 99u8, 101u8,
+        46u8, 111u8, 110u8, 110u8, 120u8,
+    ]
+    let det_sess = match create_session_from_env_subdir(rt, opts, det_sub[0u64..19u64]) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("[g3_ppocrv6] create det session FAILED")
+            release_session_options(rt, opts)
+            release_runtime(rt)
+            return 3
+        }
+    }
+    let rec_sess = match create_session_from_env_subdir(rt, opts, rec_sub[0u64..19u64]) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("[g3_ppocrv6] create rec session FAILED")
+            release_session(rt, det_sess)
+            release_session_options(rt, opts)
+            release_runtime(rt)
+            return 4
+        }
+    }
+
+    let freq = qpc_freq()
+    let det_shape: [u64; 4] = [1u64, 3u64, 640u64, 640u64]
+    let rec_shape: [u64; 4] = [1u64, 3u64, 48u64, 320u64]
+    let det_bytes = 1u64 * 3u64 * 640u64 * 640u64 * 4u64
+    let rec_bytes = 1u64 * 3u64 * 48u64 * 320u64 * 4u64
+    let det_ptr = heap_alloc_zero(det_bytes)
+    let rec_ptr = heap_alloc_zero(rec_bytes)
+
+    let ram_before = query_private_usage_bytes()
+    let t0 = qpc_now()
+    let ok_runs = 0u64
+    for _ in 0u64..20u64 {
+        let det_res = run_f32_4d(rt, det_sess, det_ptr, det_bytes, det_shape)
+        match det_res {
+            .Ok((out_val, _)) => {
+                release_value(rt, out_val)
+                let rec_res = run_f32_4d(rt, rec_sess, rec_ptr, rec_bytes, rec_shape)
+                match rec_res {
+                    .Ok((r_val, _)) => {
+                        release_value(rt, r_val)
+                        ok_runs = ok_runs + 1u64
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let t1 = qpc_now()
+    let ram_after = query_private_usage_bytes()
+    heap_free(det_ptr)
+    heap_free(rec_ptr)
+    let total_ms = ((t1 - t0) * 1000u64) / freq
+    let avg_ms = total_ms / 20u64
+    std.sys.Stdio.eprintln("[g3_ppocrv6] live 20-cycle det+rec completed")
+    let _ = avg_ms
+    let _ = ram_before
+    let _ = ram_after
+
+    release_session(rt, rec_sess)
+    release_session(rt, det_sess)
+    release_session_options(rt, opts)
+    release_runtime(rt)
+    if ok_runs == 20u64 { 0 } else { 5 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    if !run_all_offline_checks() {
+        std.sys.Stdio.eprintln("[g3_ppocrv6] offline self-checks: FAIL")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("[g3_ppocrv6] offline self-checks: PASS")
+    let live_rc = provide { std.Unsafe } {
+        provide { OrtKernelApi } {
+            provide { OrtPsapi } {
+                provide { OrtVtbl } {
+                    run_live_ort_bench()
+                }
+            }
+        }
+    }
+    if live_rc != 0 {
+        return live_rc.to_u8()
+    }
+    0u8
+}
+
+test "bucket_dims scales 1280x720 to 960x544" {
+    let (bw, bh) = bucket_dims(1280u64, 720u64, 960u64)
+    assert(bw == 960u64)
+    assert(bh == 544u64)
+}
+
+test "ort_min enforces minimum version 1.18" {
+    assert(is_version_supported(1u32, 32u32))
+    assert(is_version_supported(1u32, 18u32))
+    assert(!is_version_supported(1u32, 10u32))
+    assert(!is_version_supported(0u32, 99u32))
+}
+
+test "dbnet extracts high-score connected box" {
+    assert(run_dbnet_tests())
+}
+
+test "ctc greedy decode collapses blanks and duplicates" {
+    let dict = parse_dict_text("a\nb\nc\n")
+    let logits: [f32; 16] = [
+        0.0f32, 5.0f32, 0.0f32, 0.0f32,
+        0.0f32, 4.0f32, 0.0f32, 0.0f32,
+        5.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 5.0f32, 0.0f32,
+    ]
+    let ctc = ctc_greedy_decode(logits[0u64..16u64], 4u64, 4u64, dict)
+    assert(ctc.text == "ab")
+    assert(ctc.score > 3.0f32)
+}
+
+test "warp solve_homography solves identity quad" {
+    let q: [Point2f; 4] = [
+        Point2f { x: 0.0, y: 0.0 },
+        Point2f { x: 100.0, y: 0.0 },
+        Point2f { x: 100.0, y: 40.0 },
+        Point2f { x: 0.0, y: 40.0 },
+    ]
+    let h_opt = solve_homography(q, q)
+    let h = h_opt ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert(h[0] > 0.99 && h[0] < 1.01)
+    assert(h[4] > 0.99 && h[4] < 1.01)
+    assert(h[8] > 0.99 && h[8] < 1.01)
+}
