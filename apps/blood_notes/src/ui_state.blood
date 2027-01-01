@@ -82,14 +82,8 @@ pub struct RuntimeUiState {
     pub sel_anchor_byte: u64
     pub scroll_y: i32
     pub ink_dragging: bool
-    pub active_stroke: Option<InkStroke>
-    pub last_edit_was_ink: bool
     pub find_focused: bool
     pub replace_focused: bool
-    pub cached_thumb_path: str
-    pub cached_thumb_w: i32
-    pub cached_thumb_h: i32
-    pub cached_thumb_bgra: Vec<u8>
     pub flowchart_layouts: Vec<CachedFlowchart>
     pub dropdown_node_id: str
     pub dropdown_node_title: str
@@ -201,14 +195,8 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         sel_anchor_byte: end_byte,
         scroll_y: 0i32,
         ink_dragging: false,
-        active_stroke: .None,
-        last_edit_was_ink: false,
         find_focused: false,
         replace_focused: false,
-        cached_thumb_path: "",
-        cached_thumb_w: 0i32,
-        cached_thumb_h: 0i32,
-        cached_thumb_bgra: Vec.new<u8>(),
         flowchart_layouts: Vec.new<CachedFlowchart>(),
         dropdown_node_id: "",
         dropdown_node_title: "",
@@ -1113,10 +1101,6 @@ pub fn ui_canvas_pointer_move(mut ui: RuntimeUiState, x: i32, y: i32, shift_held
         }
         return true
     }
-    if ui.ink_dragging {
-        ui_ink_move(mut ui, x, y)
-        return true
-    }
     if ui.resizing_card_id != "" {
         let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
         let vp = ui_canvas_viewport_rect(layout, ui)
@@ -1170,9 +1154,6 @@ pub fn ui_canvas_pointer_up(mut ui: RuntimeUiState) {
             }
             .None => {}
         }
-    }
-    if ui.ink_dragging {
-        ui_ink_end(mut ui)
     }
 }
 
@@ -1228,8 +1209,7 @@ pub fn ui_canvas_rbuttondown(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
             }
         }
     }
-    let _ = ui_ink_erase_at(mut ui, x, y)
-    true
+    false
 }
 
 pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_held: bool) {
@@ -1434,7 +1414,6 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
     ui.caret_byte = after
     ui.sel_anchor_byte = after
     ui.app.tabs[idx].dirty = true
-    ui.last_edit_was_ink = false
     ui.last_edit_kind = LAST_EDIT_TEXT
     ui_sync_caret(mut ui)
     if ui.app.find.open {
@@ -1518,7 +1497,6 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
         ui.caret_byte = lo
         ui.sel_anchor_byte = lo
         ui.app.tabs[idx].dirty = true
-        ui.last_edit_was_ink = false
         ui.last_edit_kind = LAST_EDIT_TEXT
         ui_sync_caret(mut ui)
         if ui.app.find.open {
@@ -1545,7 +1523,7 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
     ui.caret_byte = prev
     ui.sel_anchor_byte = prev
     ui.app.tabs[idx].dirty = true
-    ui.last_edit_was_ink = false
+    ui.last_edit_kind = LAST_EDIT_TEXT
     ui_sync_caret(mut ui)
     if ui.app.find.open {
         let _ = app_find_matches(mut ui.app)
@@ -1620,15 +1598,10 @@ pub fn ui_handle_delete(mut ui: RuntimeUiState) {
     let del_len = next - pos
     let _ = vitae_doc.pt_delete_tx(mut ui.app.tabs[idx].doc.active_text, pos, del_len, pos, pos)
     ui.app.tabs[idx].dirty = true
-    ui.last_edit_was_ink = false
     ui_sync_caret(mut ui)
     if ui.app.find.open {
         let _ = app_find_matches(mut ui.app)
     }
-}
-
-pub fn ui_move_caret(mut ui: RuntimeUiState, vk: u64) {
-    ui_move_caret_ex(mut ui, vk, false)
 }
 
 pub fn ui_move_caret_ex(mut ui: RuntimeUiState, vk: u64, shift_held: bool) {
@@ -1756,14 +1729,6 @@ pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
             .None => {}
         }
     }
-    if (ui.app.canvas.ink_mode || ui.last_edit_was_ink) && ui.app.ink_strokes.len() > 0u64 {
-        let ok = app_ink_undo(mut ui.app)
-        if ok {
-            let _ = canvas_record_ink_undo(mut ui.app.canvas)
-            ui.app.status_message = "Undid ink stroke"
-            return true
-        }
-    }
     if !ui_has_active_tab(ui) {
         return false
     }
@@ -1817,7 +1782,6 @@ pub fn ui_handle_escape(mut ui: RuntimeUiState) {
         ui.app.canvas.ink_mode = false
         ui.ink_dragging = false
         ui.world_ink_dragging = false
-        ui.active_stroke = .None
         ui.active_world_stroke = .None
         ui.app.status_message = "Ink mode OFF"
         return
@@ -1885,19 +1849,6 @@ pub fn build_flowchart_graph_from_block(fc: vitae_doc.FlowchartBlockData) -> blo
     blood_win_canvas.flowchart_from_vitae_block(vblock)
 }
 
-pub fn ui_insert_sample_flowchart(mut ui: RuntimeUiState) -> bool {
-    if !ui_has_active_tab(ui) {
-        let _ = app_new_vitae_tab(mut ui.app, "Flowchart.vitae", "")
-    }
-    let dsl = "[trigger] Capture Note -> [step] Parse Blocks @file:apps/blood_notes/src/main.blood -> <decision> Valid Vitae? -> YES -> [output] Save & Export @file:README.md -> NO -> [outside_service] Show Toast"
-    let ok = app_insert_flowchart_block(mut ui.app, dsl)
-    if ok {
-        ui_rebuild_flowchart_cache(mut ui)
-        ui_show_toast(mut ui, "Flowchart Inserted", "Click any node to open notes & links")
-    }
-    ok
-}
-
 pub fn ui_rebuild_flowchart_cache(mut ui: RuntimeUiState) {
     ui.flowchart_layouts.clear()
     if !ui_has_active_tab(ui) {
@@ -1920,72 +1871,6 @@ pub fn ui_rebuild_flowchart_cache(mut ui: RuntimeUiState) {
             _ => {}
         }
     }
-}
-
-// ---- Freehand Ink Dragging ----
-
-pub fn ui_ink_begin(mut ui: RuntimeUiState, x: i32, y: i32) {
-    if !ui.app.canvas.ink_mode {
-        return
-    }
-    let color = if ui_is_dark(ui) { "#22D3EE" } else { "#D97706" }
-    let pts = Vec.new<InkPoint>()
-    pts.push(InkPoint { x: x.to_f64(), y: (y + ui.scroll_y).to_f64(), pressure: 1.0 })
-    ui.active_stroke = .Some(InkStroke {
-        color_hex: color,
-        width: 3.0,
-        points: pts,
-    })
-    ui.ink_dragging = true
-}
-
-pub fn ui_ink_move(mut ui: RuntimeUiState, x: i32, y: i32) {
-    if !ui.ink_dragging {
-        return
-    }
-    let cur = std.mem.replace(mut ui.active_stroke, .None)
-    match cur {
-        .Some(s) => {
-            let pts = s.points
-            pts.push(InkPoint { x: x.to_f64(), y: (y + ui.scroll_y).to_f64(), pressure: 1.0 })
-            ui.active_stroke = .Some(InkStroke {
-                color_hex: s.color_hex,
-                width: s.width,
-                points: pts,
-            })
-        }
-        .None => {}
-    }
-}
-
-pub fn ui_ink_end(mut ui: RuntimeUiState) {
-    if !ui.ink_dragging {
-        return
-    }
-    ui.ink_dragging = false
-    let finished = std.mem.replace(mut ui.active_stroke, .None)
-    match finished {
-        .Some(s) => {
-            if s.points.len() > 0u64 {
-                let _ = app_ink_add_stroke(mut ui.app, s)
-                let _ = canvas_record_ink_stroke(mut ui.app.canvas)
-                ui.last_edit_was_ink = true
-                if ui_has_active_tab(ui) {
-                    ui.app.tabs[ui.app.active_tab].dirty = true
-                }
-            }
-        }
-        .None => {}
-    }
-}
-
-pub fn ui_ink_erase_at(mut ui: RuntimeUiState, x: i32, y: i32) -> u64 {
-    let erased = app_ink_erase_near(mut ui.app, x.to_f64(), (y + ui.scroll_y).to_f64(), 16.0)
-    if erased > 0u64 {
-        let _ = canvas_record_ink_erase(mut ui.app.canvas)
-        ui.app.status_message = "Erased ${erased} ink stroke(s)"
-    }
-    erased
 }
 
 // ---- Mouse Hit-Testing & Click Dispatch ----
@@ -2226,12 +2111,6 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
                 return .Handled
             }
 
-            // Legacy ink mode fallback if toggled directly in tests
-            if ui.app.canvas.ink_mode {
-                ui_ink_begin(mut ui, x, y)
-                return .Handled
-            }
-
             let hit = vitae_doc.canvas_hit_test(ui.canvas_board, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64(), ui.selected_card_id)
             match hit {
                 .CardDeleteX(id) => {
@@ -2365,13 +2244,7 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
             }
         }
 
-        // 6b. Doc Mode: Ink Mode takes precedence for drawing
-        if ui.app.canvas.ink_mode {
-            ui_ink_begin(mut ui, x, y)
-            return .Handled
-        }
-
-        // 6c. Doc Mode: Flowchart Node Hit-Test (anchored dropdown card)
+        // 6b. Doc Mode: Flowchart Node Hit-Test (anchored dropdown card)
         for fi in 0u64..ui.flowchart_layouts.len() {
             let fc = ui.flowchart_layouts[fi]
             let lx = (x - fc.origin_x).to_f64()

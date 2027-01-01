@@ -780,51 +780,6 @@ pub fn draw_ink_ribbon(
 }
 
 // ---- 5. Infinite Canvas GDI Rendering Primitives (#66, #67, #68, #72) ----
-pub fn draw_infinite_dot_grid(
-    hdc: u64,
-    area: ChromeRect,
-    cam_x: f64,
-    cam_y: f64,
-    zoom: f64,
-    dot_color: u32,
-) needs { BnGdiWin32 } {
-    if area.w <= 0i32 || area.h <= 0i32 {
-        return
-    }
-    let safe_zoom = if zoom < 0.25 { 0.25 } else if zoom > 4.0 { 4.0 } else { zoom }
-    let raw_step = 28.0 * safe_zoom
-    let step = if raw_step < 14.0 { 14.0 } else { raw_step }
-
-    let off_x = (cam_x * safe_zoom) % step
-    let off_y = (cam_y * safe_zoom) % step
-    let start_x = area.x.to_f64() - off_x
-    let start_y = area.y.to_f64() - off_y
-    if start_x < area.x.to_f64() { start_x = start_x + step }
-    if start_y < area.y.to_f64() { start_y = start_y + step }
-
-    let br = BnGdiWin32.CreateSolidBrush(dot_color)
-    if br == 0u64 {
-        return
-    }
-    let dot_sz = if safe_zoom >= 1.5 { 3i32 } else { 2i32 }
-    let max_x = (area.x + area.w).to_f64()
-    let max_y = (area.y + area.h).to_f64()
-
-    let gy = start_y
-    while gy < max_y {
-        let iy = gy.to_i32()
-        let gx = start_x
-        while gx < max_x {
-            let ix = gx.to_i32()
-            let rc = BnRect { left: ix, top: iy, right: ix + dot_sz, bottom: iy + dot_sz }
-            let _ = BnGdiWin32.FillRect(hdc, rc, br)
-            gx = gx + step
-        }
-        gy = gy + step
-    }
-    let _ = BnGdiWin32.DeleteObject(br)
-}
-
 pub fn compute_card_delete_rect(card_rect: ChromeRect) -> ChromeRect {
     ChromeRect {
         x: card_rect.x + card_rect.w - 22i32,

@@ -680,12 +680,8 @@ pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, 
     let qpc = blood_win_storage.qpc_now()
     let out_path = "${base_dir}\\cap_${qpc}.png"
 
-    // Optimistic preview insert (< 25ms UI thread block!) + per-card LRU cache
-    ui.cached_thumb_path = out_path.clone()
-    ui.cached_thumb_w = cap_w
-    ui.cached_thumb_h = cap_h
-    ui.cached_thumb_bgra = bgra.clone()
-    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), cap_w, cap_h, bgra)
+    // Optimistic preview insert (< 25ms UI thread block!) via per-card LRU cache
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), cap_w, cap_h, bgra.clone())
     let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${cap_w}x${cap_h})")
     let (vp_w, vp_h) = ui_canvas_vp_dims(ui)
     let (cx, cy) = vitae_doc.canvas_placement_point(ui.canvas_board, ui.selected_card_id, 560.0, 315.0, vp_w, vp_h)
@@ -704,7 +700,7 @@ pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, 
     ui_show_toast(mut ui, "Screenshot Captured", out_path.clone())
 
     // Offload PNG encode + atomic write to background worker thread
-    let _ = spawn_bg_png_save(ui.cached_thumb_bgra.view_of(), cap_w, cap_h, out_path, 0u64)
+    let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, out_path, 0u64)
 }
 
 // ---- CLI Benchmark: --bench-screenshot ----
@@ -742,10 +738,7 @@ pub fn run_bench_screenshot() -> u8 needs { BnActionWin32, BnSapiWinApi, BnPngTh
     }
     let _ = blood_win_storage.ensure_dir_all(base_dir)
     let out_path = "${base_dir}\\bench_screenshot_${t1}.png"
-    ui.cached_thumb_path = out_path.clone()
-    ui.cached_thumb_w = w
-    ui.cached_thumb_h = h
-    ui.cached_thumb_bgra = dst
+    let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, out_path.clone(), w, h, dst.clone())
     let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Bench Screenshot (960x540)")
     let t2 = blood_win_storage.qpc_now()
 
@@ -758,7 +751,7 @@ pub fn run_bench_screenshot() -> u8 needs { BnActionWin32, BnSapiWinApi, BnPngTh
     let ui_us = if freq_u > 0u64 { (ui_ticks * 1000000u64) / freq_u } else { 0u64 }
 
     let done_ev = BnSapiWinApi.CreateEventW(0u64, 1i32, 0i32, 0u64)
-    let job = spawn_bg_png_save(ui.cached_thumb_bgra.view_of(), w, h, out_path.clone(), done_ev)
+    let job = spawn_bg_png_save(dst.view_of(), w, h, out_path.clone(), done_ev)
     let saved_ok = false
     if job != 0u64 && done_ev != 0u64 {
         let _ = BnSapiWinApi.WaitForSingleObject(done_ev, 10000u32)
@@ -840,12 +833,8 @@ pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, Bn
     let cap_path = "${base_dir}\\tr_${qpc}.png"
     match capture_desktop_bgra_fast(cap_w, cap_h) {
         .Some(bgra) => {
-            ui.cached_thumb_path = cap_path.clone()
-            ui.cached_thumb_w = cap_w
-            ui.cached_thumb_h = cap_h
-            ui.cached_thumb_bgra = bgra.clone()
-            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, cap_path.clone(), cap_w, cap_h, bgra)
-            let _ = spawn_bg_png_save(ui.cached_thumb_bgra.view_of(), cap_w, cap_h, cap_path.clone(), 0u64)
+            let _ = blood_win_text.per_card_bgra_put(mut ui.image_cache, cap_path.clone(), cap_w, cap_h, bgra.clone())
+            let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, cap_path.clone(), 0u64)
         }
         .None => {}
     }

@@ -63,8 +63,6 @@ pub struct AppState {
     pub onnx: OnnxTranslateController
     pub media: MediaClipController
     pub canvas: CanvasThemeController
-    pub ink_strokes: Vec<InkStroke>
-    pub ink_undo_stack: Vec<InkStroke>
     pub flowchart_links: Vec<FlowchartNodeLink>
 }
 
@@ -96,8 +94,6 @@ pub fn app_state_new() -> AppState {
         onnx: onnx_translate_new(),
         media: media_clip_new(),
         canvas: canvas_theme_controller_new(default_theme),
-        ink_strokes: Vec.new<InkStroke>(),
-        ink_undo_stack: Vec.new<InkStroke>(),
         flowchart_links: Vec.new<FlowchartNodeLink>(),
     }
 }
@@ -360,55 +356,6 @@ pub fn app_find_matches(mut state: AppState) -> u64 {
         state.find.active_match = 0u64
     }
     total
-}
-
-/// Appends an ink stroke and clears the redo/undo snapshot as appropriate.
-pub fn app_ink_add_stroke(mut state: AppState, stroke: InkStroke) -> u64 {
-    state.ink_strokes.push(stroke.clone())
-    state.ink_strokes.len()
-}
-
-/// Erases any ink stroke containing a point within `radius` of `(x, y)`.
-/// Returns the number of erased strokes.
-pub fn app_ink_erase_near(mut state: AppState, x: f64, y: f64, radius: f64) -> u64 {
-    let r2 = radius * radius
-    let kept = Vec.new<InkStroke>()
-    let erased: u64 = 0u64
-    for i in 0u64..state.ink_strokes.len() {
-        let s = state.ink_strokes[i]
-        let hit = false
-        for j in 0u64..s.points.len() {
-            let p = s.points[j]
-            let dx = p.x - x
-            let dy = p.y - y
-            if (dx * dx + dy * dy) <= r2 {
-                hit = true
-            }
-        }
-        if hit {
-            state.ink_undo_stack.push(s.clone())
-            erased = erased + 1u64
-        } else {
-            kept.push(s.clone())
-        }
-    }
-    state.ink_strokes = kept
-    erased
-}
-
-/// Pops the most recent ink stroke (Ctrl+Z undo) onto `ink_undo_stack`.
-pub fn app_ink_undo(mut state: AppState) -> bool {
-    let n = state.ink_strokes.len()
-    if n == 0u64 {
-        return false
-    }
-    let kept = Vec.with_capacity<InkStroke>(n - 1u64)
-    for i in 0u64..(n - 1u64) {
-        kept.push(state.ink_strokes[i].clone())
-    }
-    state.ink_undo_stack.push(state.ink_strokes[n - 1u64].clone())
-    state.ink_strokes = kept
-    true
 }
 
 /// Toggles the dropdown state for a clickable flowchart node link.
