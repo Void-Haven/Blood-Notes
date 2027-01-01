@@ -1,0 +1,552 @@
+namespace blood_disk_viewer.treemap
+
+// ============================================================================
+// treemap.blood — Pure-Blood Squarified Treemap layout engine
+// Implements the Bruls-Huizing-van Wijk squarification algorithm,
+// category/extension Win32 COLORREF coding, and hit-testing.
+// ============================================================================
+
+pub struct TreemapItem {
+    pub index: u64
+    pub name: str
+    pub rel_path: str
+    pub size: u64
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+    pub is_dir: bool
+    pub ext: str
+}
+
+pub struct TreemapRect {
+    pub index: u64
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub color: u32
+    pub name: str
+    pub rel_path: str
+    pub size: u64
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+    pub is_dir: bool
+}
+
+// ---- Color Coding ----
+
+priv fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    (r & 0xFFu32) | ((g & 0xFFu32) << 8u32) | ((b & 0xFFu32) << 16u32)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn ext_matches(ext: str, target: str) -> bool {
+    let eb = std.bytes.of_str(ext)
+    let tb = std.bytes.of_str(target)
+    let start: u64 = 0u64
+    if eb.len() > 0u64 && eb[0u64] == '.' {
+        start = 1u64
+    }
+    let tstart: u64 = 0u64
+    if tb.len() > 0u64 && tb[0u64] == '.' {
+        tstart = 1u64
+    }
+    let elen = eb.len() - start
+    let tlen = tb.len() - tstart
+    if elen != tlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < elen {
+        if ascii_lower_byte(eb[start + i]) != ascii_lower_byte(tb[tstart + i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn category_color(is_dir: bool, ext: str) -> u32 {
+    if is_dir {
+        // Steel-blue / slate tint
+        return rgb(70u32, 110u32, 155u32)
+    }
+
+    // Code: cyan / teal
+    if ext_matches(ext, ".blood")
+        || ext_matches(ext, ".rs")
+        || ext_matches(ext, ".c")
+        || ext_matches(ext, ".cpp")
+        || ext_matches(ext, ".h")
+        || ext_matches(ext, ".py")
+        || ext_matches(ext, ".js")
+        || ext_matches(ext, ".ts")
+        || ext_matches(ext, ".json")
+        || ext_matches(ext, ".toml")
+        || ext_matches(ext, ".md")
+        || ext_matches(ext, ".xml")
+        || ext_matches(ext, ".yaml")
+    {
+        return rgb(38u32, 166u32, 154u32)
+    }
+
+    // Media / Images / Video / Audio: purple / magenta
+    if ext_matches(ext, ".png")
+        || ext_matches(ext, ".jpg")
+        || ext_matches(ext, ".jpeg")
+        || ext_matches(ext, ".webp")
+        || ext_matches(ext, ".mp4")
+        || ext_matches(ext, ".mkv")
+        || ext_matches(ext, ".mp3")
+        || ext_matches(ext, ".wav")
+        || ext_matches(ext, ".flac")
+    {
+        return rgb(171u32, 71u32, 188u32)
+    }
+
+    // Archives: amber / orange
+    if ext_matches(ext, ".zip")
+        || ext_matches(ext, ".7z")
+        || ext_matches(ext, ".tar")
+        || ext_matches(ext, ".gz")
+        || ext_matches(ext, ".rar")
+        || ext_matches(ext, ".zst")
+    {
+        return rgb(230u32, 145u32, 40u32)
+    }
+
+    // Executables / Binaries: crimson / red
+    if ext_matches(ext, ".exe")
+        || ext_matches(ext, ".dll")
+        || ext_matches(ext, ".pdb")
+        || ext_matches(ext, ".lib")
+        || ext_matches(ext, ".obj")
+        || ext_matches(ext, ".bin")
+        || ext_matches(ext, ".onnx")
+    {
+        return rgb(211u32, 63u32, 73u32)
+    }
+
+    // Documents: emerald / green
+    if ext_matches(ext, ".pdf")
+        || ext_matches(ext, ".docx")
+        || ext_matches(ext, ".xlsx")
+        || ext_matches(ext, ".txt")
+        || ext_matches(ext, ".csv")
+    {
+        return rgb(67u32, 160u32, 97u32)
+    }
+
+    // Other: muted slate / gray
+    rgb(112u32, 122u32, 134u32)
+}
+
+// ---- Sorting Helpers (In-place Min-Heap Sort of indices -> Descending by size) ----
+
+priv fn idx_comes_after(items: [TreemapItem], a_idx: u64, b_idx: u64) -> bool {
+    let sa = items[a_idx].size
+    let sb = items[b_idx].size
+    if sa != sb {
+        sa < sb
+    } else {
+        items[a_idx].index > items[b_idx].index
+    }
+}
+
+priv fn sift_down(items: [TreemapItem], mut order: Vec<u64>, start: u64, end: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx = root
+        if idx_comes_after(items, order[left], order[swap_idx]) {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end && idx_comes_after(items, order[right], order[swap_idx]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = order[root]
+        let val = order[swap_idx]
+        order[root] = val
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_indices_desc(items: [TreemapItem], mut order: Vec<u64>) {
+    let n = order.len()
+    if n <= 1u64 {
+        return
+    }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down(items, mut order, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = order[0u64]
+        let val = order[end]
+        order[0u64] = val
+        order[end] = tmp
+        sift_down(items, mut order, 0u64, end)
+    }
+}
+
+// ---- Squarified Treemap Algorithm (Bruls-Huizing-van Wijk) ----
+
+priv fn worst_aspect(min_area: f64, max_area: f64, sum_area: f64, side: f64) -> f64 {
+    if min_area <= 0.0 || sum_area <= 0.0 || side <= 0.0 {
+        return 1.0e30
+    }
+    let w2 = side * side
+    let s2 = sum_area * sum_area
+    let r1 = (w2 * max_area) / s2
+    let r2 = s2 / (w2 * min_area)
+    if r1 > r2 { r1 } else { r2 }
+}
+
+priv fn round_pos_i32(val: f64) -> i32 {
+    if val <= 0.5 {
+        return 1i32
+    }
+    (val + 0.5).to_i32()
+}
+
+pub fn compute_squarified_treemap(items: [TreemapItem], vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<TreemapRect> {
+    let out: Vec<TreemapRect> = []
+    if vw <= 0i32 || vh <= 0i32 || items.len() == 0u64 {
+        return out
+    }
+
+    let order: Vec<u64> = []
+    let rem_total_size: f64 = 0.0
+    let i: u64 = 0u64
+    while i < items.len() {
+        let sz = items[i].size
+        if sz > 0u64 {
+            order.push(i)
+            rem_total_size += sz.to_f64()
+        }
+        i += 1u64
+    }
+
+    let n = order.len()
+    if n == 0u64 || rem_total_size <= 0.0 {
+        return out
+    }
+
+    sort_indices_desc(items, mut order)
+
+    let rx = vx
+    let ry = vy
+    let rw = vw
+    let rh = vh
+    let idx: u64 = 0u64
+
+    while idx < n && rw > 0i32 && rh > 0i32 && rem_total_size > 0.0 {
+        let rem_area = rw.to_f64() * rh.to_f64()
+        let short_side = if rw < rh { rw.to_f64() } else { rh.to_f64() }
+        let scale = rem_area / rem_total_size
+
+        let row_start = idx
+        let row_end = idx + 1u64
+        let first_sz = items[order[row_start]].size.to_f64()
+        let row_sum = first_sz
+        let row_min = first_sz
+        let row_max = first_sz
+        let cur_worst = worst_aspect(row_min * scale, row_max * scale, row_sum * scale, short_side)
+
+        while row_end < n {
+            let c_sz = items[order[row_end]].size.to_f64()
+            let new_sum = row_sum + c_sz
+            let new_min = if c_sz < row_min { c_sz } else { row_min }
+            let new_max = if c_sz > row_max { c_sz } else { row_max }
+            let new_worst = worst_aspect(new_min * scale, new_max * scale, new_sum * scale, short_side)
+            if new_worst <= cur_worst {
+                row_sum = new_sum
+                row_min = new_min
+                row_max = new_max
+                cur_worst = new_worst
+                row_end += 1u64
+            } else {
+                break
+            }
+        }
+
+        let is_last_row = row_end == n
+
+        if rw >= rh {
+            // Vertical column strip along the left edge of the remaining viewport
+            let strip_w = if is_last_row {
+                rw
+            } else {
+                let raw_w = round_pos_i32((rw.to_f64() * row_sum) / rem_total_size)
+                if raw_w < 1i32 {
+                    1i32
+                } else if raw_w >= rw && rw > 1i32 {
+                    rw - 1i32
+                } else if raw_w > rw {
+                    rw
+                } else {
+                    raw_w
+                }
+            }
+
+            let cur_y = ry
+            let end_y = ry + rh
+            let k = row_start
+            let row_rem_size = row_sum
+            while k < row_end {
+                let rem_h = end_y - cur_y
+                if rem_h <= 0i32 {
+                    break
+                }
+                let it = items[order[k]]
+                let it_sz = it.size.to_f64()
+                let is_last_in_row = (k + 1u64) == row_end
+                let item_h = if is_last_in_row || row_rem_size <= 0.0 {
+                    rem_h
+                } else {
+                    let raw_h = round_pos_i32((rem_h.to_f64() * it_sz) / row_rem_size)
+                    if raw_h < 1i32 {
+                        1i32
+                    } else if raw_h >= rem_h && rem_h > 1i32 {
+                        rem_h - 1i32
+                    } else if raw_h > rem_h {
+                        rem_h
+                    } else {
+                        raw_h
+                    }
+                }
+
+                out.push(TreemapRect {
+                    index: it.index,
+                    x: rx,
+                    y: cur_y,
+                    w: strip_w,
+                    h: item_h,
+                    color: category_color(it.is_dir, it.ext),
+                    name: it.name.clone(),
+                    rel_path: it.rel_path.clone(),
+                    size: it.size,
+                    logical_bytes: it.logical_bytes,
+                    allocated_bytes: it.allocated_bytes,
+                    is_dir: it.is_dir,
+                })
+
+                cur_y += item_h
+                row_rem_size -= it_sz
+                k += 1u64
+            }
+
+            rx += strip_w
+            rw -= strip_w
+        } else {
+            // Horizontal row strip along the top edge of the remaining viewport
+            let strip_h = if is_last_row {
+                rh
+            } else {
+                let raw_h = round_pos_i32((rh.to_f64() * row_sum) / rem_total_size)
+                if raw_h < 1i32 {
+                    1i32
+                } else if raw_h >= rh && rh > 1i32 {
+                    rh - 1i32
+                } else if raw_h > rh {
+                    rh
+                } else {
+                    raw_h
+                }
+            }
+
+            let cur_x = rx
+            let end_x = rx + rw
+            let k = row_start
+            let row_rem_size = row_sum
+            while k < row_end {
+                let rem_w = end_x - cur_x
+                if rem_w <= 0i32 {
+                    break
+                }
+                let it = items[order[k]]
+                let it_sz = it.size.to_f64()
+                let is_last_in_row = (k + 1u64) == row_end
+                let item_w = if is_last_in_row || row_rem_size <= 0.0 {
+                    rem_w
+                } else {
+                    let raw_w = round_pos_i32((rem_w.to_f64() * it_sz) / row_rem_size)
+                    if raw_w < 1i32 {
+                        1i32
+                    } else if raw_w >= rem_w && rem_w > 1i32 {
+                        rem_w - 1i32
+                    } else if raw_w > rem_w {
+                        rem_w
+                    } else {
+                        raw_w
+                    }
+                }
+
+                out.push(TreemapRect {
+                    index: it.index,
+                    x: cur_x,
+                    y: ry,
+                    w: item_w,
+                    h: strip_h,
+                    color: category_color(it.is_dir, it.ext),
+                    name: it.name.clone(),
+                    rel_path: it.rel_path.clone(),
+                    size: it.size,
+                    logical_bytes: it.logical_bytes,
+                    allocated_bytes: it.allocated_bytes,
+                    is_dir: it.is_dir,
+                })
+
+                cur_x += item_w
+                row_rem_size -= it_sz
+                k += 1u64
+            }
+
+            ry += strip_h
+            rh -= strip_h
+        }
+
+        rem_total_size -= row_sum
+        idx = row_end
+    }
+
+    out
+}
+
+// ---- Hit-Testing ----
+
+pub fn hit_test_treemap(rects: [TreemapRect], mx: i32, my: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let r = rects[i]
+        if mx >= r.x && mx < (r.x + r.w) && my >= r.y && my < (r.y + r.h) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---- Unit Tests ----
+
+priv fn make_test_item(idx: u64, name: str, size: u64, is_dir: bool, ext: str) -> TreemapItem {
+    TreemapItem {
+        index: idx,
+        name: name.clone(),
+        rel_path: name.clone(),
+        size: size,
+        logical_bytes: size,
+        allocated_bytes: size,
+        is_dir: is_dir,
+        ext: ext.clone(),
+    }
+}
+
+test "treemap empty and zero viewport" {
+    let empty: Vec<TreemapItem> = []
+    assert compute_squarified_treemap(empty.view_of(), 0i32, 0i32, 800i32, 600i32).len() == 0u64
+
+    let items: Vec<TreemapItem> = [
+        make_test_item(0u64, "zero.txt", 0u64, false, ".txt"),
+    ]
+    assert compute_squarified_treemap(items.view_of(), 0i32, 0i32, 800i32, 600i32).len() == 0u64
+
+    let pos: Vec<TreemapItem> = [
+        make_test_item(0u64, "a.blood", 100u64, false, ".blood"),
+    ]
+    assert compute_squarified_treemap(pos.view_of(), 0i32, 0i32, 0i32, 600i32).len() == 0u64
+    assert compute_squarified_treemap(pos.view_of(), 0i32, 0i32, 800i32, -10i32).len() == 0u64
+}
+
+test "treemap bounds non-overlap and sorting" {
+    let items: Vec<TreemapItem> = [
+        make_test_item(0u64, "small.txt", 10u64, false, ".txt"),
+        make_test_item(1u64, "big.exe", 600u64, false, ".exe"),
+        make_test_item(2u64, "zero.bin", 0u64, false, ".bin"),
+        make_test_item(3u64, "med.blood", 300u64, false, ".blood"),
+        make_test_item(4u64, "dir", 200u64, true, ""),
+        make_test_item(5u64, "img.png", 150u64, false, ".png"),
+        make_test_item(6u64, "arch.zip", 80u64, false, ".zip"),
+    ]
+
+    let vx = 10i32
+    let vy = 20i32
+    let vw = 600i32
+    let vh = 400i32
+    let rects = compute_squarified_treemap(items.view_of(), vx, vy, vw, vh)
+
+    // 6 positive-size items
+    assert rects.len() == 6u64
+    // First item should be the largest (index 1, size 600)
+    assert rects[0u64].index == 1u64
+
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let a = rects[i]
+        assert a.w >= 1i32
+        assert a.h >= 1i32
+        assert a.x >= vx
+        assert a.y >= vy
+        assert (a.x + a.w) <= (vx + vw)
+        assert (a.y + a.h) <= (vy + vh)
+
+        // Check non-overlap against all subsequent rects
+        let j = i + 1u64
+        while j < rects.len() {
+            let b = rects[j]
+            let separated = (a.x + a.w <= b.x)
+                || (b.x + b.w <= a.x)
+                || (a.y + a.h <= b.y)
+                || (b.y + b.h <= a.y)
+            assert separated
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "treemap category_color and hit_test" {
+    let c_dir = category_color(true, ".exe")
+    let c_code = category_color(false, ".BLOOD")
+    let c_media = category_color(false, ".png")
+    let c_arch = category_color(false, ".zip")
+    let c_bin = category_color(false, ".dll")
+    let c_doc = category_color(false, ".pdf")
+    let c_other = category_color(false, ".unknown")
+
+    assert c_dir != c_code
+    assert c_code != c_media
+    assert c_media != c_arch
+    assert c_arch != c_bin
+    assert c_bin != c_doc
+    assert c_doc != c_other
+
+    let items: Vec<TreemapItem> = [
+        make_test_item(0u64, "a.blood", 500u64, false, ".blood"),
+        make_test_item(1u64, "b.png", 500u64, false, ".png"),
+    ]
+    let rects = compute_squarified_treemap(items.view_of(), 0i32, 0i32, 200i32, 100i32)
+    assert rects.len() == 2u64
+
+    let h0 = hit_test_treemap(rects.view_of(), 10i32, 10i32)
+    assert h0.is_some()
+    let h_out = hit_test_treemap(rects.view_of(), 250i32, 10i32)
+    assert h_out.is_none()
+}

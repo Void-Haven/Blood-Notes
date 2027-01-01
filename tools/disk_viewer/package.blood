@@ -1,0 +1,22 @@
+Package {
+    name: "blood_disk_viewer",
+    version: "0.1.0",
+    entry: "blood_disk_viewer.main.main",
+    deps: [],
+    ffi: Ffi {
+        symbols: ["*", "@indirect"],
+        windows: Link {
+            libs: [
+                "kernel32",
+                "user32",
+                "gdi32",
+                "shell32",
+                "advapi32",
+                "dwmapi",
+                "ole32",
+                "uuid",
+                "psapi",
+            ],
+        },
+    },
+}
