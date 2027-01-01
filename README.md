@@ -5,8 +5,8 @@
 <p><em>Native Windows 11 infinite-canvas notes, live in-place media, offline dictation, OCR translate, and freehand ink — written in 100% pure Blood.</em></p>
 
 <p>
-  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v27.01.0" src="https://img.shields.io/badge/release-v27.01.0-2ea44f?style=flat-square" /></a>
-  <a href="https://github.com/Void-Haven/Blood-Notes"><img alt="100% Pure Blood 0.0.26" src="https://img.shields.io/badge/100%25_pure_Blood-0.0.26-8B0000?style=flat-square" /></a>
+  <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Release v27.01.1" src="https://img.shields.io/badge/release-v27.01.1-2ea44f?style=flat-square" /></a>
+  <a href="https://github.com/Void-Haven/Blood-Notes"><img alt="100% Pure Blood 0.0.30" src="https://img.shields.io/badge/100%25_pure_Blood-0.0.30-8B0000?style=flat-square" /></a>
   <a href="https://github.com/Void-Haven/Blood-Notes/releases/latest"><img alt="Windows 11 x64" src="https://img.shields.io/badge/Windows_11-x64-0078D4?style=flat-square" /></a>
   <a href="#benchmarks"><img alt="Idle RAM ~3.55 MB" src="https://img.shields.io/badge/idle_RAM-~3.55_MB-1f6feb?style=flat-square" /></a>
   <a href="#benchmarks"><img alt="Binary 1.28 MB" src="https://img.shields.io/badge/binary-1.28_MB-1f6feb?style=flat-square" /></a>
@@ -26,7 +26,7 @@
 </div>
 
 > [!NOTE]
-> **Zero Electron. Zero runtime dependencies.** Blood Notes ships as a single native Win64 `.exe` built from 100% pure Blood `0.0.26`, with live in-place YouTube canvas embeds powered by pure-Blood Edge WebView2 COM (0 MB WebView2 RAM at rest).
+> **Zero Electron. Zero runtime dependencies.** Blood Notes ships as a single native Win64 `.exe` built from 100% pure Blood `0.0.30`, with live in-place YouTube canvas embeds powered by pure-Blood Edge WebView2 COM (0 MB WebView2 RAM at rest), native AWS-LC `tls.Tls` & `crypto.Crypto` capability security, explicit minimal per-package capabilities, and exact FFI symbol allowlists.
 
 ---
 
@@ -67,7 +67,7 @@ blood build --release
 | **Screenshot Capture UI Path** | **`< 1 ms`** (`~0.45–0.59 ms` via `RtlCopyMemory` + async background PNG save) | `15–100+ ms` |
 | **Single-EXE Size** | **`1.28 MB`** (`blood-notes.exe`, native Win64 x64, delay-loaded DirectX/MF) | `120–300+ MB` |
 | **Idle AI / GPU Footprint** | **`0 MB`** (ephemeral `blood-notes-onnx-worker.exe` exits back to OS after OCR/TTS) | `100–600+ MB` resident |
-| **Source Composition** | **`100%` Pure Blood `0.0.26`** (`293` `.blood` files, `0` C/C++/Python/JS/Rust files) | Mixed JS/TS/C++/Rust |
+| **Source Composition** | **`100%` Pure Blood `0.0.30`** (`293` `.blood` files, `0` C/C++/Python/JS/Rust files) | Mixed JS/TS/C++/Rust |
 
 See [docs/benchmarks/m6_final.md](docs/benchmarks/m6_final.md) for full methodology, 5-minute soak test results, and E2E receipts.
 
@@ -161,7 +161,8 @@ To enable local PP-OCRv6 and Kokoro TTS (`"translate this"`), place `onnxruntime
 - **Zero telemetry or analytics:** No background beacons, crash uploads, or tracking.
 - **100% local files:** Your `.vitae` archives, media clips, and ink strokes stay on disk.
 - **Hardware mic kill-switch:** Press `Ctrl+Shift+M` at any time to cut microphone capture immediately.
-- **Hardened primitives:** Windows CNG (`bcrypt.dll`) for SHA-256 hashing and `std.SecureMap` for untrusted payloads.
+- **Hardened primitives:** Native AWS-LC `tls.Tls` & `crypto.Crypto` capability security (plus Windows CNG `bcrypt.dll` for SHA-256 hashing) and `std.SecureMap` for untrusted payloads.
+- **Explicit minimal capabilities & exact FFI allowlists:** Every `package.blood` declares explicit minimal `caps` and `test_caps` with zero wildcard `"*"` entries in `ffi.symbols`.
 - **No unsigned plugin unloading:** Ships as a self-contained single-EXE with no dynamic Blood plugin DLL loading.
 
 ---
