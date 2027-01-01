@@ -1,0 +1,579 @@
+/// Pure-Blood 0.0.26 COM/Win32/D3D11/DXGI/Direct2D/DirectWrite/IMM32/PSAPI FFI layer.
+///
+/// Strictly separates:
+///   - `GfxComVtbl`: `@indirect` COM vtable dispatch ONLY.
+///   - `GfxWinApi` : direct Win32 / D3D11 / D2D1 / DWrite / IMM32 / PSAPI imports ONLY.
+///
+/// All IIDs and vtable slot indices verified against Windows SDK 10.0.26100.0.
+namespace g4_d2d_text
+
+// ---- Core COM GUID ----
+
+@repr(C) @derive(Copy)
+pub struct GfxGuid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+pub fn gfx_guid(
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8
+) -> GfxGuid {
+    GfxGuid {
+        data1: d1,
+        data2: d2,
+        data3: d3,
+        data4: [b0, b1, b2, b3, b4, b5, b6, b7],
+    }
+}
+
+// Verified Windows SDK 10.0.26100.0 IIDs
+pub fn iid_idxgi_device() -> GfxGuid {
+    // {54ec77fa-1377-44e6-8c32-88fd5f44c84c}
+    gfx_guid(0x54ec77fau32, 0x1377u16, 0x44e6u16, 0x8cu8, 0x32u8, 0x88u8, 0xfdu8, 0x5fu8, 0x44u8, 0xc8u8, 0x4cu8)
+}
+
+pub fn iid_idxgi_device3() -> GfxGuid {
+    // {6007896c-3244-4afd-bf18-a6d3beda5023}
+    gfx_guid(0x6007896cu32, 0x3244u16, 0x4afdu16, 0xbfu8, 0x18u8, 0xa6u8, 0xd3u8, 0xbeu8, 0xdau8, 0x50u8, 0x23u8)
+}
+
+pub fn iid_idxgi_factory2() -> GfxGuid {
+    // {50c83a1c-e072-4c48-87b0-3630fa36a6d0}
+    gfx_guid(0x50c83a1cu32, 0xe072u16, 0x4c48u16, 0x87u8, 0xb0u8, 0x36u8, 0x30u8, 0xfau8, 0x36u8, 0xa6u8, 0xd0u8)
+}
+
+pub fn iid_idxgi_adapter3() -> GfxGuid {
+    // {645967a4-1392-4310-a798-8053ce3e93fd}
+    gfx_guid(0x645967a4u32, 0x1392u16, 0x4310u16, 0xa7u8, 0x98u8, 0x80u8, 0x53u8, 0xceu8, 0x3eu8, 0x93u8, 0xfdu8)
+}
+
+pub fn iid_idxgi_surface() -> GfxGuid {
+    // {cafcb56c-6ac3-4889-bf47-9e23bbd260ec}
+    gfx_guid(0xcafcb56cu32, 0x6ac3u16, 0x4889u16, 0xbfu8, 0x47u8, 0x9eu8, 0x23u8, 0xbbu8, 0xd2u8, 0x60u8, 0xecu8)
+}
+
+pub fn iid_id2d1_factory1() -> GfxGuid {
+    // {bb12d362-daee-4b9a-aa1d-14ba401cfa1f}
+    gfx_guid(0xbb12d362u32, 0xdaeeu16, 0x4b9au16, 0xaau8, 0x1du8, 0x14u8, 0xbau8, 0x40u8, 0x1cu8, 0xfau8, 0x1fu8)
+}
+
+pub fn iid_idwrite_factory() -> GfxGuid {
+    // {b859ee5a-d838-4b5b-a2e8-1adc7d93db48}
+    gfx_guid(0xb859ee5au32, 0xd838u16, 0x4b5bu16, 0xa2u8, 0xe8u8, 0x1au8, 0xdcu8, 0x7du8, 0x93u8, 0xdbu8, 0x48u8)
+}
+
+// ---- Verified COM Vtable Slot Constants (Windows SDK 10.0.26100.0) ----
+
+pub const VTBL_IUNKNOWN_QUERY_INTERFACE: u64 = 0u64
+pub const VTBL_IUNKNOWN_RELEASE: u64         = 2u64
+
+// IDXGIDevice / IDXGIDevice3
+pub const VTBL_IDXGIDEVICE_GET_PARENT: u64   = 6u64
+pub const VTBL_IDXGIDEVICE_GET_ADAPTER: u64  = 7u64
+pub const VTBL_IDXGIDEVICE3_TRIM: u64        = 17u64
+
+// IDXGIAdapter3
+pub const VTBL_IDXGIADAPTER_GET_PARENT: u64       = 6u64
+pub const VTBL_IDXGIADAPTER3_QUERY_VMEM_INFO: u64 = 14u64
+
+// IDXGIFactory2
+pub const VTBL_IDXGIFACTORY2_CREATE_SC_HWND: u64 = 15u64
+
+// IDXGISwapChain1
+pub const VTBL_IDXGISWAPCHAIN_GET_BUFFER: u64    = 9u64
+pub const VTBL_IDXGISWAPCHAIN_RESIZE_BUFFERS: u64 = 13u64
+pub const VTBL_IDXGISWAPCHAIN1_PRESENT1: u64     = 22u64
+
+// ID2D1Factory1 (IUnknown:3 + ID2D1Factory:14 = 17)
+pub const VTBL_ID2D1FACTORY1_CREATE_DEVICE: u64  = 17u64
+
+// ID2D1Device (IUnknown:3 + ID2D1Resource:1 = 4)
+pub const VTBL_ID2D1DEVICE_CREATE_CTX: u64       = 4u64
+pub const VTBL_ID2D1DEVICE_SET_MAX_TEX_MEM: u64  = 6u64
+pub const VTBL_ID2D1DEVICE_CLEAR_RESOURCES: u64  = 8u64
+
+// ID2D1RenderTarget (IUnknown:3 + ID2D1Resource:1 = 4)
+pub const VTBL_ID2D1RT_CREATE_SOLID_BRUSH: u64   = 8u64
+pub const VTBL_ID2D1RT_FILL_RECT: u64            = 17u64
+pub const VTBL_ID2D1RT_DRAW_ROUNDED_RECT: u64    = 18u64
+pub const VTBL_ID2D1RT_FILL_ROUNDED_RECT: u64    = 19u64
+pub const VTBL_ID2D1RT_DRAW_TEXT_LAYOUT: u64     = 28u64
+pub const VTBL_ID2D1RT_CLEAR: u64                = 47u64
+pub const VTBL_ID2D1RT_BEGIN_DRAW: u64           = 48u64
+pub const VTBL_ID2D1RT_END_DRAW: u64             = 49u64
+pub const VTBL_ID2D1RT_SET_DPI: u64              = 51u64
+
+// ID2D1DeviceContext (ID2D1RenderTarget base 4 + 53 = 57)
+pub const VTBL_ID2D1CTX_CREATE_BMP_DXGI: u64     = 62u64
+pub const VTBL_ID2D1CTX_SET_TARGET: u64          = 74u64
+
+// IDWriteFactory (IUnknown:3)
+pub const VTBL_IDWRITE_CREATE_TEXT_FORMAT: u64   = 15u64
+pub const VTBL_IDWRITE_CREATE_TEXT_LAYOUT: u64   = 18u64
+
+// IDWriteTextFormat (IUnknown:3)
+pub const VTBL_IDWRITE_FMT_SET_WORD_WRAP: u64    = 5u64
+
+// IDWriteTextLayout (IUnknown:3 + IDWriteTextFormat:25 = 28)
+pub const VTBL_IDWRITE_LAYOUT_HIT_TEST_POS: u64  = 65u64
+
+// ---- Win32 / D3D11 / DXGI / D2D1 / IMM32 Constants ----
+
+pub const D3D_DRIVER_TYPE_HARDWARE: u32          = 1u32
+pub const D3D_DRIVER_TYPE_WARP: u32              = 5u32
+pub const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32  = 0x20u32
+pub const D3D11_SDK_VERSION: u32                 = 7u32
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32        = 87u32
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32   = 0x20u32
+pub const DXGI_SCALING_STRETCH: u32              = 0u32
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32     = 4u32
+pub const DXGI_ALPHA_MODE_UNSPECIFIED: u32       = 0u32
+pub const DXGI_ALPHA_MODE_PREMULTIPLIED: u32     = 1u32
+pub const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32   = 0u32
+
+pub const D2D1_FACTORY_TYPE_SINGLE_THREADED: u32 = 0u32
+pub const D2D1_DEVICE_CONTEXT_OPTIONS_NONE: u32  = 0u32
+pub const D2D1_BITMAP_OPTIONS_TARGET_NO_DRAW: u32 = 3u32
+pub const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32       = 2u32
+
+pub const DWRITE_FACTORY_TYPE_SHARED: u32        = 0u32
+pub const DWRITE_FONT_WEIGHT_NORMAL: u32         = 400u32
+pub const DWRITE_FONT_STYLE_NORMAL: u32          = 0u32
+pub const DWRITE_FONT_STRETCH_NORMAL: u32        = 5u32
+pub const DWRITE_WORD_WRAPPING_NO_WRAP: u32      = 1u32
+
+pub const CFS_POINT: u32                         = 0x0002u32
+pub const HEAP_ZERO_MEMORY: u32                  = 0x00000008u32
+pub const SIZE_MINIMIZED: u64                    = 1u64
+
+// Win32 Window Messages
+pub const WM_DESTROY: u32                        = 0x0002u32
+pub const WM_SIZE: u32                           = 0x0005u32
+pub const WM_PAINT: u32                          = 0x000Fu32
+pub const WM_CLOSE: u32                          = 0x0010u32
+pub const WM_ERASEBKGND: u32                     = 0x0014u32
+pub const WM_CHAR: u32                           = 0x0102u32
+pub const WM_IME_STARTCOMPOSITION: u32           = 0x010Du32
+pub const WM_IME_ENDCOMPOSITION: u32             = 0x010Eu32
+pub const WM_IME_COMPOSITION: u32                = 0x010Fu32
+pub const WM_MOUSEWHEEL: u32                     = 0x020Au32
+
+pub const WS_OVERLAPPEDWINDOW: u32               = 0x00CF0000u32
+pub const WS_VISIBLE: u32                        = 0x10000000u32
+pub const CS_HREDRAW: u32                        = 0x0002u32
+pub const CS_VREDRAW: u32                        = 0x0001u32
+pub const SW_SHOW: i32                           = 5i32
+pub const PM_REMOVE: u32                         = 1u32
+
+// ---- Structs ----
+
+@repr(C) @derive(Copy)
+pub struct WinPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WinMsg {
+    pub hwnd: u64
+    pub message: u32
+    pub pad0: u32
+    pub wparam: u64
+    pub lparam: i64
+    pub time: u32
+    pub pt: WinPoint
+    pub pad1: u32
+}
+
+// ---- Strictly separated @indirect COM Vtable Service ----
+
+pub extern service GfxComVtbl {
+    // IUnknown
+    @indirect fn iunknown_qi(fp: u64, obj: u64, iid: GfxGuid, mut out_ppv: u64) -> i32
+    @indirect fn iunknown_release(fp: u64, obj: u64) -> u32
+
+    // IDXGIDevice / IDXGIDevice3
+    @indirect fn dxgi_dev_get_adapter(fp: u64, obj: u64, mut out_adapter: u64) -> i32
+    @indirect fn dxgi_dev3_trim(fp: u64, obj: u64)
+
+    // IDXGIAdapter3
+    @indirect fn dxgi_adapter_get_parent(fp: u64, obj: u64, iid: GfxGuid, mut out_parent: u64) -> i32
+    @indirect fn dxgi_adapter3_query_vmem(fp: u64, obj: u64, node_idx: u32, seg_group: u32, info_ptr: u64) -> i32
+
+    // IDXGIFactory2
+    @indirect fn dxgi_factory2_create_sc_hwnd(
+        fp: u64,
+        obj: u64,
+        device: u64,
+        hwnd: u64,
+        desc_ptr: u64,
+        fs_desc_ptr: u64,
+        restrict_out: u64,
+        mut out_sc: u64
+    ) -> i32
+
+    // IDXGISwapChain1
+    @indirect fn dxgi_sc_get_buffer(fp: u64, obj: u64, buf_idx: u32, iid: GfxGuid, mut out_surf: u64) -> i32
+    @indirect fn dxgi_sc_resize_buffers(fp: u64, obj: u64, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> i32
+    @indirect fn dxgi_sc1_present1(fp: u64, obj: u64, sync_interval: u32, flags: u32, params_ptr: u64) -> i32
+
+    // ID2D1Factory1 & ID2D1Device
+    @indirect fn d2d1_factory1_create_device(fp: u64, obj: u64, dxgi_dev: u64, mut out_d2d_dev: u64) -> i32
+    @indirect fn d2d1_device_create_ctx(fp: u64, obj: u64, opts: u32, mut out_ctx: u64) -> i32
+    @indirect fn d2d1_device_set_max_tex_mem(fp: u64, obj: u64, max_bytes: u64)
+    @indirect fn d2d1_device_clear_resources(fp: u64, obj: u64, msec_since_use: u32)
+
+    // ID2D1RenderTarget / ID2D1DeviceContext
+    @indirect fn d2d1_rt_create_solid_brush(fp: u64, obj: u64, color_ptr: u64, props_ptr: u64, mut out_brush: u64) -> i32
+    @indirect fn d2d1_rt_fill_rect(fp: u64, obj: u64, rect_ptr: u64, brush: u64)
+    @indirect fn d2d1_rt_draw_rounded_rect(fp: u64, obj: u64, rrect_ptr: u64, brush: u64, stroke_w: f32, stroke_style: u64)
+    @indirect fn d2d1_rt_fill_rounded_rect(fp: u64, obj: u64, rrect_ptr: u64, brush: u64)
+    @indirect fn d2d1_rt_draw_text_layout(fp: u64, obj: u64, origin_xy: u64, layout: u64, brush: u64, opts: u32)
+    @indirect fn d2d1_rt_clear(fp: u64, obj: u64, color_ptr: u64)
+    @indirect fn d2d1_rt_begin_draw(fp: u64, obj: u64)
+    @indirect fn d2d1_rt_end_draw(fp: u64, obj: u64, tag1_ptr: u64, tag2_ptr: u64) -> i32
+    @indirect fn d2d1_rt_set_dpi(fp: u64, obj: u64, dpi_x: f32, dpi_y: f32)
+    @indirect fn d2d1_ctx_create_bmp_dxgi(fp: u64, obj: u64, surface: u64, props_ptr: u64, mut out_bmp: u64) -> i32
+    @indirect fn d2d1_ctx_set_target(fp: u64, obj: u64, image: u64)
+
+    // IDWriteFactory / IDWriteTextFormat / IDWriteTextLayout
+    @indirect fn dwrite_create_text_format(
+        fp: u64,
+        obj: u64,
+        @ptr family: [u16],
+        font_collection: u64,
+        weight: u32,
+        style: u32,
+        stretch: u32,
+        size: f32,
+        @ptr locale: [u16],
+        mut out_fmt: u64
+    ) -> i32
+    @indirect fn dwrite_create_text_layout(
+        fp: u64,
+        obj: u64,
+        @ptr text: [u16],
+        text_len: u32,
+        fmt: u64,
+        max_w: f32,
+        max_h: f32,
+        mut out_layout: u64
+    ) -> i32
+    @indirect fn dwrite_fmt_set_word_wrap(fp: u64, obj: u64, wrapping: u32) -> i32
+    @indirect fn dwrite_layout_hit_test_pos(
+        fp: u64,
+        obj: u64,
+        text_pos: u32,
+        is_trailing: i32,
+        mut out_x: f32,
+        mut out_y: f32,
+        metrics_ptr: u64
+    ) -> i32
+}
+
+// ---- Strictly separated direct Win32 / D3D11 / D2D1 / DWrite / IMM32 / PSAPI Service ----
+
+pub extern service GfxWinApi {
+    // Kernel32
+    fn GetModuleHandleA(name: u64) -> u64 = "GetModuleHandleA"
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    fn HeapAlloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    fn QueryPerformanceFrequency(mut freq: i64) -> i32 = "QueryPerformanceFrequency"
+    fn QueryPerformanceCounter(mut count: i64) -> i32 = "QueryPerformanceCounter"
+    fn Sleep(ms: u32) = "Sleep"
+
+    // User32
+    fn RegisterClassExA(wc_ptr: u64) -> u16 = "RegisterClassExA"
+    fn CreateWindowExA(
+        ex_style: u32,
+        @ptr cls: [u8],
+        @ptr title: [u8],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        inst: u64,
+        param: u64
+    ) -> u64 = "CreateWindowExA"
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn ShowWindow(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn UpdateWindow(hwnd: u64) -> i32 = "UpdateWindow"
+    fn DefWindowProcA(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcA"
+    fn PeekMessageA(mut msg: WinMsg, hwnd: u64, min_f: u32, max_f: u32, rm: u32) -> i32 = "PeekMessageA"
+    fn TranslateMessage(msg: WinMsg) -> i32 = "TranslateMessage"
+    fn DispatchMessageA(msg: WinMsg) -> i64 = "DispatchMessageA"
+    fn PostQuitMessage(code: i32) = "PostQuitMessage"
+    fn GetClientRect(hwnd: u64, mut rc: WinRect) -> i32 = "GetClientRect"
+    fn ValidateRect(hwnd: u64, rc: u64) -> i32 = "ValidateRect"
+    fn SetWindowLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 = "SetWindowLongPtrA"
+    fn GetWindowLongPtrA(hwnd: u64, idx: i32) -> u64 = "GetWindowLongPtrA"
+
+    // D3D11 / D2D1 / DWrite
+    fn D3D11CreateDevice(
+        adapter: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_levels: u64,
+        num_levels: u32,
+        sdk_ver: u32,
+        mut out_dev: u64,
+        mut out_fl: u32,
+        mut out_ctx: u64
+    ) -> i32 = "D3D11CreateDevice"
+    fn D2D1CreateFactory(
+        factory_type: u32,
+        iid: GfxGuid,
+        opts_ptr: u64,
+        mut out_factory: u64
+    ) -> i32 = "D2D1CreateFactory"
+    fn DWriteCreateFactory(
+        factory_type: u32,
+        iid: GfxGuid,
+        mut out_factory: u64
+    ) -> i32 = "DWriteCreateFactory"
+
+    // IMM32 (CJK IME composition caret tracking)
+    fn ImmGetContext(hwnd: u64) -> u64 = "ImmGetContext"
+    fn ImmReleaseContext(hwnd: u64, himc: u64) -> i32 = "ImmReleaseContext"
+    fn ImmSetCompositionWindow(himc: u64, form_ptr: u64) -> i32 = "ImmSetCompositionWindow"
+
+    // PSAPI
+    fn K32GetProcessMemoryInfo(proc: u64, ppsmem: u64, cb: u32) -> i32 = "K32GetProcessMemoryInfo"
+}
+
+// ---- Memory & COM Helpers ----
+
+pub fn gfx_alloc_zero(bytes: u64) -> u64 needs { GfxWinApi, std.Unsafe } {
+    let heap = GfxWinApi.GetProcessHeap()
+    if heap == 0u64 {
+        return 0u64
+    }
+    GfxWinApi.HeapAlloc(heap, HEAP_ZERO_MEMORY, bytes)
+}
+
+pub fn gfx_free(ptr: u64) needs { GfxWinApi, std.Unsafe } {
+    if ptr == 0u64 {
+        return
+    }
+    let heap = GfxWinApi.GetProcessHeap()
+    if heap != 0u64 {
+        let _ = GfxWinApi.HeapFree(heap, 0u32, ptr)
+    }
+}
+
+pub fn wr_u32(base: u64, off: u64, val: u32) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(base + off)
+    std.ffi.MutPtr.write<u32>(p, val)
+}
+
+pub fn wr_i32(base: u64, off: u64, val: i32) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<i32> = std.ffi.MutPtr.from_raw(base + off)
+    std.ffi.MutPtr.write<i32>(p, val)
+}
+
+pub fn wr_u64(base: u64, off: u64, val: u64) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(base + off)
+    std.ffi.MutPtr.write<u64>(p, val)
+}
+
+pub fn wr_f32(base: u64, off: u64, val: f32) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + off)
+    std.ffi.MutPtr.write<f32>(p, val)
+}
+
+pub fn rd_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(base + off)
+    std.ffi.Ptr.read<u64>(p)
+}
+
+pub fn vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let vtbl = rd_u64(obj, 0u64)
+    if vtbl == 0u64 {
+        return 0u64
+    }
+    rd_u64(vtbl, slot * 8u64)
+}
+
+pub fn com_qi(obj: u64, iid: GfxGuid) -> u64 needs { GfxComVtbl, std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let fp = vtbl_slot(obj, VTBL_IUNKNOWN_QUERY_INTERFACE)
+    if fp == 0u64 {
+        return 0u64
+    }
+    let out: u64 = 0u64
+    let hr = GfxComVtbl.iunknown_qi(fp, obj, iid, mut out)
+    if hr < 0i32 { 0u64 } else { out }
+}
+
+pub fn com_release(obj: u64) needs { GfxComVtbl, std.Unsafe } {
+    if obj == 0u64 {
+        return
+    }
+    let fp = vtbl_slot(obj, VTBL_IUNKNOWN_RELEASE)
+    if fp != 0u64 {
+        let _ = GfxComVtbl.iunknown_release(fp, obj)
+    }
+}
+
+/// Pack a D2D1_POINT_2F `{ x, y }` into a Win64 register-passed `u64`.
+pub fn pack_point2f(scratch_ptr: u64, x: f32, y: f32) -> u64 needs { std.Unsafe } {
+    wr_f32(scratch_ptr, 0u64, x)
+    wr_f32(scratch_ptr, 4u64, y)
+    rd_u64(scratch_ptr, 0u64)
+}
+
+/// Write a `D2D1_COLOR_F` into `ptr` (16 bytes).
+pub fn write_color_f(ptr: u64, r: f32, g: f32, b: f32, a: f32) needs { std.Unsafe } {
+    wr_f32(ptr, 0u64, r)
+    wr_f32(ptr, 4u64, g)
+    wr_f32(ptr, 8u64, b)
+    wr_f32(ptr, 12u64, a)
+}
+
+/// Write a `D2D1_RECT_F` into `ptr` (16 bytes).
+pub fn write_rect_f(ptr: u64, l: f32, t: f32, r: f32, b: f32) needs { std.Unsafe } {
+    wr_f32(ptr, 0u64, l)
+    wr_f32(ptr, 4u64, t)
+    wr_f32(ptr, 8u64, r)
+    wr_f32(ptr, 12u64, b)
+}
+
+/// Write a `D2D1_ROUNDED_RECT` into `ptr` (24 bytes).
+pub fn write_rounded_rect(ptr: u64, l: f32, t: f32, r: f32, b: f32, rx: f32, ry: f32) needs { std.Unsafe } {
+    write_rect_f(ptr, l, t, r, b)
+    wr_f32(ptr, 16u64, rx)
+    wr_f32(ptr, 20u64, ry)
+}
+
+/// Write a `COMPOSITIONFORM` struct (28 bytes) for `ImmSetCompositionWindow`.
+pub fn write_composition_form(ptr: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe } {
+    wr_u32(ptr, 0u64, CFS_POINT)
+    wr_i32(ptr, 4u64, x)
+    wr_i32(ptr, 8u64, y)
+    wr_i32(ptr, 12u64, 0i32)
+    wr_i32(ptr, 16u64, 0i32)
+    wr_i32(ptr, 20u64, w)
+    wr_i32(ptr, 24u64, h)
+}
+
+/// Query current process `PrivateUsage` in bytes via `K32GetProcessMemoryInfo`.
+pub fn query_private_usage_bytes(scratch_ptr: u64) -> u64 needs { GfxWinApi, std.Unsafe } {
+    wr_u32(scratch_ptr, 0u64, 80u32)
+    wr_u64(scratch_ptr, 72u64, 0u64)
+    let proc = GfxWinApi.GetCurrentProcess()
+    let ok = GfxWinApi.K32GetProcessMemoryInfo(proc, scratch_ptr, 80u32)
+    if ok == 0i32 {
+        return 0u64
+    }
+    rd_u64(scratch_ptr, 72u64)
+}
+
+/// Query dedicated local GPU memory usage in bytes via `IDXGIAdapter3::QueryVideoMemoryInfo`.
+pub fn query_dedicated_vram_bytes(adapter3: u64, scratch_ptr: u64) -> u64 needs { GfxComVtbl, std.Unsafe } {
+    if adapter3 == 0u64 {
+        return 0u64
+    }
+    wr_u64(scratch_ptr, 0u64, 0u64)
+    wr_u64(scratch_ptr, 8u64, 0u64)
+    wr_u64(scratch_ptr, 16u64, 0u64)
+    wr_u64(scratch_ptr, 24u64, 0u64)
+    let fp = vtbl_slot(adapter3, VTBL_IDXGIADAPTER3_QUERY_VMEM_INFO)
+    if fp == 0u64 {
+        return 0u64
+    }
+    let hr = GfxComVtbl.dxgi_adapter3_query_vmem(fp, adapter3, 0u32, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, scratch_ptr)
+    if hr < 0i32 {
+        return 0u64
+    }
+    rd_u64(scratch_ptr, 8u64)
+}
+
+/// Update the CJK IME composition window caret position.
+/// Returns `true` if `ImmSetCompositionWindow` succeeded (or `false` if no active HIMC).
+pub fn update_ime_caret(hwnd: u64, x: i32, y: i32, w: i32, h: i32, form_ptr: u64) -> bool needs { GfxWinApi, std.Unsafe } {
+    if hwnd == 0u64 || form_ptr == 0u64 {
+        return false
+    }
+    write_composition_form(form_ptr, x, y, w, h)
+    let himc = GfxWinApi.ImmGetContext(hwnd)
+    if himc == 0u64 {
+        return false
+    }
+    let ok = GfxWinApi.ImmSetCompositionWindow(himc, form_ptr)
+    let _ = GfxWinApi.ImmReleaseContext(hwnd, himc)
+    ok != 0i32
+}
+
+/// Convert UTF-8 string literal to NUL-terminated `Vec<u8>`.
+pub fn to_cstr(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len() + 1u64)
+    for i in 0..raw.len() {
+        if raw[i] != 0u8 {
+            out.push(raw[i])
+        }
+    }
+    out.push(0u8)
+    out
+}
+
+/// Convert ASCII/UTF-8 literal to NUL-terminated `Vec<u16>`.
+pub fn to_wstr(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 2u64)
+    let raw = std.bytes.of_str(s)
+    let _ = utf8_bytes_to_utf16_into(raw.view_of(), mut out)
+    out
+}
+
+/// Format bytes as `"XX.XX MB"` using integer arithmetic.
+pub fn format_mb(bytes: u64) -> str {
+    let whole = bytes / 1048576u64
+    let frac = ((bytes % 1048576u64) * 100u64) / 1048576u64
+    let f_str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${f_str} MB"
+}
+
+/// Format microseconds as `"X.XXX ms"` using integer arithmetic.
+pub fn format_us_as_ms(us: u64) -> str {
+    let ms = us / 1000u64
+    let rem = us % 1000u64
+    let r_str = if rem < 10u64 {
+        "00${rem}"
+    } else if rem < 100u64 {
+        "0${rem}"
+    } else {
+        "${rem}"
+    }
+    "${ms}.${r_str} ms"
+}
