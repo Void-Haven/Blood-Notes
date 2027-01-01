@@ -522,7 +522,7 @@ priv fn push_u64_le_ui(mut out: Vec<u8>, v: u64) {
     push_u32_le_ui(mut out, ((v >> 32) & 0xFFFFFFFFu64).to_u32())
 }
 
-pub fn register_and_create_main_window(is_dark: bool) -> u64 needs { BnWin32Ui, BnWndProcSym } {
+pub fn register_and_create_main_window(is_dark: bool, hicon_big: u64, hicon_sm: u64) -> u64 needs { BnWin32Ui, BnWndProcSym, BnIconWin32 } {
     let h_inst = BnWin32Ui.GetModuleHandleW(0u64)
     let cls_w = blood_win_storage.utf8_to_utf16_z(BN_APP_CLASS)
     let title_w = blood_win_storage.utf8_to_utf16_z(BN_APP_TITLE)
@@ -539,12 +539,12 @@ pub fn register_and_create_main_window(is_dark: bool) -> u64 needs { BnWin32Ui, 
     push_u32_le_ui(mut wc, 0u32)          // cbClsExtra
     push_u32_le_ui(mut wc, 0u32)          // cbWndExtra
     push_u64_le_ui(mut wc, h_inst)        // hInstance
-    push_u64_le_ui(mut wc, 0u64)          // hIcon
+    push_u64_le_ui(mut wc, hicon_big)     // hIcon (32x32 Bloody Drippy Notepad)
     push_u64_le_ui(mut wc, h_cursor)      // hCursor
     push_u64_le_ui(mut wc, 0u64)          // hbrBackground
     push_u64_le_ui(mut wc, 0u64)          // lpszMenuName
     push_u64_le_ui(mut wc, cls_ptr)       // lpszClassName
-    push_u64_le_ui(mut wc, 0u64)          // hIconSm
+    push_u64_le_ui(mut wc, hicon_sm)      // hIconSm (16x16 Bloody Drippy Notepad)
 
     let _ = BnWin32Ui.RegisterClassExW(wc.view_of())
 
@@ -564,6 +564,12 @@ pub fn register_and_create_main_window(is_dark: bool) -> u64 needs { BnWin32Ui, 
     )
     if hwnd != 0u64 {
         set_window_theme_dark(hwnd, is_dark)
+        if hicon_big != 0u64 {
+            let _ = BnIconWin32.SendMessageW(hwnd, BN_WM_SETICON, BN_ICON_BIG, hicon_big.to_i64())
+        }
+        if hicon_sm != 0u64 {
+            let _ = BnIconWin32.SendMessageW(hwnd, BN_WM_SETICON, BN_ICON_SMALL, hicon_sm.to_i64())
+        }
     }
     hwnd
 }
@@ -873,7 +879,7 @@ pub fn run_message_loop() -> i32 needs { BnWin32Ui } {
 
 // Full interactive GUI runner with attached RuntimeUiState, double-buffered GDI rendering, and live kit dispatch.
 pub fn run_interactive_gui() -> u8 needs {
-    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnRibbonGdi, BnActionWin32,
+    BnWin32Ui, BnWndProcSym, BnGdiWin32, BnRibbonGdi, BnActionWin32, BnIconWin32,
     BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
@@ -886,17 +892,27 @@ pub fn run_interactive_gui() -> u8 needs {
     // Per-Monitor DPI Awareness v2 for razor-sharp 1:1 ClearType rendering
     let _ = BnWin32Ui.SetProcessDpiAwarenessContext(-4i64)
 
+    // Ensure %LOCALAPPDATA%\BloodNotes\bin\blood-notes.ico exists on startup
+    let _ = ensure_default_blood_notes_ico()
+
+    let hicon_big = create_blood_notes_hicon(32i32)
+    let hicon_sm  = create_blood_notes_hicon(16i32)
+
     let ui = runtime_ui_state_new()
     action_refresh_vault_sidebar(mut ui)
 
-    let hwnd = register_and_create_main_window(ui_is_dark(ui))
+    let hwnd = register_and_create_main_window(ui_is_dark(ui), hicon_big, hicon_sm)
     if hwnd == 0u64 {
+        if hicon_big != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_big) }
+        if hicon_sm != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_sm) }
         return 1u8
     }
 
     let heap = BnWin32Ui.GetProcessHeap()
     let mb = BnWin32Ui.HeapAlloc(heap, BN_HEAP_ZERO_MEMORY, BN_MB_TOTAL_BYTES)
     if mb == 0u64 {
+        if hicon_big != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_big) }
+        if hicon_sm != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_sm) }
         return 1u8
     }
     mb_wr_u64(mb + BN_MB_OFF_MAGIC, BN_MB_MAGIC_VAL)
@@ -936,6 +952,8 @@ pub fn run_interactive_gui() -> u8 needs {
     mb_wr_u64(mb + BN_MB_OFF_BACK_DC, 0u64)
     mb_wr_u64(mb + BN_MB_OFF_MAGIC, 0u64)
     gdi_destroy_all(mut gdi)
+    if hicon_big != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_big) }
+    if hicon_sm != 0u64 { let _ = BnIconWin32.DestroyIcon(hicon_sm) }
     let _ = BnWin32Ui.HeapFree(heap, 0u32, mb)
     0u8
 }

@@ -12,11 +12,13 @@ pub fn cli_has_install_shortcut(args: [str]) -> bool {
     false
 }
 
-/// Pure-Blood Desktop shortcut installer using `blood_win_installer_kit::create_shortcut_w`
+/// Pure-Blood Desktop & Start Menu shortcut installer using `blood_win_installer_kit::create_shortcut_w`
 /// (`IShellLinkW` + `IPersistFile::Save` — zero PowerShell/VBS).
-/// Creates `<USERPROFILE>\Desktop\Blood Notes.lnk` pointing to
-/// `%LOCALAPPDATA%\BloodNotes\bin\blood-notes.exe`.
-pub fn install_desktop_shortcut() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_installer_kit.WinInstallerApi, std.Unsafe } {
+/// Ensures `%LOCALAPPDATA%\BloodNotes\bin\blood-notes.ico` exists, creates BOTH
+/// `<USERPROFILE>\Desktop\Blood Notes.lnk` and `<APPDATA>\Microsoft\Windows\Start Menu\Programs\Blood Notes.lnk`
+/// pointing to `%LOCALAPPDATA%\BloodNotes\bin\blood-notes.exe` with the bloody notepad icon,
+/// and notifies Explorer via `SHChangeNotify`.
+pub fn install_desktop_shortcut() -> i32 needs { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_installer_kit.WinInstallerApi, BnIconWin32, std.Unsafe } {
     let local_app_data = match blood_win_storage.get_env_var("LOCALAPPDATA") {
         .Some(v) => v
         .None => return 1i32
@@ -27,18 +29,41 @@ pub fn install_desktop_shortcut() -> i32 needs { blood_win_storage.WinStorageIo,
     }
     let bin_dir = "${local_app_data}\\BloodNotes\\bin"
     let target_exe = "${bin_dir}\\blood-notes.exe"
-    let lnk_path = "${user_profile}\\Desktop\\Blood Notes.lnk"
+    let ico_path = match ensure_default_blood_notes_ico() {
+        .Some(p) => p
+        .None => target_exe.clone()
+    }
+    let desktop_lnk = "${user_profile}\\Desktop\\Blood Notes.lnk"
+    let desc = "Blood Notes - Pure Blood 0.0.26 Multimodal Notes"
 
     let res = blood_win_installer_kit.create_shortcut_w(
-        lnk_path,
+        desktop_lnk,
         target_exe,
         "",
         bin_dir,
-        target_exe,
-        "Blood Notes - Pure Blood 0.0.26 Multimodal Notes",
+        ico_path,
+        desc,
     )
-    match res {
-        .Ok(_) => 0i32
-        .Err(_) => 3i32
+    let ok = match res {
+        .Ok(_) => true
+        .Err(_) => false
     }
+
+    match blood_win_storage.get_env_var("APPDATA") {
+        .Some(appdata) => {
+            let start_lnk = "${appdata}\\Microsoft\\Windows\\Start Menu\\Programs\\Blood Notes.lnk"
+            let _ = blood_win_installer_kit.create_shortcut_w(
+                start_lnk,
+                target_exe,
+                "",
+                bin_dir,
+                ico_path,
+                desc,
+            )
+        }
+        .None => {}
+    }
+
+    BnIconWin32.SHChangeNotify(BN_SHCNE_ASSOCCHANGED, BN_SHCNF_IDLIST, 0u64, 0u64)
+    if ok { 0i32 } else { 3i32 }
 }

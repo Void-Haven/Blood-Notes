@@ -8,6 +8,7 @@ pub const APP_VERSION: str = "26.00.2"
 pub const APP_PUBLISHER: str = "Void-Haven"
 pub const UNINSTALL_KEY: str = "BloodNotes"
 pub const MAIN_EXE: str = "blood-notes.exe"
+pub const MAIN_ICO: str = "blood-notes.ico"
 pub const STAGED_MAIN_EXE: str = "blood-notes.new.exe"
 pub const WORKER_EXE: str = "blood-notes-onnx-worker.exe"
 pub const ORT_DLL: str = "onnxruntime.dll"
@@ -502,6 +503,15 @@ priv fn run_install(
         let _ = copy_file_w(src_ort, join_win_path(bin_dir, ORT_DLL))
     }
 
+    // Copy companion icon file if present alongside payload.
+    let dst_ico = join_win_path(bin_dir, MAIN_ICO)
+    let src_ico = join_win_path(source_dir, MAIN_ICO)
+    if file_exists_w(src_ico) {
+        total_bytes += file_size_bytes(src_ico)
+        let _ = copy_file_w(src_ico, dst_ico)
+    }
+    let shortcut_icon = if file_exists_w(dst_ico) { dst_ico.clone() } else { dst_main.clone() }
+
     // Copy installer itself into bin dir so Apps & Features uninstall works cleanly.
     let self_exe = blood_win_installer_kit.get_self_exe_path_w()
     let dst_uninstaller = join_win_path(bin_dir, "blood-notes-setup.exe")
@@ -516,7 +526,7 @@ priv fn run_install(
                 target_path: dst_main.clone(),
                 arguments: "",
                 working_dir: bin_dir.clone(),
-                icon_path: dst_main.clone(),
+                icon_path: shortcut_icon.clone(),
                 icon_index: 0i32,
                 description: SHORTCUT_DESC,
             }) {
@@ -530,7 +540,7 @@ priv fn run_install(
                 target_path: dst_main.clone(),
                 arguments: "",
                 working_dir: bin_dir.clone(),
-                icon_path: dst_main.clone(),
+                icon_path: shortcut_icon.clone(),
                 icon_index: 0i32,
                 description: SHORTCUT_DESC,
             }) {

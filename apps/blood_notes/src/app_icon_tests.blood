@@ -1,0 +1,100 @@
+namespace blood_notes
+
+test "app_icon_bgra_transparency_and_palette_coverage" {
+    let sz: i32 = 64i32
+    let bgra = render_blood_notes_icon_bgra(sz)
+    assert(bgra.len() == (sz * sz * 4i32).to_u64())
+
+    // All 4 extreme corners must have genuine alpha == 0 (no black box!)
+    assert(bgra[3u64] == 0u8)
+    assert(bgra[((sz - 1i32) * 4i32 + 3i32).to_u64()] == 0u8)
+    assert(bgra[(((sz - 1i32) * sz) * 4i32 + 3i32).to_u64()] == 0u8)
+    assert(bgra[(((sz - 1i32) * sz + (sz - 1i32)) * 4i32 + 3i32).to_u64()] == 0u8)
+
+    let crimson_px: u64 = 0u64
+    let cream_px: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bgra.len() {
+        let b = bgra[i + 0u64]
+        let g = bgra[i + 1u64]
+        let r = bgra[i + 2u64]
+        let a = bgra[i + 3u64]
+        if a > 200u8 {
+            if r > 130u8 && g < 70u8 && b < 90u8 {
+                crimson_px += 1u64
+            }
+            if r > 210u8 && g > 200u8 && b > 180u8 {
+                cream_px += 1u64
+            }
+        }
+        i += 4u64
+    }
+    assert(crimson_px > 200u64)
+    assert(cream_px > 400u64)
+}
+
+test "app_icon_ico_multi_res_header_and_png_signatures" {
+    let ico = encode_blood_notes_ico()
+    // Valid Windows ICONDIR header: 00 00 01 00 05 00
+    assert(ico.len() > 86u64)
+    assert(ico[0u64] == 0u8)
+    assert(ico[1u64] == 0u8)
+    assert(ico[2u64] == 1u8)
+    assert(ico[3u64] == 0u8)
+    assert(ico[4u64] == 5u8)
+    assert(ico[5u64] == 0u8)
+
+    let exp_dims = Vec.new<u8>()
+    exp_dims.push(16u8)
+    exp_dims.push(32u8)
+    exp_dims.push(48u8)
+    exp_dims.push(64u8)
+    exp_dims.push(0u8) // 0 represents 256
+
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let eo = 6u64 + i * 16u64
+        assert(ico[eo + 0u64] == exp_dims[i])
+        assert(ico[eo + 1u64] == exp_dims[i])
+        let plen = ic_rd_u32_le(ico.view_of(), eo + 8u64).to_u64()
+        let off = ic_rd_u32_le(ico.view_of(), eo + 12u64).to_u64()
+        assert(plen > 50u64)
+        assert(off + plen <= ico.len())
+        // Valid PNG magic: 89 50 4E 47 0D 0A 1A 0A
+        assert(ico[off + 0u64] == 0x89u8)
+        assert(ico[off + 1u64] == 0x50u8)
+        assert(ico[off + 2u64] == 0x4Eu8)
+        assert(ico[off + 3u64] == 0x47u8)
+        assert(ico[off + 4u64] == 0x0Du8)
+        assert(ico[off + 5u64] == 0x0Au8)
+        assert(ico[off + 6u64] == 0x1Au8)
+        assert(ico[off + 7u64] == 0x0Au8)
+        // Color type at offset 25 inside PNG IHDR must be 6 (RGBA)
+        assert(ico[off + 25u64] == 6u8)
+        i += 1u64
+    }
+}
+
+test "app_icon_live_hicon_and_cli_parsers" {
+    let args = Vec.new<str>()
+    args.push("blood-notes.exe")
+    assert(cli_find_stamp_pe_icon(args.view_of()) == .None)
+    assert(cli_find_render_icon_preview(args.view_of()) == .None)
+    args.push("--stamp-pe-icon")
+    args.push("out.exe")
+    args.push("--render-icon-preview")
+    args.push("preview.png")
+    assert(cli_find_stamp_pe_icon(args.view_of()) == .Some("out.exe"))
+    assert(cli_find_render_icon_preview(args.view_of()) == .Some("preview.png"))
+
+    let rc = provide { std.Unsafe } {
+        provide { BnIconWin32 } {
+            let hicon = create_blood_notes_hicon(32i32)
+            assert(hicon != 0u64)
+            let ok = BnIconWin32.DestroyIcon(hicon)
+            assert(ok != 0i32)
+            0i32
+        }
+    }
+    assert(rc == 0i32)
+}

@@ -48,14 +48,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc.to_u8()
     }
-    // CLI fast-path: pure-Blood Desktop shortcut installer (IShellLinkW, zero PowerShell/VBS).
+    // CLI fast-path: pure-Blood Desktop & Start Menu shortcut installer (IShellLinkW, zero PowerShell/VBS).
     if cli_has_install_shortcut(args.view_of()) {
         let rc = provide { std.Unsafe } {
-            provide { blood_win_storage.WinStorageIo, blood_win_installer_kit.WinInstallerApi } {
+            provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, blood_win_installer_kit.WinInstallerApi, BnIconWin32 } {
                 install_desktop_shortcut()
             }
         }
         return rc.to_u8()
+    }
+    // CLI fast-path: stamp procedural Bloody Drippy Notepad .ico into a Windows PE executable.
+    match cli_find_stamp_pe_icon(args.view_of()) {
+        .Some(exe_path) => {
+            let rc = provide { std.Unsafe } {
+                provide { BnIconWin32 } {
+                    run_stamp_pe_icon(exe_path)
+                }
+            }
+            return rc
+        }
+        .None => {}
+    }
+    // CLI fast-path: render 640x360 dark/light icon preview sheet PNG.
+    match cli_find_render_icon_preview(args.view_of()) {
+        .Some(png_path) => {
+            let rc = provide { blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+                run_render_icon_preview(png_path)
+            }
+            return rc
+        }
+        .None => {}
     }
     // CLI fast-path: live Windows SAPI5 dictation & command probe.
     if cli_has_probe_sapi_live(args.view_of()) {
@@ -112,6 +134,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             BnGdiWin32,
             BnRibbonGdi,
             BnActionWin32,
+            BnIconWin32,
             BnSapiWinApi,
             BnSapiVtbl,
             BnSapiThreadSym,
