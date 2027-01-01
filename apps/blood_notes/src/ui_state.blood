@@ -50,6 +50,7 @@ pub const EDITOR_PAD_Y: i32         = 12i32
 pub const BN_VK_BACK: u64           = 0x08u64
 pub const BN_VK_RETURN: u64         = 0x0Du64
 pub const BN_VK_ESCAPE: u64         = 0x1Bu64
+pub const BN_VK_SPACE: u64          = 0x20u64
 pub const BN_VK_PRIOR: u64          = 0x21u64
 pub const BN_VK_NEXT: u64           = 0x22u64
 pub const BN_VK_END: u64            = 0x23u64
@@ -59,6 +60,11 @@ pub const BN_VK_UP: u64             = 0x26u64
 pub const BN_VK_RIGHT: u64          = 0x27u64
 pub const BN_VK_DOWN: u64           = 0x28u64
 pub const BN_VK_DELETE: u64         = 0x2Eu64
+
+pub const LAST_EDIT_TEXT: u32       = 0u32
+pub const LAST_EDIT_LEGACY_INK: u32 = 1u32
+pub const LAST_EDIT_CANVAS: u32     = 2u32
+pub const LAST_EDIT_WORLD_INK: u32  = 3u32
 
 // ---- Live Attached Window State ----
 pub struct RuntimeUiState {
@@ -103,6 +109,31 @@ pub struct RuntimeUiState {
     pub rec_output_path: str
     pub rec_thumb_path: str
     pub rec_start_tick_ms: u64
+    // Wave B: Ribbons, Settings Popover, Infinite 2D Canvas, Rich World-Space Ink
+    pub settings_open: bool
+    pub flowchart_ribbon_open: bool
+    pub ink_ribbon_open: bool
+    pub active_flow_tool: FlowRibbonTool
+    pub canvas_board: vitae_doc.CanvasBoard
+    pub canvas_undo: vitae_doc.CanvasUndoHistory
+    pub world_ink: blood_win_canvas.WorldInkState
+    pub world_ink_undo: blood_win_canvas.WorldInkUndoStack
+    pub active_world_stroke: Option<blood_win_canvas.WorldInkStroke>
+    pub world_ink_dragging: bool
+    pub selected_card_id: str
+    pub selected_conn_id: str
+    pub editing_card_id: str
+    pub dragging_card_id: str
+    pub resizing_card_id: str
+    pub drag_offset_wx: f64
+    pub drag_offset_wy: f64
+    pub panning_canvas: bool
+    pub pan_last_x: i32
+    pub pan_last_y: i32
+    pub space_held: bool
+    pub connect_from_card_id: str
+    pub onnx_status_label: str
+    pub last_edit_kind: u32
 }
 
 pub fn empty_rect() -> ChromeRect {
@@ -127,6 +158,10 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
     let end_byte = vitae_doc.pt_byte_len(app.tabs[0u64].doc.active_text)
     let (line0, col0) = vitae_doc.pt_byte_to_line_col(app.tabs[0u64].doc.active_text, end_byte)
     app.tabs[0u64].doc.caret_byte = end_byte
+
+    let init_note = vitae_doc.doc_to_note_json(app.tabs[0u64].doc)
+    let init_board = vitae_doc.canvas_from_note_json(init_note)
+    init_board.view_mode = vitae_doc.CanvasViewMode.Canvas
 
     RuntimeUiState {
         app: app,
@@ -170,7 +205,496 @@ pub fn runtime_ui_state_new() -> RuntimeUiState {
         rec_output_path: "",
         rec_thumb_path: "",
         rec_start_tick_ms: 0u64,
+        settings_open: false,
+        flowchart_ribbon_open: false,
+        ink_ribbon_open: false,
+        active_flow_tool: FlowRibbonTool.Select,
+        canvas_board: init_board,
+        canvas_undo: vitae_doc.canvas_undo_history_new(64u64),
+        world_ink: blood_win_canvas.world_ink_state_new(),
+        world_ink_undo: blood_win_canvas.world_ink_undo_stack_new(),
+        active_world_stroke: .None,
+        world_ink_dragging: false,
+        selected_card_id: "",
+        selected_conn_id: "",
+        editing_card_id: "",
+        dragging_card_id: "",
+        resizing_card_id: "",
+        drag_offset_wx: 0.0,
+        drag_offset_wy: 0.0,
+        panning_canvas: false,
+        pan_last_x: 0i32,
+        pan_last_y: 0i32,
+        space_held: false,
+        connect_from_card_id: "",
+        onnx_status_label: "Unknown",
+        last_edit_kind: LAST_EDIT_TEXT,
     }
+}
+
+// ---- Wave B Helper Predicates & Geometry ----
+
+pub fn ui_is_canvas_mode(ui: RuntimeUiState) -> bool {
+    match ui.canvas_board.view_mode {
+        .Canvas => true
+        .Doc => false
+    }
+}
+
+pub fn ui_ribbon_open(ui: RuntimeUiState) -> bool {
+    ui.flowchart_ribbon_open || ui.ink_ribbon_open
+}
+
+pub fn ui_ribbon_rect(layout: ChromeLayout, ui: RuntimeUiState) -> ChromeRect {
+    if !ui_ribbon_open(ui) {
+        return empty_rect()
+    }
+    let h = if layout.editor_area.h > CHROME_RIBBON_HEIGHT { CHROME_RIBBON_HEIGHT } else { layout.editor_area.h }
+    ChromeRect {
+        x: layout.editor_area.x,
+        y: layout.editor_area.y,
+        w: layout.editor_area.w,
+        h: h,
+    }
+}
+
+pub fn ui_canvas_viewport_rect(layout: ChromeLayout, ui: RuntimeUiState) -> ChromeRect {
+    let rib_h = if ui_ribbon_open(ui) { CHROME_RIBBON_HEIGHT } else { 0i32 }
+    let eff_h = if layout.editor_area.h > rib_h { layout.editor_area.h - rib_h } else { 0i32 }
+    ChromeRect {
+        x: layout.editor_area.x,
+        y: layout.editor_area.y + rib_h,
+        w: layout.editor_area.w,
+        h: eff_h,
+    }
+}
+
+pub fn ui_flow_layout_label(mode: vitae_doc.FlowLayoutMode) -> str {
+    match mode {
+        .Free => "Free"
+        .Spine => "Spine"
+        .Grid => "Grid"
+    }
+}
+
+pub fn ui_ink_tool_to_code(tool: blood_win_canvas.InkToolKind) -> u32 {
+    match tool {
+        .Pen => 0u32
+        .Highlighter => 1u32
+        .Line => 2u32
+        .Arrow => 3u32
+        .Box => 4u32
+        .Circle => 5u32
+        .Eraser => 6u32
+    }
+}
+
+pub fn ui_ink_code_to_tool(code: u32) -> blood_win_canvas.InkToolKind {
+    if code == 1u32 { blood_win_canvas.InkToolKind.Highlighter }
+    else if code == 2u32 { blood_win_canvas.InkToolKind.Line }
+    else if code == 3u32 { blood_win_canvas.InkToolKind.Arrow }
+    else if code == 4u32 { blood_win_canvas.InkToolKind.Box }
+    else if code == 5u32 { blood_win_canvas.InkToolKind.Circle }
+    else if code == 6u32 { blood_win_canvas.InkToolKind.Eraser }
+    else { blood_win_canvas.InkToolKind.Pen }
+}
+
+pub fn ui_ink_brush_to_idx(brush: blood_win_canvas.InkBrushPreset) -> u32 {
+    match brush {
+        .Thin => 0u32
+        .Medium => 1u32
+        .Thick => 2u32
+        .Marker => 3u32
+    }
+}
+
+pub fn ui_ink_idx_to_brush(idx: u32) -> blood_win_canvas.InkBrushPreset {
+    if idx == 0u32 { blood_win_canvas.InkBrushPreset.Thin }
+    else if idx == 2u32 { blood_win_canvas.InkBrushPreset.Thick }
+    else if idx == 3u32 { blood_win_canvas.InkBrushPreset.Marker }
+    else { blood_win_canvas.InkBrushPreset.Medium }
+}
+
+pub fn ui_flow_tool_to_card_kind(tool: FlowRibbonTool) -> Option<vitae_doc.CanvasCardKind> {
+    match tool {
+        .StartPill => .Some(vitae_doc.CanvasCardKind.FlowStart)
+        .StepBox => .Some(vitae_doc.CanvasCardKind.FlowStep)
+        .DecisionDiamond => .Some(vitae_doc.CanvasCardKind.FlowDecision)
+        .ServiceBox => .Some(vitae_doc.CanvasCardKind.FlowService)
+        .EndPill => .Some(vitae_doc.CanvasCardKind.FlowEnd)
+        _ => .None
+    }
+}
+
+pub fn ui_flow_kind_default_label(kind: vitae_doc.CanvasCardKind) -> str {
+    match kind {
+        .FlowStart => "Start"
+        .FlowStep => "Step"
+        .FlowDecision => "Decision?"
+        .FlowService => "Service"
+        .FlowEnd => "End"
+        _ => ""
+    }
+}
+
+pub fn ui_sync_canvas_from_active_tab(mut ui: RuntimeUiState) {
+    if !ui_has_active_tab(ui) {
+        ui.canvas_board = vitae_doc.canvas_board_new()
+        return
+    }
+    let keep_mode = ui.canvas_board.view_mode
+    let note = vitae_doc.doc_to_note_json(ui.app.tabs[ui.app.active_tab].doc)
+    let board = vitae_doc.canvas_from_note_json(note)
+    board.view_mode = keep_mode
+    ui.canvas_board = board
+    ui.selected_card_id = ""
+    ui.selected_conn_id = ""
+    ui.editing_card_id = ""
+    ui.dragging_card_id = ""
+    ui.resizing_card_id = ""
+    ui.connect_from_card_id = ""
+}
+
+pub fn ui_sync_active_tab_from_canvas(mut ui: RuntimeUiState) {
+    if !ui_has_active_tab(ui) {
+        return
+    }
+    let idx = ui.app.active_tab
+    let existing = vitae_doc.doc_to_note_json(ui.app.tabs[idx].doc)
+    let synced = vitae_doc.canvas_sync_to_note_json(ui.canvas_board, existing)
+    let new_doc = vitae_doc.doc_from_note_json(synced)
+    ui.app.tabs[idx].doc = new_doc
+    ui.caret_byte = vitae_doc.pt_byte_len(ui.app.tabs[idx].doc.active_text)
+    ui.sel_anchor_byte = ui.caret_byte
+    ui_sync_caret(mut ui)
+    ui_rebuild_flowchart_cache(mut ui)
+}
+
+pub fn ui_toggle_view_mode(mut ui: RuntimeUiState) -> bool {
+    if ui_is_canvas_mode(ui) {
+        ui_sync_active_tab_from_canvas(mut ui)
+        ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Doc
+        ui.flowchart_ribbon_open = false
+        ui.ink_ribbon_open = false
+        ui.app.canvas.ink_mode = false
+        ui.active_flow_tool = FlowRibbonTool.Select
+        ui.selected_card_id = ""
+        ui.selected_conn_id = ""
+        ui.editing_card_id = ""
+        false
+    } else {
+        if ui.canvas_board.cards.len() == 0u64 {
+            ui_sync_canvas_from_active_tab(mut ui)
+        }
+        ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
+        true
+    }
+}
+
+pub fn ui_auto_organize_canvas(mut ui: RuntimeUiState) {
+    vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+    let next_mode = match ui.canvas_board.layout_mode {
+        .Spine => vitae_doc.FlowLayoutMode.Grid
+        .Grid => vitae_doc.FlowLayoutMode.Spine
+        .Free => vitae_doc.FlowLayoutMode.Spine
+    }
+    vitae_doc.canvas_auto_organize(mut ui.canvas_board, next_mode)
+    ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
+    ui.last_edit_kind = LAST_EDIT_CANVAS
+    if ui_has_active_tab(ui) {
+        ui.app.tabs[ui.app.active_tab].dirty = true
+    }
+    ui_show_toast(mut ui, "Canvas Organized", "Layout: ${ui_flow_layout_label(next_mode)}")
+}
+
+pub fn ui_cycle_flow_layout(mut ui: RuntimeUiState) {
+    let next_mode = match ui.canvas_board.layout_mode {
+        .Free => vitae_doc.FlowLayoutMode.Spine
+        .Spine => vitae_doc.FlowLayoutMode.Grid
+        .Grid => vitae_doc.FlowLayoutMode.Free
+    }
+    match next_mode {
+        .Free => {
+            ui.canvas_board.layout_mode = vitae_doc.FlowLayoutMode.Free
+        }
+        _ => {
+            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+            vitae_doc.canvas_auto_organize(mut ui.canvas_board, next_mode)
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+        }
+    }
+    ui.app.status_message = "Layout: ${ui_flow_layout_label(next_mode)}"
+}
+
+pub fn ui_canvas_delete_selected(mut ui: RuntimeUiState) -> bool {
+    if ui.selected_card_id != "" {
+        let target = ui.selected_card_id.clone()
+        vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+        if vitae_doc.canvas_delete_card(mut ui.canvas_board, target) {
+            ui.selected_card_id = ""
+            ui.editing_card_id = ""
+            ui.dragging_card_id = ""
+            ui.resizing_card_id = ""
+            if ui.connect_from_card_id == target {
+                ui.connect_from_card_id = ""
+            }
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_has_active_tab(ui) {
+                ui.app.tabs[ui.app.active_tab].dirty = true
+            }
+            ui.app.status_message = "Deleted card (Ctrl+Z to undo)"
+            return true
+        }
+    }
+    if ui.selected_conn_id != "" {
+        let cid = ui.selected_conn_id.clone()
+        vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+        if vitae_doc.canvas_delete_connector(mut ui.canvas_board, cid) {
+            ui.selected_conn_id = ""
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_has_active_tab(ui) {
+                ui.app.tabs[ui.app.active_tab].dirty = true
+            }
+            ui.app.status_message = "Deleted connector (Ctrl+Z to undo)"
+            return true
+        }
+    }
+    false
+}
+
+priv fn ui_canvas_find_card_idx(board: vitae_doc.CanvasBoard, card_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < board.cards.len() {
+        if board.cards[i].id == card_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ui_card_is_text_body(kind: vitae_doc.CanvasCardKind) -> bool {
+    match kind {
+        .TextCard => true
+        _ => false
+    }
+}
+
+priv fn ui_canvas_append_to_selected_card(mut ui: RuntimeUiState, text: str) -> bool {
+    if ui.selected_card_id == "" || !ui_is_canvas_mode(ui) {
+        return false
+    }
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
+        .Some(ci) => {
+            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                let prev = ui.canvas_board.cards[ci].body.clone()
+                ui.canvas_board.cards[ci].body = "${prev}${text}"
+            } else {
+                let prev = ui.canvas_board.cards[ci].title.clone()
+                ui.canvas_board.cards[ci].title = "${prev}${text}"
+            }
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_has_active_tab(ui) {
+                ui.app.tabs[ui.app.active_tab].dirty = true
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn ui_canvas_backspace_selected_card(mut ui: RuntimeUiState) -> bool {
+    if ui.selected_card_id == "" || !ui_is_canvas_mode(ui) {
+        return false
+    }
+    match ui_canvas_find_card_idx(ui.canvas_board, ui.selected_card_id) {
+        .Some(ci) => {
+            if ui_card_is_text_body(ui.canvas_board.cards[ci].kind) {
+                ui.canvas_board.cards[ci].body = pop_last_utf8_char(ui.canvas_board.cards[ci].body)
+            } else {
+                ui.canvas_board.cards[ci].title = pop_last_utf8_char(ui.canvas_board.cards[ci].title)
+            }
+            ui.last_edit_kind = LAST_EDIT_CANVAS
+            if ui_has_active_tab(ui) {
+                ui.app.tabs[ui.app.active_tab].dirty = true
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn ui_canvas_pan_begin(mut ui: RuntimeUiState, x: i32, y: i32) {
+    ui.panning_canvas = true
+    ui.pan_last_x = x
+    ui.pan_last_y = y
+}
+
+pub fn ui_canvas_pointer_move(mut ui: RuntimeUiState, x: i32, y: i32, shift_held: bool) -> bool {
+    if ui.panning_canvas {
+        let dx = (x - ui.pan_last_x).to_f64()
+        let dy = (y - ui.pan_last_y).to_f64()
+        ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, dx, dy)
+        ui.pan_last_x = x
+        ui.pan_last_y = y
+        return true
+    }
+    if ui.world_ink_dragging {
+        let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+        let vp = ui_canvas_viewport_rect(layout, ui)
+        let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+        let cur = std.mem.replace(mut ui.active_world_stroke, .None)
+        match cur {
+            .Some(s) => {
+                let st = s
+                blood_win_canvas.world_ink_extend_stroke(mut st, wx, wy)
+                ui.active_world_stroke = .Some(st)
+            }
+            .None => {}
+        }
+        return true
+    }
+    if ui.ink_dragging {
+        ui_ink_move(mut ui, x, y)
+        return true
+    }
+    if ui.resizing_card_id != "" {
+        let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+        let vp = ui_canvas_viewport_rect(layout, ui)
+        let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+        match ui_canvas_find_card_idx(ui.canvas_board, ui.resizing_card_id) {
+            .Some(ci) => {
+                let cx = ui.canvas_board.cards[ci].x
+                let cy = ui.canvas_board.cards[ci].y
+                let pw = wx - cx
+                let ph = wy - cy
+                let _ = vitae_doc.canvas_resize_card(mut ui.canvas_board, ui.resizing_card_id, pw, ph, shift_held)
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                if ui_has_active_tab(ui) {
+                    ui.app.tabs[ui.app.active_tab].dirty = true
+                }
+            }
+            .None => {}
+        }
+        return true
+    }
+    if ui.dragging_card_id != "" {
+        let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+        let vp = ui_canvas_viewport_rect(layout, ui)
+        let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+        let _ = vitae_doc.canvas_move_card(mut ui.canvas_board, ui.dragging_card_id, wx - ui.drag_offset_wx, wy - ui.drag_offset_wy)
+        ui.last_edit_kind = LAST_EDIT_CANVAS
+        if ui_has_active_tab(ui) {
+            ui.app.tabs[ui.app.active_tab].dirty = true
+        }
+        return true
+    }
+    false
+}
+
+pub fn ui_canvas_pointer_up(mut ui: RuntimeUiState) {
+    ui.panning_canvas = false
+    ui.dragging_card_id = ""
+    ui.resizing_card_id = ""
+    if ui.world_ink_dragging {
+        ui.world_ink_dragging = false
+        let finished = std.mem.replace(mut ui.active_world_stroke, .None)
+        match finished {
+            .Some(s) => {
+                if blood_win_canvas.world_ink_commit_stroke(mut ui.world_ink, mut ui.world_ink_undo, s) {
+                    ui.last_edit_kind = LAST_EDIT_WORLD_INK
+                    if ui_has_active_tab(ui) {
+                        ui.app.tabs[ui.app.active_tab].dirty = true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if ui.ink_dragging {
+        ui_ink_end(mut ui)
+    }
+}
+
+pub fn ui_canvas_rbuttondown(mut ui: RuntimeUiState, x: i32, y: i32) -> bool {
+    let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+    let vp = ui_canvas_viewport_rect(layout, ui)
+    if ui_is_canvas_mode(ui) && rect_hit(vp, x, y) {
+        if ui.ink_ribbon_open {
+            let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+            let rad = 14.0 / ui.canvas_board.camera.zoom
+            let n = blood_win_canvas.world_ink_erase_at(mut ui.world_ink, mut ui.world_ink_undo, wx, wy, rad)
+            if n > 0u64 {
+                ui.last_edit_kind = LAST_EDIT_WORLD_INK
+                ui.app.status_message = "Erased ${n} ink stroke(s)"
+            }
+            return true
+        }
+        match vitae_doc.canvas_hit_test(ui.canvas_board, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64(), ui.selected_card_id) {
+            .CardBody(id) => {
+                vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                let _ = vitae_doc.canvas_delete_card(mut ui.canvas_board, id)
+                if ui.selected_card_id == id {
+                    ui.selected_card_id = ""
+                    ui.editing_card_id = ""
+                }
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                if ui_has_active_tab(ui) {
+                    ui.app.tabs[ui.app.active_tab].dirty = true
+                }
+                ui.app.status_message = "Deleted card (Ctrl+Z to undo)"
+                return true
+            }
+            .CardDeleteX(id) => {
+                vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                let _ = vitae_doc.canvas_delete_card(mut ui.canvas_board, id)
+                ui.selected_card_id = ""
+                ui.editing_card_id = ""
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                return true
+            }
+            .Connector(cid) => {
+                vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                let _ = vitae_doc.canvas_delete_connector(mut ui.canvas_board, cid)
+                if ui.selected_conn_id == cid {
+                    ui.selected_conn_id = ""
+                }
+                ui.last_edit_kind = LAST_EDIT_CANVAS
+                return true
+            }
+            _ => {
+                ui_canvas_pan_begin(mut ui, x, y)
+                return true
+            }
+        }
+    }
+    let _ = ui_ink_erase_at(mut ui, x, y)
+    true
+}
+
+pub fn ui_canvas_wheel(mut ui: RuntimeUiState, delta: i32, x: i32, y: i32, ctrl_held: bool) {
+    if ui_is_canvas_mode(ui) && ctrl_held {
+        let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
+        let vp = ui_canvas_viewport_rect(layout, ui)
+        let factor = if delta > 0i32 { 1.12 } else { 0.8928571428571429 }
+        ui.canvas_board.camera = vitae_doc.camera_zoom_at_cursor(
+            ui.canvas_board.camera,
+            factor,
+            x.to_f64(),
+            y.to_f64(),
+            vp.x.to_f64(),
+            vp.y.to_f64(),
+        )
+        let pct = (ui.canvas_board.camera.zoom * 100.0 + 0.5).to_i32()
+        ui.app.status_message = "Zoom ${pct}%"
+        return
+    }
+    if ui_is_canvas_mode(ui) {
+        let step_y = (delta / 120i32).to_f64() * 48.0
+        ui.canvas_board.camera = vitae_doc.camera_pan_by_screen_delta(ui.canvas_board.camera, 0.0, step_y)
+        return
+    }
+    ui_scroll_wheel(mut ui, delta)
 }
 
 pub fn ui_is_dark(ui: RuntimeUiState) -> bool {
@@ -225,6 +749,7 @@ pub fn ui_switch_to_tab(mut ui: RuntimeUiState, index: u64) {
     ui.dropdown_node_id = ""
     ui_sync_caret(mut ui)
     ui_rebuild_flowchart_cache(mut ui)
+    ui_sync_canvas_from_active_tab(mut ui)
     if ui.app.find.open {
         let _ = app_find_matches(mut ui.app)
     }
@@ -285,6 +810,11 @@ pub fn ui_insert_text(mut ui: RuntimeUiState, text: str) {
         ui.app.find.replacement = "${ui.app.find.replacement}${text}"
         return
     }
+    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+        if ui_canvas_append_to_selected_card(mut ui, text) {
+            return
+        }
+    }
     if !ui_has_active_tab(ui) {
         let _ = app_new_vitae_tab(mut ui.app, "Untitled.vitae", "")
         ui.caret_byte = 0u64
@@ -325,6 +855,15 @@ pub fn ui_handle_enter(mut ui: RuntimeUiState) {
         ui_show_toast(mut ui, "Replace All", "Replaced ${count} occurrence(s)")
         return
     }
+    if ui_is_canvas_mode(ui) && ui.selected_conn_id != "" {
+        let lbl = vitae_doc.canvas_cycle_connector_label(mut ui.canvas_board, ui.selected_conn_id)
+        ui.app.status_message = if lbl == "" { "Connector label cleared" } else { "Connector label: ${lbl}" }
+        return
+    }
+    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+        let _ = ui_canvas_append_to_selected_card(mut ui, "\n")
+        return
+    }
     ui_insert_text(mut ui, "\n")
 }
 
@@ -351,6 +890,11 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
     if ui.app.find.open && ui.replace_focused {
         ui.app.find.replacement = pop_last_utf8_char(ui.app.find.replacement)
         return
+    }
+    if ui_is_canvas_mode(ui) && ui.selected_card_id != "" {
+        if ui_canvas_backspace_selected_card(mut ui) {
+            return
+        }
     }
     if !ui_has_active_tab(ui) || ui.caret_byte == 0u64 {
         return
@@ -380,6 +924,10 @@ pub fn ui_handle_backspace(mut ui: RuntimeUiState) {
 }
 
 pub fn ui_handle_delete(mut ui: RuntimeUiState) {
+    if ui_is_canvas_mode(ui) && (ui.selected_card_id != "" || ui.selected_conn_id != "") {
+        let _ = ui_canvas_delete_selected(mut ui)
+        return
+    }
     if !ui_has_active_tab(ui) {
         return
     }
@@ -460,6 +1008,27 @@ pub fn ui_move_caret(mut ui: RuntimeUiState, vk: u64) {
 }
 
 pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
+    if ui.last_edit_kind == LAST_EDIT_WORLD_INK && ui.world_ink_undo.undo_snapshots.len() > 0u64 {
+        if blood_win_canvas.world_ink_undo(mut ui.world_ink, mut ui.world_ink_undo) {
+            ui.app.status_message = "Undid ink stroke"
+            return true
+        }
+    }
+    if ui.last_edit_kind == LAST_EDIT_CANVAS && ui.canvas_undo.snapshots.len() > 0u64 {
+        match vitae_doc.canvas_undo_pop(mut ui.canvas_undo) {
+            .Some(restored) => {
+                let keep_mode = ui.canvas_board.view_mode
+                restored.view_mode = keep_mode
+                ui.canvas_board = restored
+                ui.selected_card_id = ""
+                ui.selected_conn_id = ""
+                ui.editing_card_id = ""
+                ui.app.status_message = "Undid canvas edit"
+                return true
+            }
+            .None => {}
+        }
+    }
     if (ui.app.canvas.ink_mode || ui.last_edit_was_ink) && ui.app.ink_strokes.len() > 0u64 {
         let ok = app_ink_undo(mut ui.app)
         if ok {
@@ -486,6 +1055,10 @@ pub fn ui_undo(mut ui: RuntimeUiState) -> bool {
 }
 
 pub fn ui_handle_escape(mut ui: RuntimeUiState) {
+    if ui.settings_open {
+        ui.settings_open = false
+        return
+    }
     if ui.dropdown_open {
         ui.dropdown_open = false
         ui.dropdown_node_id = ""
@@ -498,11 +1071,33 @@ pub fn ui_handle_escape(mut ui: RuntimeUiState) {
         ui.replace_focused = false
         return
     }
-    if ui.app.canvas.ink_mode {
-        let _ = canvas_toggle_ink(mut ui.app.canvas)
+    if ui.connect_from_card_id != "" {
+        ui.connect_from_card_id = ""
+        ui.active_flow_tool = FlowRibbonTool.Select
+        return
+    }
+    if ui.active_flow_tool != FlowRibbonTool.Select {
+        ui.active_flow_tool = FlowRibbonTool.Select
+        return
+    }
+    if ui.ink_ribbon_open || ui.app.canvas.ink_mode {
+        ui.ink_ribbon_open = false
+        ui.app.canvas.ink_mode = false
         ui.ink_dragging = false
+        ui.world_ink_dragging = false
         ui.active_stroke = .None
+        ui.active_world_stroke = .None
         ui.app.status_message = "Ink mode OFF"
+        return
+    }
+    if ui.flowchart_ribbon_open {
+        ui.flowchart_ribbon_open = false
+        return
+    }
+    if ui.selected_card_id != "" || ui.selected_conn_id != "" {
+        ui.selected_card_id = ""
+        ui.selected_conn_id = ""
+        ui.editing_card_id = ""
         return
     }
     ui.toast_visible = false
@@ -666,6 +1261,31 @@ pub fn ui_ink_erase_at(mut ui: RuntimeUiState, x: i32, y: i32) -> u64 {
 pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickOutcome {
     let layout = compute_chrome_layout(ui.client_w, ui.client_h, ui.app.sidebar.visible, ui.app.find.open)
 
+    // 0. Floating Settings Popover (highest z-order when open)
+    if ui.settings_open {
+        let pop = compute_settings_popover(layout.toolbar)
+        let hit = hit_test_settings_popover(pop, x, y)
+        if hit == .ToggleTheme {
+            return .RunToolbarAction(ACTION_TOGGLE_THEME)
+        }
+        if hit == .ToggleViewMode {
+            return .RunToolbarAction(ACTION_TOGGLE_VIEW_MODE)
+        }
+        if hit == .ToggleReplay {
+            return .RunToolbarAction(ACTION_TOGGLE_REPLAY)
+        }
+        if hit == .ClosePopover {
+            ui.settings_open = false
+            // If user clicked directly on the Settings button, just close without re-opening.
+            let btns_check = compute_toolbar_buttons_v2(layout.toolbar, ui_is_canvas_mode(ui), ui.app.media.recording_active, ui.app.shell.dictation_active, ui.app.shell.mic_kill_switch_active)
+            if hit_test_toolbar(btns_check.view_of(), x, y) == .Some(ACTION_TOGGLE_SETTINGS) {
+                return .Handled
+            }
+        } else {
+            return .Handled
+        }
+    }
+
     // 1. Anchored Flowchart Dropdown (highest z-order when open)
     if ui.dropdown_open {
         if rect_hit(ui.dropdown_rect, x, y) {
@@ -712,9 +1332,15 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
         return .Handled
     }
 
-    // 3. Toolbar (all 12 buttons)
+    // 3. Toolbar v2 (13 decluttered buttons — NO Theme button, Settings at right end)
     if rect_hit(layout.toolbar, x, y) {
-        let buttons = compute_toolbar_buttons(layout.toolbar, ui.app.media.replay_armed, ui.app.shell.mic_kill_switch_active)
+        let buttons = compute_toolbar_buttons_v2(
+            layout.toolbar,
+            ui_is_canvas_mode(ui),
+            ui.app.media.recording_active,
+            ui.app.shell.dictation_active,
+            ui.app.shell.mic_kill_switch_active,
+        )
         match hit_test_toolbar(buttons.view_of(), x, y) {
             .Some(action_id) => return .RunToolbarAction(action_id)
             .None => return .Handled
@@ -774,18 +1400,211 @@ pub fn ui_hit_test_and_click(mut ui: RuntimeUiState, x: i32, y: i32) -> UiClickO
         return .Handled
     }
 
-    // 6. Editor Area
+    // 6. Editor Area (with optional 42px Contextual Ribbon band)
     if rect_hit(layout.editor_area, x, y) {
         ui.find_focused = false
         ui.replace_focused = false
 
-        // 6a. Ink Mode takes precedence for drawing
+        // 6-ribbon. Contextual Flowchart / Ink Ribbon hit-test
+        if ui_ribbon_open(ui) {
+            let rib = ui_ribbon_rect(layout, ui)
+            if rect_hit(rib, x, y) {
+                if ui.flowchart_ribbon_open {
+                    let btns = compute_flowchart_ribbon(rib, ui_flow_layout_label(ui.canvas_board.layout_mode))
+                    match hit_test_flowchart_ribbon(btns.view_of(), x, y) {
+                        .Some(tool) => {
+                            if tool == .CycleLayout {
+                                ui_cycle_flow_layout(mut ui)
+                            } else if tool == .DeleteSelected {
+                                let _ = ui_canvas_delete_selected(mut ui)
+                            } else {
+                                ui.active_flow_tool = tool
+                                ui.connect_from_card_id = ""
+                            }
+                            return .Handled
+                        }
+                        .None => return .Handled
+                    }
+                }
+                if ui.ink_ribbon_open {
+                    let ilayout = compute_ink_ribbon(rib)
+                    match hit_test_ink_ribbon(ilayout, x, y) {
+                        .ColorSwatch(idx) => {
+                            ui.world_ink.active_color_index = idx
+                            return .Handled
+                        }
+                        .BrushSize(idx) => {
+                            ui.world_ink.active_brush = ui_ink_idx_to_brush(idx)
+                            return .Handled
+                        }
+                        .Tool(code) => {
+                            ui.world_ink.active_tool = ui_ink_code_to_tool(code)
+                            return .Handled
+                        }
+                        .Undo => {
+                            if blood_win_canvas.world_ink_undo(mut ui.world_ink, mut ui.world_ink_undo) {
+                                ui.app.status_message = "Undid ink stroke"
+                            }
+                            return .Handled
+                        }
+                        .ClearAll => {
+                            let n = blood_win_canvas.world_ink_clear_all(mut ui.world_ink, mut ui.world_ink_undo)
+                            if n > 0u64 {
+                                ui.last_edit_kind = LAST_EDIT_WORLD_INK
+                                ui.app.status_message = "Cleared ${n} ink stroke(s)"
+                            }
+                            return .Handled
+                        }
+                        .None => return .Handled
+                    }
+                }
+                return .Handled
+            }
+        }
+
+        // 6a. Infinite 2D Canvas Mode
+        if ui_is_canvas_mode(ui) {
+            let vp = ui_canvas_viewport_rect(layout, ui)
+            if ui.space_held {
+                ui_canvas_pan_begin(mut ui, x, y)
+                return .Handled
+            }
+            let (wx, wy) = vitae_doc.screen_to_world(ui.canvas_board.camera, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64())
+
+            // Rich World-Space Ink mode takes precedence when Ink ribbon is open
+            if ui.ink_ribbon_open {
+                match ui.world_ink.active_tool {
+                    .Eraser => {
+                        let rad = 14.0 / ui.canvas_board.camera.zoom
+                        let n = blood_win_canvas.world_ink_erase_at(mut ui.world_ink, mut ui.world_ink_undo, wx, wy, rad)
+                        if n > 0u64 {
+                            ui.last_edit_kind = LAST_EDIT_WORLD_INK
+                            ui.app.status_message = "Erased ${n} ink stroke(s)"
+                        }
+                    }
+                    _ => {
+                        let stroke = blood_win_canvas.world_ink_begin_stroke(ui.world_ink, wx, wy)
+                        ui.active_world_stroke = .Some(stroke)
+                        ui.world_ink_dragging = true
+                    }
+                }
+                return .Handled
+            }
+
+            // Legacy ink mode fallback if toggled directly in tests
+            if ui.app.canvas.ink_mode {
+                ui_ink_begin(mut ui, x, y)
+                return .Handled
+            }
+
+            let hit = vitae_doc.canvas_hit_test(ui.canvas_board, x.to_f64(), y.to_f64(), vp.x.to_f64(), vp.y.to_f64(), ui.selected_card_id)
+            match hit {
+                .CardDeleteX(id) => {
+                    ui.selected_card_id = id
+                    let _ = ui_canvas_delete_selected(mut ui)
+                    return .Handled
+                }
+                .CardResizeGrip(id) => {
+                    vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                    ui.selected_card_id = id.clone()
+                    ui.resizing_card_id = id
+                    return .Handled
+                }
+                .CardBody(id) => {
+                    if ui.active_flow_tool == .ConnectorArrow {
+                        if ui.connect_from_card_id == "" {
+                            ui.connect_from_card_id = id.clone()
+                            ui.selected_card_id = id
+                            ui.app.status_message = "Click destination card to connect"
+                        } else if ui.connect_from_card_id != id {
+                            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                            let _ = vitae_doc.canvas_add_connector(mut ui.canvas_board, ui.connect_from_card_id, id, "")
+                            ui.connect_from_card_id = ""
+                            ui.selected_card_id = id
+                            ui.last_edit_kind = LAST_EDIT_CANVAS
+                            if ui_has_active_tab(ui) {
+                                ui.app.tabs[ui.app.active_tab].dirty = true
+                            }
+                            ui.app.status_message = "Connected cards"
+                        }
+                        return .Handled
+                    }
+                    ui.selected_card_id = id.clone()
+                    ui.selected_conn_id = ""
+                    ui.editing_card_id = id.clone()
+                    match ui_canvas_find_card_idx(ui.canvas_board, id) {
+                        .Some(ci) => {
+                            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                            ui.dragging_card_id = id
+                            ui.drag_offset_wx = wx - ui.canvas_board.cards[ci].x
+                            ui.drag_offset_wy = wy - ui.canvas_board.cards[ci].y
+                        }
+                        .None => {}
+                    }
+                    return .Handled
+                }
+                .Connector(cid) => {
+                    if ui.selected_conn_id == cid {
+                        let lbl = vitae_doc.canvas_cycle_connector_label(mut ui.canvas_board, cid)
+                        ui.app.status_message = if lbl == "" { "Connector label cleared" } else { "Connector label: ${lbl}" }
+                    } else {
+                        ui.selected_conn_id = cid
+                        ui.selected_card_id = ""
+                        ui.editing_card_id = ""
+                        ui.app.status_message = "Connector selected (Enter=YES/NO, Del=delete)"
+                    }
+                    return .Handled
+                }
+                .Empty => {
+                    ui.connect_from_card_id = ""
+                    ui.selected_conn_id = ""
+                    // Check Flowchart shape placement tool
+                    match ui_flow_tool_to_card_kind(ui.active_flow_tool) {
+                        .Some(kind) => {
+                            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                            let def_lbl = ui_flow_kind_default_label(kind)
+                            let new_id = vitae_doc.canvas_add_flow_node_at(
+                                mut ui.canvas_board,
+                                kind,
+                                wx - vitae_doc.DEFAULT_FLOW_NODE_W * 0.5,
+                                wy - vitae_doc.DEFAULT_FLOW_NODE_H * 0.5,
+                                def_lbl,
+                            )
+                            ui.selected_card_id = new_id.clone()
+                            ui.editing_card_id = new_id
+                            ui.active_flow_tool = FlowRibbonTool.Select
+                            ui.last_edit_kind = LAST_EDIT_CANVAS
+                            if ui_has_active_tab(ui) {
+                                ui.app.tabs[ui.app.active_tab].dirty = true
+                            }
+                            ui.app.status_message = "Placed ${def_lbl} — type to rename, Del to delete"
+                            return .Handled
+                        }
+                        .None => {
+                            // Click-anywhere new text card!
+                            vitae_doc.canvas_undo_push(mut ui.canvas_undo, ui.canvas_board)
+                            let new_id = vitae_doc.canvas_add_text_card_at(mut ui.canvas_board, wx, wy, "")
+                            ui.selected_card_id = new_id.clone()
+                            ui.editing_card_id = new_id
+                            ui.last_edit_kind = LAST_EDIT_CANVAS
+                            if ui_has_active_tab(ui) {
+                                ui.app.tabs[ui.app.active_tab].dirty = true
+                            }
+                            ui.app.status_message = "New card — type or dictate anywhere"
+                            return .Handled
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6b. Doc Mode: Ink Mode takes precedence for drawing
         if ui.app.canvas.ink_mode {
             ui_ink_begin(mut ui, x, y)
             return .Handled
         }
 
-        // 6b. Flowchart Node Hit-Test (anchored dropdown card)
+        // 6c. Doc Mode: Flowchart Node Hit-Test (anchored dropdown card)
         for fi in 0u64..ui.flowchart_layouts.len() {
             let fc = ui.flowchart_layouts[fi]
             let lx = (x - fc.origin_x).to_f64()

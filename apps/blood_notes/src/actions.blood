@@ -408,6 +408,42 @@ pub fn action_open_path_in_tab(mut ui: RuntimeUiState, path: str) needs { blood_
                             line_ending_label: "LF",
                         })
                         ui_switch_to_tab(mut ui, ui.app.tabs.len() - 1u64)
+                        // Optional canvas.json sidecar (backward compatible if missing)
+                        let canvas_opt: Option<vitae_doc.CanvasBoard> = try {
+                            let cbytes = arch.entries.get(vitae_doc.CANVAS_SIDECAR_ENTRY)?
+                            let cstr = std.text.from_utf8_slice(cbytes.view_of())?
+                            match vitae_doc.decode_canvas_json(cstr) {
+                                .Ok(cb) => .Some(cb)
+                                .Err(_) => .None
+                            }
+                        } catch {
+                            std.NotFound { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                        match canvas_opt {
+                            .Some(cb) => {
+                                ui.canvas_board = cb
+                            }
+                            .None => {}
+                        }
+                        // Optional ink.json sidecar (backward compatible if missing)
+                        let ink_opt: Option<blood_win_canvas.WorldInkState> = try {
+                            let ibytes = arch.entries.get(blood_win_canvas.INK_SIDECAR_ENTRY)?
+                            let istr = std.text.from_utf8_slice(ibytes.view_of())?
+                            match blood_win_canvas.decode_world_ink_json(istr) {
+                                .Ok(ws) => .Some(ws)
+                                .Err(_) => .None
+                            }
+                        } catch {
+                            std.NotFound { .. } => .None
+                            std.Malformed { .. } => .None
+                        }
+                        match ink_opt {
+                            .Some(ws) => {
+                                ui.world_ink = ws
+                            }
+                            .None => {}
+                        }
                         ui_show_toast(mut ui, "Opened Vitae Note", title)
                         return
                     }
@@ -465,12 +501,29 @@ pub fn action_save_active_tab(mut ui: RuntimeUiState) needs { blood_win_storage.
 
     if ui.app.tabs[idx].is_vitae && target.ends_with(".vitae") {
         let note = vitae_doc.doc_to_note_json(ui.app.tabs[idx].doc)
-        let note_str = vitae_doc.encode_note_json(note)
+        let synced_note = if ui.canvas_board.cards.len() > 0u64 {
+            vitae_doc.canvas_sync_to_note_json(ui.canvas_board, note)
+        } else {
+            note
+        }
+        let note_str = vitae_doc.encode_note_json(synced_note)
         let note_bytes = std.bytes.of_str(note_str)
         let entries = Vec.new<vitae_doc.ZipEntryInput>()
         entries.push(vitae_doc.ZipEntryInput {
             name: "note.json",
             data: note_bytes,
+            compress: true,
+        })
+        let canvas_str = vitae_doc.encode_canvas_json(ui.canvas_board)
+        entries.push(vitae_doc.ZipEntryInput {
+            name: vitae_doc.CANVAS_SIDECAR_ENTRY,
+            data: std.bytes.of_str(canvas_str),
+            compress: true,
+        })
+        let ink_str = blood_win_canvas.encode_world_ink_json(ui.world_ink)
+        entries.push(vitae_doc.ZipEntryInput {
+            name: blood_win_canvas.INK_SIDECAR_ENTRY,
+            data: std.bytes.of_str(ink_str),
             compress: true,
         })
         match vitae_doc.encode_vitae_archive(entries.view_of()) {
@@ -608,6 +661,18 @@ pub fn action_capture_screenshot(mut ui: RuntimeUiState) needs { BnActionWin32, 
     ui.cached_thumb_h = cap_h
     ui.cached_thumb_bgra = bgra
     let _ = app_insert_image_block(mut ui.app, out_path.clone(), "Screenshot (${cap_w}x${cap_h})")
+    let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
+    let card_id = vitae_doc.canvas_add_image_card(
+        mut ui.canvas_board,
+        60.0,
+        cy,
+        cap_w.to_u32(),
+        cap_h.to_u32(),
+        out_path.clone(),
+        "Screenshot (${cap_w}x${cap_h})",
+    )
+    ui.selected_card_id = card_id
+    ui.last_edit_kind = LAST_EDIT_CANVAS
     ui_show_toast(mut ui, "Screenshot Captured", out_path.clone())
 
     // Offload PNG encode + atomic write to background worker thread
@@ -771,10 +836,21 @@ pub fn action_translate_region(mut ui: RuntimeUiState) needs { BnActionWin32, Bn
             let tts_tag = match kokoro_m { .Some(_) => "Kokoro ready", .None => "ISpVoice fallback" }
             let _ = app_insert_translation_pair(
                 mut ui.app,
-                cap_path,
+                cap_path.clone(),
                 "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
                 "Translate pipeline ready (${tts_tag}) | ${dll_path}",
             )
+            let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
+            let tr_id = vitae_doc.canvas_add_translation_card(
+                mut ui.canvas_board,
+                80.0,
+                cy,
+                "Captured region (${cap_w}x${cap_h}) — ${ocr_tag}",
+                "Translate pipeline ready (${tts_tag}) | ${dll_path}",
+                cap_path,
+            )
+            ui.selected_card_id = tr_id
+            ui.last_edit_kind = LAST_EDIT_CANVAS
             ui_show_toast(mut ui, "Translate Ready", "${ocr_tag} | ${tts_tag}")
         }
         .None => {
@@ -835,13 +911,59 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
         action_translate_region(mut ui)
         return
     }
+    if action_id == ACTION_TOGGLE_SETTINGS {
+        ui.settings_open = !ui.settings_open
+        if ui.settings_open {
+            let exe_buf = Vec.filled<u16>(520u64, 0u16)
+            let _ = BnActionWin32.GetModuleFileNameW(0u64, mut exe_buf.items.slice_mut(0u64, 520u64), 520u32)
+            let exe_path = utf16_slice_to_utf8_act(exe_buf.view_of())
+            let app_dir = dirname_of_path(exe_path)
+            ui.onnx_status_label = match resolve_onnx_dll_auto(app_dir) {
+                .Some(_) => "Ready"
+                .None => "DLL missing"
+            }
+        }
+        return
+    }
+    if action_id == ACTION_TOGGLE_VIEW_MODE {
+        let is_canvas = ui_toggle_view_mode(mut ui)
+        ui_show_toast(mut ui, "View Mode", if is_canvas { "Infinite 2D Canvas" } else { "Structured Doc View" })
+        return
+    }
+    if action_id == ACTION_AUTO_ORGANIZE {
+        ui_auto_organize_canvas(mut ui)
+        return
+    }
     if action_id == ACTION_INSERT_FLOWCHART {
-        let _ = ui_insert_sample_flowchart(mut ui)
+        // Word-style contextual ribbon: NEVER auto-spawns a hardcoded sample flowchart!
+        ui.flowchart_ribbon_open = !ui.flowchart_ribbon_open
+        if ui.flowchart_ribbon_open {
+            ui.ink_ribbon_open = false
+            ui.app.canvas.ink_mode = false
+            ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
+            ui.active_flow_tool = FlowRibbonTool.Select
+            ui.app.status_message = "Flowchart ribbon — pick a shape and click anywhere"
+        } else {
+            ui.active_flow_tool = FlowRibbonTool.Select
+            ui.connect_from_card_id = ""
+            ui.app.status_message = "Flowchart ribbon closed"
+        }
         return
     }
     if action_id == ACTION_TOGGLE_INK {
-        let on = canvas_toggle_ink(mut ui.app.canvas)
-        ui_show_toast(mut ui, "Freehand Ink", if on { "Ink mode ON — drag to draw, right-click to erase" } else { "Ink mode OFF" })
+        ui.ink_ribbon_open = !ui.ink_ribbon_open
+        ui.app.canvas.ink_mode = ui.ink_ribbon_open
+        if ui.ink_ribbon_open {
+            ui.flowchart_ribbon_open = false
+            ui.active_flow_tool = FlowRibbonTool.Select
+            ui.connect_from_card_id = ""
+            ui.canvas_board.view_mode = vitae_doc.CanvasViewMode.Canvas
+            ui.app.status_message = "Ink ribbon — pick color, size, tool & draw"
+        } else {
+            ui.world_ink_dragging = false
+            ui.active_world_stroke = .None
+            ui.app.status_message = "Ink mode OFF"
+        }
         return
     }
     if action_id == ACTION_TOGGLE_THEME {
@@ -926,7 +1048,21 @@ pub fn action_dispatch(hwnd: u64, mut ui: RuntimeUiState, action_id: u32) needs 
                 }
             }
 
-            let _ = app_insert_video_clip_block(mut ui.app, mp4_path.clone(), thumb_path, dur_ms)
+            let _ = app_insert_video_clip_block(mut ui.app, mp4_path.clone(), thumb_path.clone(), dur_ms)
+            let cy = 48.0 + (ui.canvas_board.cards.len().to_f64() * 24.0)
+            let vid_id = vitae_doc.canvas_add_video_card(
+                mut ui.canvas_board,
+                60.0,
+                cy,
+                cap_w.to_u32(),
+                cap_h.to_u32(),
+                dur_ms,
+                thumb_path,
+                mp4_path.clone(),
+                "Recording (${cap_w}x${cap_h})",
+            )
+            ui.selected_card_id = vid_id
+            ui.last_edit_kind = LAST_EDIT_CANVAS
             ui.rec_output_path = ""
             ui.rec_thumb_path = ""
             ui.rec_start_tick_ms = 0u64

@@ -67,12 +67,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         }
         return rc
     }
+    // CLI fast-path: render real GDI visual pixel proofs (Canvas + Flowchart Ribbon, Ink + Settings).
+    match cli_find_render_dogfood_proof(args.view_of()) {
+        .Some(out_dir) => {
+            let rc = provide { std.Unsafe } {
+                provide { BnGdiWin32, BnRibbonGdi, BnActionWin32, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+                    run_render_dogfood_proof(out_dir)
+                }
+            }
+            return rc
+        }
+        .None => {}
+    }
 
     provide { std.Unsafe } {
         provide {
             BnWin32Ui,
             BnWndProcSym,
             BnGdiWin32,
+            BnRibbonGdi,
             BnActionWin32,
             BnSapiWinApi,
             BnSapiVtbl,
