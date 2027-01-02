@@ -1,6 +1,6 @@
 Package {
     name: "blood_notes",
-    version: "27.1.1",
+    version: "27.1.2",
     entry: "blood_notes.main",
     caps: [.Fs, .Env, .Stdio, .Random],
     test_caps: [.Fs, .Env, .Stdio, .Random],
@@ -57,6 +57,7 @@ Package {
             "DragFinish",
             "DragQueryFileW",
             "DrawTextW",
+            "DwmFlush",
             "DwmSetWindowAttribute",
             "Ellipse",
             "EndPaint",
@@ -69,6 +70,7 @@ Package {
             "GetCommandLineW",
             "GetDC",
             "GetFileAttributesW",
+            "GetForegroundWindow",
             "GetKeyState",
             "GetLastError",
             "GetMessageW",

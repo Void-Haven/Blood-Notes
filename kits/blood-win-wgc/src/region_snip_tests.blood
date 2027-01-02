@@ -95,7 +95,7 @@ test "rs_compute_canvas_card_size_aspect_ratio" {
 }
 
 test "rs_capture_virtual_desktop_bgra_live" {
-    provide { RegionSnipWin32, std.Unsafe } {
+    provide { RegionSnipWin32, RegionSnipDxgiComVtbl, RegionSnipDxgiWinApi, std.Unsafe } {
         match capture_virtual_desktop_bgra() {
             Result.Ok((vb, bgra)) => {
                 assert(vb.width > 0i32 && vb.height > 0i32)
@@ -109,6 +109,90 @@ test "rs_capture_virtual_desktop_bgra_live" {
                 }
             },
             Result.Err(_) => assert(false),
+        }
+    }
+}
+
+test "rs_capture_synthetic_magenta_window_wysiwyg" {
+    provide { RegionSnipWin32, RegionSnipWndProcSym, RegionSnipDxgiComVtbl, RegionSnipDxgiWinApi, std.Unsafe } {
+        let cls_name = rs_str_to_utf16z("BloodNotesMagentaProofWin")
+        let title = rs_str_to_utf16z("MagentaProof")
+        let hinst = RegionSnipWin32.get_module_handle_w(0u64)
+        // Bright magenta COLORREF 0x00FF00FF (R=255, G=0, B=255)
+        let magenta_brush = RegionSnipWin32.create_solid_brush(0x00FF00FFu32)
+        let cls_ptr = RegionSnipWin32.ptr_of_u16(cls_name.view_of(), 0i32, 0u64)
+        let wc = RsWndClassExW {
+            cb_size: 80u32,
+            style: 0u32,
+            wnd_proc: RegionSnipWndProcSym.wnd_proc().raw(),
+            cb_cls_extra: 0i32,
+            cb_wnd_extra: 0i32,
+            h_instance: hinst,
+            h_icon: 0u64,
+            h_cursor: 0u64,
+            h_br_background: magenta_brush,
+            menu_name: 0u64,
+            class_name: cls_ptr,
+            h_icon_sm: 0u64,
+        }
+        let atom = RegionSnipWin32.register_class_ex_w(wc)
+        let cls_ok = atom != 0u16 || RegionSnipWin32.get_last_error() == RS_ERROR_CLASS_ALREADY_EXISTS
+        assert(cls_ok)
+
+        let hwnd = RegionSnipWin32.create_window_ex_w(
+            RS_WS_EX_TOPMOST | RS_WS_EX_TOOLWINDOW,
+            cls_name.view_of(),
+            title.view_of(),
+            RS_WS_POPUP | RS_WS_VISIBLE,
+            220i32,
+            220i32,
+            200i32,
+            200i32,
+            0u64,
+            0u64,
+            hinst,
+            0u64,
+        )
+        assert(hwnd != 0u64)
+        let _ = RegionSnipWin32.set_window_pos(hwnd, 0xFFFFFFFFFFFFFFFFu64, 220i32, 220i32, 200i32, 200i32, 0x0040u32)
+        let _ = RegionSnipWin32.show_window(hwnd, 5i32)
+        let _ = RegionSnipWin32.update_window(hwnd)
+        let hdc = RegionSnipWin32.get_dc(hwnd)
+        if hdc != 0u64 {
+            let rc = RsRect { left: 0i32, top: 0i32, right: 200i32, bottom: 200i32 }
+            let _ = RegionSnipWin32.fill_rect(hdc, rc, magenta_brush)
+            let _ = RegionSnipWin32.release_dc(hwnd, hdc)
+        }
+        let msg_buf = Vec.filled<u8>(48u64, 0u8)
+        while RegionSnipWin32.peek_message_w(msg_buf.view_of(), 0u64, 0u32, 0u32, RS_PM_REMOVE) != 0i32 {
+            let _ = RegionSnipWin32.translate_message(msg_buf.view_of())
+            let _ = RegionSnipWin32.dispatch_message_w(msg_buf.view_of())
+        }
+        let _ = RegionSnipWin32.gdi_flush()
+        RegionSnipDxgiWinApi.sleep(80u32)
+
+        match capture_virtual_desktop_bgra() {
+            Result.Ok((vb, bgra)) => {
+                let sel = SnipRect { x: 260i32, y: 260i32, width: 80i32, height: 80i32 }
+                match crop_virtual_bgra_region(bgra.view_of(), vb.width, vb.height, vb, sel) {
+                    Result.Ok(cropped) => {
+                        let cx: u64 = 40u64
+                        let cy: u64 = 40u64
+                        let idx = (cy * 80u64 + cx) * 4u64
+                        let b = cropped[idx + 0u64]
+                        let g = cropped[idx + 1u64]
+                        let r = cropped[idx + 2u64]
+                        assert(r >= 250u8 && g <= 5u8 && b >= 250u8)
+                    },
+                    Result.Err(_) => assert(false),
+                }
+            },
+            Result.Err(_) => assert(false),
+        }
+
+        let _ = RegionSnipWin32.destroy_window(hwnd)
+        if magenta_brush != 0u64 {
+            let _ = RegionSnipWin32.delete_object(magenta_brush)
         }
     }
 }

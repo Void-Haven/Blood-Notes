@@ -21,6 +21,7 @@ pub const GMEM_MOVEABLE: u32 = 0x0002u32
 pub const SW_SHOWNORMAL: i32 = 1i32
 
 // Clipboard formats
+pub const CF_DIB: u32 = 8u32
 pub const CF_UNICODETEXT: u32 = 13u32
 pub const CF_HDROP: u32 = 15u32
 pub const CF_DIBV5: u32 = 17u32
@@ -133,6 +134,7 @@ pub extern service ShellIoWinApi {
     fn GlobalSize(hmem: u64) -> u64 = "GlobalSize"
     fn GlobalFree(hmem: u64) -> u64 = "GlobalFree"
     fn Sleep(ms: u32) = "Sleep"
+    fn memcpy_from_slice(dst: u64, @ptr src: [u8], count: u64) -> u64 = "memcpy"
 
     // Shell32 Drag-and-Drop & ShellExecuteW
     fn DragAcceptFiles(hwnd: u64, accept: i32) = "DragAcceptFiles"
@@ -269,6 +271,124 @@ pub fn clipboard_has_format(format: u32) -> bool needs { ShellIoWinApi } {
         return false
     }
     ShellIoWinApi.IsClipboardFormatAvailable(format) != 0i32
+}
+
+priv fn shell_push_i32_le(mut buf: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    buf.push((u & 0xFFu32).to_u8())
+    buf.push(((u >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((u >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((u >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn shell_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+/// Build a bottom-up (`biHeight = +height`) 32-bpp `BI_RGB` `CF_DIB` buffer from top-down BGRA pixels.
+/// Normalizes alpha to `0xFF` on every pixel for maximum Windows app compatibility.
+pub fn build_cf_dib_bottom_up(top_down_bgra: [u8], width: i32, height: i32) -> Result<Vec<u8>, str> {
+    if width <= 0i32 || height <= 0i32 {
+        return Result.Err("CF_DIB dimensions must be positive")
+    }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let row_bytes = w_u * 4u64
+    let img_bytes = row_bytes * h_u
+    if top_down_bgra.len() < img_bytes {
+        return Result.Err("CF_DIB source BGRA buffer is smaller than width * height * 4")
+    }
+    let out = Vec.with_capacity<u8>(40u64 + img_bytes)
+    // 40-byte BITMAPINFOHEADER
+    shell_push_i32_le(mut out, 40i32)                  // biSize
+    shell_push_i32_le(mut out, width)                  // biWidth
+    shell_push_i32_le(mut out, height)                 // biHeight (POSITIVE = bottom-up)
+    shell_push_u16_le(mut out, 1u16)                   // biPlanes
+    shell_push_u16_le(mut out, 32u16)                  // biBitCount
+    shell_push_i32_le(mut out, 0i32)                   // biCompression (BI_RGB)
+    shell_push_i32_le(mut out, img_bytes.to_i32())     // biSizeImage
+    shell_push_i32_le(mut out, 0i32)                   // biXPelsPerMeter
+    shell_push_i32_le(mut out, 0i32)                   // biYPelsPerMeter
+    shell_push_i32_le(mut out, 0i32)                   // biClrUsed
+    shell_push_i32_le(mut out, 0i32)                   // biClrImportant
+
+    let dst_row: u64 = 0u64
+    while dst_row < h_u {
+        let src_row = h_u - 1u64 - dst_row
+        let base = src_row * row_bytes
+        let x: u64 = 0u64
+        while x < w_u {
+            let p = base + x * 4u64
+            out.push(top_down_bgra[p + 0u64])
+            out.push(top_down_bgra[p + 1u64])
+            out.push(top_down_bgra[p + 2u64])
+            out.push(0xFFu8)
+            x += 1u64
+        }
+        dst_row += 1u64
+    }
+    Result.Ok(out)
+}
+
+/// Place a screenshot onto the Windows clipboard as bottom-up `CF_DIB` plus optional `"PNG"` format.
+/// Returns `true` if `CF_DIB` succeeded. Always closes the clipboard.
+pub fn clipboard_set_screenshot_image(
+    hwnd: u64,
+    top_down_bgra: [u8],
+    width: i32,
+    height: i32,
+    png_bytes: [u8],
+) -> bool needs { ShellIoWinApi, std.Unsafe } {
+    let dib = match build_cf_dib_bottom_up(top_down_bgra, width, height) {
+        Result.Ok(b) => b,
+        Result.Err(_) => return false,
+    }
+    if !open_clipboard_bounded(hwnd) {
+        return false
+    }
+    let _ = ShellIoWinApi.EmptyClipboard()
+
+    let dib_ok = false
+    let dib_len = dib.len()
+    let h_dib = ShellIoWinApi.GlobalAlloc(GMEM_MOVEABLE, dib_len)
+    if h_dib != 0u64 {
+        let ptr_dib = ShellIoWinApi.GlobalLock(h_dib)
+        if ptr_dib != 0u64 {
+            let _ = ShellIoWinApi.memcpy_from_slice(ptr_dib, dib.view_of(), dib_len)
+            let _ = ShellIoWinApi.GlobalUnlock(h_dib)
+            if ShellIoWinApi.SetClipboardData(CF_DIB, h_dib) != 0u64 {
+                dib_ok = true
+            } else {
+                let _ = ShellIoWinApi.GlobalFree(h_dib)
+            }
+        } else {
+            let _ = ShellIoWinApi.GlobalFree(h_dib)
+        }
+    }
+
+    if png_bytes.len() > 0u64 {
+        let png_fmt = register_png_clipboard_format()
+        if png_fmt != 0u32 {
+            let png_len = png_bytes.len()
+            let h_png = ShellIoWinApi.GlobalAlloc(GMEM_MOVEABLE, png_len)
+            if h_png != 0u64 {
+                let ptr_png = ShellIoWinApi.GlobalLock(h_png)
+                if ptr_png != 0u64 {
+                    let _ = ShellIoWinApi.memcpy_from_slice(ptr_png, png_bytes, png_len)
+                    let _ = ShellIoWinApi.GlobalUnlock(h_png)
+                    if ShellIoWinApi.SetClipboardData(png_fmt, h_png) == 0u64 {
+                        let _ = ShellIoWinApi.GlobalFree(h_png)
+                    }
+                } else {
+                    let _ = ShellIoWinApi.GlobalFree(h_png)
+                }
+            }
+        }
+    }
+
+    let _ = ShellIoWinApi.CloseClipboard()
+    dib_ok
 }
 
 // ---- 2. Drag-and-Drop (`WM_DROPFILES` + `IDropTarget` Single-EXE Scaffolding) ----

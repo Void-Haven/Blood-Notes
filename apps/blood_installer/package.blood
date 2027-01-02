@@ -1,6 +1,6 @@
 Package {
     name: "blood_installer",
-    version: "27.1.1",
+    version: "27.1.2",
     entry: "blood_installer.main",
     caps: [.Fs, .Env, .Stdio],
     test_caps: [.Fs, .Env],

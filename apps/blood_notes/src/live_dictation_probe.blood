@@ -22,6 +22,8 @@ priv fn probe_writeln(s: str) needs { std.sys.Stdio } {
 priv fn probe_dispatch_screenshot_card(ctx: u64) -> u32 needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe,
 } {
     if ctx == 0u64 || sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {

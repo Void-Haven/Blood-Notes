@@ -230,6 +230,8 @@ pub fn apply_snip_result_to_ui(mut ui: RuntimeUiState, snip: blood_win_wgc.SnipR
 pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, std.Unsafe,
 } {
     if ui.snip_in_progress {
@@ -242,11 +244,17 @@ pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
         }
         ui.snip_in_progress = true
         dictation_set_command_busy(ui.dictation_ctx, true)
-        let _ = BnWin32Ui.ShowWindow(hwnd, 0i32)
-        BnSapiWinApi.Sleep(120u32)
+        let should_hide = BnWin32Ui.GetForegroundWindow() == hwnd
+        if should_hide {
+            let _ = BnWin32Ui.ShowWindow(hwnd, 0i32)
+            let _ = BnWin32Ui.DwmFlush()
+            BnSapiWinApi.Sleep(220u32)
+        }
         let snip = blood_win_wgc.capture_region_interactive(0u64)
-        let _ = BnWin32Ui.ShowWindow(hwnd, 5i32)
-        let _ = BnWin32Ui.SetForegroundWindow(hwnd)
+        if should_hide {
+            let _ = BnWin32Ui.ShowWindow(hwnd, 5i32)
+            let _ = BnWin32Ui.SetForegroundWindow(hwnd)
+        }
         let _ = BnWin32Ui.InvalidateRect(hwnd, 0u64, 0i32)
         dictation_drain_command(ui.dictation_ctx, ACTION_SCREENSHOT.to_u64())
         ui.last_snip_end_tick = BnSapiWinApi.GetTickCount64()
@@ -270,8 +278,24 @@ pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
                 let _ = blood_win_storage.ensure_dir_all(base_dir)
                 let qpc = blood_win_storage.qpc_now()
                 let out_path = "${base_dir}\\cap_${qpc}.png"
-                let _ = insert_captured_bgra_onto_canvas(mut ui, snip.bgra.clone(), snip.rect.width, snip.rect.height, out_path.clone())
-                let _ = spawn_bg_png_save(snip.bgra.view_of(), snip.rect.width, snip.rect.height, out_path, 0u64)
+                let w = snip.rect.width
+                let h = snip.rect.height
+                let png_bytes = match blood_win_wgc.encode_fast_png_bgra(snip.bgra.view_of(), w, h, w * 4i32) {
+                    Result.Ok(b) => b,
+                    Result.Err(_) => Vec.new<u8>(),
+                }
+                let clip_ok = blood_win_shell.clipboard_set_screenshot_image(
+                    hwnd,
+                    snip.bgra.view_of(),
+                    w,
+                    h,
+                    png_bytes.view_of(),
+                )
+                let _ = spawn_bg_png_save(snip.bgra.view_of(), w, h, out_path.clone(), 0u64)
+                let _ = insert_captured_bgra_onto_canvas(mut ui, snip.bgra, w, h, out_path.clone())
+                if clip_ok {
+                    ui_show_toast(mut ui, "Screenshot Copied (${w}x${h})", "Copied to clipboard | ${out_path}")
+                }
                 return
             }
         }
@@ -302,11 +326,11 @@ pub fn action_capture_screenshot(hwnd: u64, mut ui: RuntimeUiState) needs {
     let qpc = blood_win_storage.qpc_now()
     let out_path = "${base_dir}\\cap_${qpc}.png"
 
-    // Optimistic preview insert (< 25ms UI thread block!) via per-card LRU cache
-    let _ = insert_captured_bgra_onto_canvas(mut ui, bgra.clone(), cap_w, cap_h, out_path.clone())
+    // Offload PNG encode + atomic write to background worker thread before moving bgra
+    let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, out_path.clone(), 0u64)
 
-    // Offload PNG encode + atomic write to background worker thread
-    let _ = spawn_bg_png_save(bgra.view_of(), cap_w, cap_h, out_path, 0u64)
+    // Optimistic preview insert (< 25ms UI thread block!) via per-card LRU cache
+    let _ = insert_captured_bgra_onto_canvas(mut ui, bgra, cap_w, cap_h, out_path)
 }
 
 // ---- CLI Benchmark: --bench-screenshot ----

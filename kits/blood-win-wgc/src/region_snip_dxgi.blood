@@ -1,0 +1,333 @@
+/// Isolated DXGI Desktop Duplication primary snapshot helper for `blood_win_wgc`.
+/// Strictly separates `@indirect` COM vtable calls (`RegionSnipDxgiComVtbl`) from
+/// direct D3D11/Kernel32 imports (`RegionSnipDxgiWinApi`) and `@export` callbacks (Guard #2).
+namespace blood_win_wgc
+
+@repr(C) @derive(Copy)
+pub struct RsDxgiGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+@repr(C) @derive(Copy)
+pub struct RsTex2DDesc {
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u32,
+    pub array_size: u32,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct RsMappedSubresource {
+    pub p_data: u64,
+    pub row_pitch: u32,
+    pub depth_pitch: u32,
+}
+
+priv fn rs_guid(
+    d1: u32, d2: u16, d3: u16,
+    b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8,
+) -> RsDxgiGuid {
+    RsDxgiGuid { data1: d1, data2: d2, data3: d3, data4: [b0, b1, b2, b3, b4, b5, b6, b7] }
+}
+
+priv fn rs_iid_idxgi_device() -> RsDxgiGuid {
+    rs_guid(0x54ec77fau32, 0x1377u16, 0x44e6u16, 0x8cu8, 0x32u8, 0x88u8, 0xfdu8, 0x5fu8, 0x44u8, 0xc8u8, 0x4cu8)
+}
+priv fn rs_iid_idxgi_adapter() -> RsDxgiGuid {
+    rs_guid(0x2411e7e1u32, 0x12acu16, 0x4ccfu16, 0xbdu8, 0x14u8, 0x97u8, 0x98u8, 0xe8u8, 0x53u8, 0x4du8, 0xc0u8)
+}
+priv fn rs_iid_idxgi_output1() -> RsDxgiGuid {
+    rs_guid(0x00cddea8u32, 0x939bu16, 0x4b83u16, 0xa3u8, 0x40u8, 0xa6u8, 0x85u8, 0x22u8, 0x66u8, 0x66u8, 0xccu8)
+}
+priv fn rs_iid_id3d11_texture2d() -> RsDxgiGuid {
+    rs_guid(0x6f15aaf2u32, 0xd208u16, 0x4e89u16, 0x9au8, 0xb4u8, 0x48u8, 0x95u8, 0x35u8, 0xd3u8, 0x4fu8, 0x9cu8)
+}
+
+// ---- Strictly Isolated @indirect COM Vtable Service ----
+pub extern service RegionSnipDxgiComVtbl {
+    @indirect fn query_interface(fp: u64, obj: u64, riid: RsDxgiGuid, mut out_ppv: u64) -> i32
+    @indirect fn release(fp: u64, obj: u64) -> u32
+    @indirect fn dxgi_device_get_parent(fp: u64, obj: u64, riid: RsDxgiGuid, mut out_parent: u64) -> i32
+    @indirect fn dxgi_adapter_enum_outputs(fp: u64, obj: u64, idx: u32, mut out_output: u64) -> i32
+    @indirect fn dxgi_output1_duplicate_output(fp: u64, obj: u64, device: u64, mut out_dupl: u64) -> i32
+    @indirect fn dxgi_dupl_acquire_next_frame(fp: u64, obj: u64, timeout_ms: u32, @ptr frame_info: [u8], mut out_res: u64) -> i32
+    @indirect fn dxgi_dupl_release_frame(fp: u64, obj: u64) -> i32
+    @indirect fn d3d11_tex2d_get_desc(fp: u64, obj: u64, mut out_desc: RsTex2DDesc)
+    @indirect fn d3d11_device_create_texture2d(fp: u64, obj: u64, desc: RsTex2DDesc, init_data: u64, mut out_tex: u64) -> i32
+    @indirect fn d3d11_ctx_copy_resource(fp: u64, obj: u64, dst: u64, src: u64)
+    @indirect fn d3d11_ctx_map(fp: u64, obj: u64, res: u64, subres: u32, map_type: u32, flags: u32, mut out_mapped: RsMappedSubresource) -> i32
+    @indirect fn d3d11_ctx_unmap(fp: u64, obj: u64, res: u64, subres: u32)
+}
+
+// ---- Strictly Isolated Direct D3D11 / Kernel32 / CRT Imports ----
+pub extern service RegionSnipDxgiWinApi {
+    fn d3d11_create_device(
+        adapter: u64,
+        driver_type: u32,
+        software: u64,
+        flags: u32,
+        feature_levels_ptr: u64,
+        feature_levels_count: u32,
+        sdk_version: u32,
+        mut out_device: u64,
+        mut out_feature_level: u32,
+        mut out_context: u64,
+    ) -> i32 = "D3D11CreateDevice"
+    fn sleep(ms: u32) = "Sleep"
+    fn memcpy(dst: u64, src: u64, count: u64) -> u64 = "memcpy"
+    fn ptr_of_u8(@ptr buf: [u8], val: i32, count: u64) -> u64 = "memset"
+}
+
+priv fn dxgi_vtbl_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(obj))
+    std.ffi.Ptr.read<u64>(std.ffi.Ptr.from_raw<u64>(vtbl + slot * 8u64))
+}
+
+priv fn dxgi_release(obj: u64) needs { RegionSnipDxgiComVtbl, std.Unsafe } {
+    if obj != 0u64 {
+        let fp = dxgi_vtbl_slot(obj, 2u64)
+        let _ = RegionSnipDxgiComVtbl.release(fp, obj)
+    }
+}
+
+priv const RS_DXGI_ERROR_WAIT_TIMEOUT: i32 = -2005270489i32 // 0x887A0027
+priv const RS_D3D_DRIVER_TYPE_HARDWARE: u32 = 1u32
+priv const RS_D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20u32
+priv const RS_D3D11_SDK_VERSION: u32 = 7u32
+priv const RS_D3D11_USAGE_STAGING: u32 = 3u32
+priv const RS_D3D11_CPU_ACCESS_READ: u32 = 0x20000u32
+priv const RS_D3D11_MAP_READ: u32 = 1u32
+
+/// Primary-monitor DXGI Desktop Duplication snapshot returning top-down BGRA bytes.
+/// Retries AcquireNextFrame up to 3 times on timeout or AccumulatedFrames == 0.
+pub fn rs_dxgi_capture_primary_bgra(expected_w: i32, expected_h: i32) -> Result<Vec<u8>, str> needs {
+    RegionSnipDxgiComVtbl, RegionSnipDxgiWinApi, std.Unsafe
+} {
+    if expected_w <= 0i32 || expected_h <= 0i32 {
+        return Result.Err("dxgi: non-positive dimensions")
+    }
+    let dev: u64 = 0u64
+    let ctx: u64 = 0u64
+    let fl: u32 = 0u32
+    let hr = RegionSnipDxgiWinApi.d3d11_create_device(
+        0u64,
+        RS_D3D_DRIVER_TYPE_HARDWARE,
+        0u64,
+        RS_D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        0u64,
+        0u32,
+        RS_D3D11_SDK_VERSION,
+        mut dev,
+        mut fl,
+        mut ctx,
+    )
+    if hr < 0i32 || dev == 0u64 || ctx == 0u64 {
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: D3D11CreateDevice failed")
+    }
+
+    let dxgi_dev: u64 = 0u64
+    let hr_qi = RegionSnipDxgiComVtbl.query_interface(dxgi_vtbl_slot(dev, 0u64), dev, rs_iid_idxgi_device(), mut dxgi_dev)
+    if hr_qi < 0i32 || dxgi_dev == 0u64 {
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: QI IDXGIDevice failed")
+    }
+
+    let adapter: u64 = 0u64
+    let hr_ad = RegionSnipDxgiComVtbl.dxgi_device_get_parent(dxgi_vtbl_slot(dxgi_dev, 6u64), dxgi_dev, rs_iid_idxgi_adapter(), mut adapter)
+    if hr_ad < 0i32 || adapter == 0u64 {
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: GetParent IDXGIAdapter failed")
+    }
+
+    let output0: u64 = 0u64
+    let hr_out = RegionSnipDxgiComVtbl.dxgi_adapter_enum_outputs(dxgi_vtbl_slot(adapter, 7u64), adapter, 0u32, mut output0)
+    if hr_out < 0i32 || output0 == 0u64 {
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: EnumOutputs(0) failed")
+    }
+
+    let output1: u64 = 0u64
+    let hr_o1 = RegionSnipDxgiComVtbl.query_interface(dxgi_vtbl_slot(output0, 0u64), output0, rs_iid_idxgi_output1(), mut output1)
+    dxgi_release(output0)
+    if hr_o1 < 0i32 || output1 == 0u64 {
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: QI IDXGIOutput1 failed")
+    }
+
+    let dupl: u64 = 0u64
+    let hr_dup = RegionSnipDxgiComVtbl.dxgi_output1_duplicate_output(dxgi_vtbl_slot(output1, 22u64), output1, dev, mut dupl)
+    dxgi_release(output1)
+    if hr_dup < 0i32 || dupl == 0u64 {
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: DuplicateOutput failed")
+    }
+
+    // DXGI_OUTDUPL_FRAME_INFO is 48 bytes; AccumulatedFrames is u32 at offset 20.
+    let frame_info = Vec.filled<u8>(48u64, 0u8)
+    let res: u64 = 0u64
+    let acquired = false
+    let attempt: u32 = 0u32
+    while attempt < 3u32 {
+        res = 0u64
+        let hr_acq = RegionSnipDxgiComVtbl.dxgi_dupl_acquire_next_frame(
+            dxgi_vtbl_slot(dupl, 8u64),
+            dupl,
+            500u32,
+            frame_info.view_of(),
+            mut res,
+        )
+        if hr_acq == 0i32 && res != 0u64 {
+            let fi_base = RegionSnipDxgiWinApi.ptr_of_u8(frame_info.view_of(), 0i32, 0u64)
+            let accum = std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(fi_base + 20u64))
+            if accum > 0u32 || attempt == 2u32 {
+                acquired = true
+                break
+            }
+            dxgi_release(res)
+            res = 0u64
+            let _ = RegionSnipDxgiComVtbl.dxgi_dupl_release_frame(dxgi_vtbl_slot(dupl, 14u64), dupl)
+            RegionSnipDxgiWinApi.sleep(25u32)
+        } else if hr_acq == RS_DXGI_ERROR_WAIT_TIMEOUT {
+            RegionSnipDxgiWinApi.sleep(25u32)
+        } else {
+            break
+        }
+        attempt += 1u32
+    }
+
+    if !acquired || res == 0u64 {
+        dxgi_release(dupl)
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: AcquireNextFrame failed or timed out")
+    }
+
+    let tex: u64 = 0u64
+    let hr_t = RegionSnipDxgiComVtbl.query_interface(dxgi_vtbl_slot(res, 0u64), res, rs_iid_id3d11_texture2d(), mut tex)
+    dxgi_release(res)
+    if hr_t < 0i32 || tex == 0u64 {
+        let _ = RegionSnipDxgiComVtbl.dxgi_dupl_release_frame(dxgi_vtbl_slot(dupl, 14u64), dupl)
+        dxgi_release(dupl)
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: QI ID3D11Texture2D failed")
+    }
+
+    let desc = RsTex2DDesc {
+        width: 0u32, height: 0u32, mip_levels: 0u32, array_size: 0u32,
+        format: 0u32, sample_count: 0u32, sample_quality: 0u32,
+        usage: 0u32, bind_flags: 0u32, cpu_access_flags: 0u32, misc_flags: 0u32,
+    }
+    RegionSnipDxgiComVtbl.d3d11_tex2d_get_desc(dxgi_vtbl_slot(tex, 10u64), tex, mut desc)
+    if desc.width.to_i32() != expected_w || desc.height.to_i32() != expected_h {
+        dxgi_release(tex)
+        let _ = RegionSnipDxgiComVtbl.dxgi_dupl_release_frame(dxgi_vtbl_slot(dupl, 14u64), dupl)
+        dxgi_release(dupl)
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: desktop texture size mismatch")
+    }
+
+    let staging_desc = RsTex2DDesc {
+        width: desc.width,
+        height: desc.height,
+        mip_levels: 1u32,
+        array_size: 1u32,
+        format: desc.format,
+        sample_count: 1u32,
+        sample_quality: 0u32,
+        usage: RS_D3D11_USAGE_STAGING,
+        bind_flags: 0u32,
+        cpu_access_flags: RS_D3D11_CPU_ACCESS_READ,
+        misc_flags: 0u32,
+    }
+    let staging: u64 = 0u64
+    let hr_st = RegionSnipDxgiComVtbl.d3d11_device_create_texture2d(
+        dxgi_vtbl_slot(dev, 5u64),
+        dev,
+        staging_desc,
+        0u64,
+        mut staging,
+    )
+    if hr_st < 0i32 || staging == 0u64 {
+        dxgi_release(tex)
+        let _ = RegionSnipDxgiComVtbl.dxgi_dupl_release_frame(dxgi_vtbl_slot(dupl, 14u64), dupl)
+        dxgi_release(dupl)
+        dxgi_release(adapter)
+        dxgi_release(dxgi_dev)
+        dxgi_release(ctx)
+        dxgi_release(dev)
+        return Result.Err("dxgi: CreateTexture2D staging failed")
+    }
+
+    RegionSnipDxgiComVtbl.d3d11_ctx_copy_resource(dxgi_vtbl_slot(ctx, 47u64), ctx, staging, tex)
+
+    let mapped = RsMappedSubresource { p_data: 0u64, row_pitch: 0u32, depth_pitch: 0u32 }
+    let hr_map = RegionSnipDxgiComVtbl.d3d11_ctx_map(dxgi_vtbl_slot(ctx, 14u64), ctx, staging, 0u32, RS_D3D11_MAP_READ, 0u32, mut mapped)
+    let out = Vec.new<u8>()
+    let ok = false
+    if hr_map == 0i32 && mapped.p_data != 0u64 {
+        let row_bytes = expected_w.to_u64() * 4u64
+        let total_bytes = row_bytes * expected_h.to_u64()
+        out = Vec.filled<u8>(total_bytes, 0u8)
+        let dst_base = RegionSnipDxgiWinApi.ptr_of_u8(out.view_of(), 0i32, 0u64)
+        let pitch = mapped.row_pitch.to_u64()
+        for row in 0u64..expected_h.to_u64() {
+            let s_row = mapped.p_data + row * pitch
+            let d_row = dst_base + row * row_bytes
+            let _ = RegionSnipDxgiWinApi.memcpy(d_row, s_row, row_bytes)
+        }
+        let pixels = expected_w.to_u64() * expected_h.to_u64()
+        for i in 0u64..pixels {
+            let p = dst_base + i * 4u64
+            let v = std.ffi.Ptr.read<u32>(std.ffi.Ptr.from_raw<u32>(p))
+            std.ffi.MutPtr.write<u32>(std.ffi.MutPtr.from_raw<u32>(p), v | 0xFF000000u32)
+        }
+        RegionSnipDxgiComVtbl.d3d11_ctx_unmap(dxgi_vtbl_slot(ctx, 15u64), ctx, staging, 0u32)
+        ok = true
+    }
+
+    dxgi_release(staging)
+    dxgi_release(tex)
+    let _ = RegionSnipDxgiComVtbl.dxgi_dupl_release_frame(dxgi_vtbl_slot(dupl, 14u64), dupl)
+    dxgi_release(dupl)
+    dxgi_release(adapter)
+    dxgi_release(dxgi_dev)
+    dxgi_release(ctx)
+    dxgi_release(dev)
+
+    if !ok {
+        return Result.Err("dxgi: Map staging texture failed")
+    }
+    Result.Ok(out)
+}

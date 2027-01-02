@@ -39,6 +39,8 @@ priv fn map_keyboard_shortcut(vk: u64, ctrl: bool, shift: bool) -> i32 {
 priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_flags: u64) needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
     blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
@@ -142,6 +144,8 @@ priv fn dispatch_keydown_event(hwnd: u64, mut ui: RuntimeUiState, vk: u64, mod_f
 priv fn dispatch_hotkey_event(hwnd: u64, mut ui: RuntimeUiState, hk_id: u64) needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.GfxWinApi,
     blood_win_webview.YtWinHttp, blood_win_webview.YtSym,
@@ -167,6 +171,8 @@ priv fn dispatch_hotkey_event(hwnd: u64, mut ui: RuntimeUiState, hk_id: u64) nee
 priv fn drain_mailbox_events(hwnd: u64, mb: u64, mut ui: RuntimeUiState) -> bool needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
     blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,
@@ -386,6 +392,8 @@ pub fn run_interactive_gui() -> u8 needs {
     BnWin32Ui, BnWndProcSym, BnGdiWin32, BnRibbonGdi, BnActionWin32, BnIconWin32,
     BnSapiWinApi, BnSapiVtbl, BnSapiThreadSym, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
     blood_win_text.WicExifComVtbl, blood_win_text.WicExifWinApi,
     blood_win_text.GfxComVtbl, blood_win_text.GfxWinApi,

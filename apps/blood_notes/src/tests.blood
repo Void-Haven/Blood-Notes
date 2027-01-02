@@ -593,6 +593,8 @@ test "voice_command_debounce_and_snip_reentrancy_guard" {
         provide {
             BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
             blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+        blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+        blood_win_shell.ShellIoWinApi,
             blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt,
         } {
             action_capture_screenshot(0u64, mut ui)
