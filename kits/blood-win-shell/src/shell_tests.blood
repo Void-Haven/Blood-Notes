@@ -314,6 +314,7 @@ test "overlay_virtual_desktop_clamping_and_reversed_drag" {
 // ============================================================================
 
 test "shell_io_clipboard_format_names_and_backoff" {
+    assert(CF_DIB == 8u32)
     assert(clipboard_format_name(ClipboardFormatKind.UnicodeText) == "CF_UNICODETEXT")
     assert(clipboard_format_name(ClipboardFormatKind.DibV5) == "CF_DIBV5")
     assert(clipboard_format_name(ClipboardFormatKind.HDrop) == "CF_HDROP")
@@ -327,6 +328,34 @@ test "shell_io_clipboard_format_names_and_backoff" {
     assert(clipboard_backoff_ms(4u32) == 80u32)
     assert(clipboard_backoff_ms(5u32) == 160u32)
     assert(clipboard_backoff_ms(12u32) == 160u32)
+}
+
+test "shell_io_build_cf_dib_bottom_up_flips_rows_and_normalizes_alpha" {
+    // 2x2 top-down BGRA: row 0 = red (0,0,255,0x22), row 1 = blue (255,0,0,0x44)
+    let src = Vec.with_capacity<u8>(16u64)
+    // row 0 (red)
+    src.push(0u8); src.push(0u8); src.push(255u8); src.push(0x22u8)
+    src.push(0u8); src.push(0u8); src.push(255u8); src.push(0x22u8)
+    // row 1 (blue)
+    src.push(255u8); src.push(0u8); src.push(0u8); src.push(0x44u8)
+    src.push(255u8); src.push(0u8); src.push(0u8); src.push(0x44u8)
+
+    match build_cf_dib_bottom_up(src.view_of(), 2i32, 2i32) {
+        Result.Ok(dib) => {
+            assert(dib.len() == 56u64)
+            // biSize == 40
+            assert(dib[0u64] == 40u8 && dib[1u64] == 0u8 && dib[2u64] == 0u8 && dib[3u64] == 0u8)
+            // biWidth == 2
+            assert(dib[4u64] == 2u8 && dib[5u64] == 0u8 && dib[6u64] == 0u8 && dib[7u64] == 0u8)
+            // biHeight == +2 (bottom-up positive)
+            assert(dib[8u64] == 2u8 && dib[9u64] == 0u8 && dib[10u64] == 0u8 && dib[11u64] == 0u8)
+            // payload row 0 must be blue (B=255, G=0, R=0, A=255)
+            assert(dib[40u64] == 255u8 && dib[41u64] == 0u8 && dib[42u64] == 0u8 && dib[43u64] == 255u8)
+            // payload row 1 must be red (B=0, G=0, R=255, A=255)
+            assert(dib[48u64] == 0u8 && dib[49u64] == 0u8 && dib[50u64] == 255u8 && dib[51u64] == 255u8)
+        },
+        Result.Err(_) => assert(false),
+    }
 }
 
 test "shell_io_drop_target_vtbl_ptrs_non_zero" {

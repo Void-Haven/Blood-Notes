@@ -154,6 +154,7 @@ extern service BnWin32Ui {
     fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
     fn FindWindowW(@ptr lp_class_name: [u16], @ptr lp_window_name: [u16]) -> u64 = "FindWindowW";
     fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow";
     fn RegisterClassExW(@ptr wc: [u8]) -> u16 = "RegisterClassExW";
     fn CreateWindowExW(
         ex_style: u32,
@@ -182,6 +183,7 @@ extern service BnWin32Ui {
     fn PostQuitMessage(exit_code: i32) = "PostQuitMessage";
     fn InvalidateRect(hwnd: u64, lp_rect: u64, erase: i32) -> i32 = "InvalidateRect";
     fn DwmSetWindowAttribute(hwnd: u64, attr: u32, @ptr pv_attr: [u8], cb_attr: u32) -> i32 = "DwmSetWindowAttribute";
+    fn DwmFlush() -> i32 = "DwmFlush";
     fn FreeConsole() -> i32 = "FreeConsole";
     fn DragAcceptFiles(hwnd: u64, f_accept: i32) = "DragAcceptFiles";
     fn RegisterHotKey(hwnd: u64, id: i32, fs_modifiers: u32, vk: u32) -> i32 = "RegisterHotKey";

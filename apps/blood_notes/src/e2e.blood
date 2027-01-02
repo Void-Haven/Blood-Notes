@@ -260,6 +260,8 @@ priv fn e2e_println(msg: str) needs { std.sys.Stdio } {
 pub fn run_e2e_full() -> i32 needs {
     BnWin32Ui, BnActionWin32, BnGdiWin32, BnSapiWinApi, BnPngThreadSym,
     blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym,
+    blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi,
+    blood_win_shell.ShellIoWinApi,
     blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt, crypto.Crypto,
     blood_win_media.LiveMediaComVtbl, blood_win_media.LiveMediaWinApi, blood_win_media.LiveMediaThreadSym,
     blood_win_media.PlayerComVtbl, blood_win_media.PlayerWinApi,

@@ -162,8 +162,11 @@ pub extern service RegionSnipWin32 {
     fn translate_message(@ptr msg_buf: [u8]) -> i32 = "TranslateMessage"
     fn dispatch_message_w(@ptr msg_buf: [u8]) -> i64 = "DispatchMessageW"
     fn wait_message() -> i32 = "WaitMessage"
-    fn monitor_from_point(pt: RsPoint, flags: u32) -> u64 = "MonitorFromPoint"
+    fn monitor_from_point(packed_pt: u64, flags: u32) -> u64 = "MonitorFromPoint"
     fn get_monitor_info_w(hmon: u64, @ptr info_buf: [u8]) -> i32 = "GetMonitorInfoW"
+    fn get_cursor_pos(mut pt: RsPoint) -> i32 = "GetCursorPos"
+    fn set_window_pos(hwnd: u64, insert_after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn gdi_flush() -> i32 = "GdiFlush"
 
     fn get_process_heap() -> u64 = "GetProcessHeap"
     fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
@@ -411,21 +414,34 @@ priv fn rs_format_dims_utf16(w: i32, h: i32) -> Vec<u16> {
 
 // ---- 7. Fast Full-Virtual-Desktop Freeze Snapshot ----
 
-pub fn capture_virtual_desktop_bgra() -> Result<(SnipRect, Vec<u8>), str> needs { RegionSnipWin32, std.Unsafe } {
+pub fn capture_virtual_desktop_bgra() -> Result<(SnipRect, Vec<u8>), str> needs {
+    RegionSnipWin32, RegionSnipDxgiComVtbl, RegionSnipDxgiWinApi, std.Unsafe,
+} {
     let vx = RegionSnipWin32.get_system_metrics(RS_SM_XVIRTUALSCREEN)
     let vy = RegionSnipWin32.get_system_metrics(RS_SM_YVIRTUALSCREEN)
     let vw = RegionSnipWin32.get_system_metrics(RS_SM_CXVIRTUALSCREEN)
     let vh = RegionSnipWin32.get_system_metrics(RS_SM_CYVIRTUALSCREEN)
+    let primary_w = RegionSnipWin32.get_system_metrics(RS_SM_CXSCREEN)
+    let primary_h = RegionSnipWin32.get_system_metrics(RS_SM_CYSCREEN)
     if vw <= 0i32 || vh <= 0i32 {
         vx = 0i32
         vy = 0i32
-        vw = RegionSnipWin32.get_system_metrics(RS_SM_CXSCREEN)
-        vh = RegionSnipWin32.get_system_metrics(RS_SM_CYSCREEN)
+        vw = primary_w
+        vh = primary_h
     }
     if vw <= 0i32 || vh <= 0i32 {
         return Result.Err("GetSystemMetrics returned non-positive desktop dimensions")
     }
 
+    // DXGI Desktop Duplication primary path for single-monitor captures
+    if vx == 0i32 && vy == 0i32 && vw == primary_w && vh == primary_h {
+        match rs_dxgi_capture_primary_bgra(vw, vh) {
+            Result.Ok(dxgi_bgra) => return Result.Ok((SnipRect { x: vx, y: vy, width: vw, height: vh }, dxgi_bgra)),
+            Result.Err(_) => {}
+        }
+    }
+
+    let _ = RegionSnipWin32.gdi_flush()
     let screen_dc = RegionSnipWin32.get_dc(0u64)
     if screen_dc == 0u64 {
         return Result.Err("GetDC(NULL) failed")
@@ -590,8 +606,12 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
             return 0i64
         }
         if msg == RS_WM_LBUTTONDOWN {
-            let x = rs_lo16_signed(lparam)
-            let y = rs_hi16_signed(lparam)
+            let vx = rs_rd_u64(st + RS_ST_VX).to_i32()
+            let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
+            let spt = RsPoint { x: rs_lo16_signed(lparam) + vx, y: rs_hi16_signed(lparam) + vy }
+            let _ = RegionSnipWin32.get_cursor_pos(mut spt)
+            let x = spt.x - vx
+            let y = spt.y - vy
             rs_wr_u64(st + RS_ST_DRAGGING, 1u64)
             rs_wr_u64(st + RS_ST_START_X, x.to_i64().to_u64())
             rs_wr_u64(st + RS_ST_START_Y, y.to_i64().to_u64())
@@ -603,8 +623,12 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
         }
         if msg == RS_WM_MOUSEMOVE {
             if rs_rd_u64(st + RS_ST_DRAGGING) != 0u64 {
-                let x = rs_lo16_signed(lparam)
-                let y = rs_hi16_signed(lparam)
+                let vx = rs_rd_u64(st + RS_ST_VX).to_i32()
+                let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
+                let spt = RsPoint { x: rs_lo16_signed(lparam) + vx, y: rs_hi16_signed(lparam) + vy }
+                let _ = RegionSnipWin32.get_cursor_pos(mut spt)
+                let x = spt.x - vx
+                let y = spt.y - vy
                 rs_wr_u64(st + RS_ST_CUR_X, x.to_i64().to_u64())
                 rs_wr_u64(st + RS_ST_CUR_Y, y.to_i64().to_u64())
                 let _ = RegionSnipWin32.invalidate_rect(hwnd, 0u64, 0i32)
@@ -619,17 +643,19 @@ pub fn bn_region_snip_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: i64) ->
             let vy = rs_rd_u64(st + RS_ST_VY).to_i32()
             let vw = rs_rd_u64(st + RS_ST_VW).to_i32()
             let vh = rs_rd_u64(st + RS_ST_VH).to_i32()
+            let spt = RsPoint { x: rs_lo16_signed(lparam) + vx, y: rs_hi16_signed(lparam) + vy }
+            let _ = RegionSnipWin32.get_cursor_pos(mut spt)
             let sx0 = rs_rd_u64(st + RS_ST_START_X).to_i32() + vx
             let sy0 = rs_rd_u64(st + RS_ST_START_Y).to_i32() + vy
-            let sx1 = rs_lo16_signed(lparam) + vx
-            let sy1 = rs_hi16_signed(lparam) + vy
+            let sx1 = spt.x
+            let sy1 = spt.y
             let bounds = SnipRect { x: vx, y: vy, width: vw, height: vh }
             let sel = normalize_drag_rect(sx0, sy0, sx1, sy1, bounds)
 
             if sel.width < 8i32 && sel.height < 8i32 {
-                // Quick click -> full monitor under cursor
-                let pt = RsPoint { x: sx1, y: sy1 }
-                let hmon = RegionSnipWin32.monitor_from_point(pt, RS_MONITOR_DEFAULTTONEAREST)
+                // Quick click -> full monitor under cursor (Win64 POINT passed by value as packed u64)
+                let packed_pt = sx1.to_u32().to_u64() | (sy1.to_u32().to_u64() << 32u64)
+                let hmon = RegionSnipWin32.monitor_from_point(packed_pt, RS_MONITOR_DEFAULTTONEAREST)
                 let info = Vec.with_capacity<u8>(40u64)
                 for _ in 0u64..40u64 { info.push(0u8) }
                 rs_wr_i32_le(mut info, 0u64, 40i32)
@@ -687,7 +713,9 @@ priv fn rs_fail(msg: str) -> SnipResult {
     }
 }
 
-pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionSnipWin32, RegionSnipWndProcSym, std.Unsafe } {
+pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs {
+    RegionSnipWin32, RegionSnipWndProcSym, RegionSnipDxgiComVtbl, RegionSnipDxgiWinApi, std.Unsafe,
+} {
     let snap = capture_virtual_desktop_bgra()
     let (vbounds, frozen_bgra) = match snap {
         Result.Ok(pair) => pair,
@@ -809,6 +837,15 @@ pub fn capture_region_interactive(owner_hwnd: u64) -> SnipResult needs { RegionS
         }
 
         if hwnd != 0u64 {
+            let _ = RegionSnipWin32.set_window_pos(
+                hwnd,
+                0xFFFFFFFFFFFFFFFFu64, // HWND_TOPMOST
+                vbounds.x,
+                vbounds.y,
+                vbounds.width,
+                vbounds.height,
+                0x0040u32, // SWP_SHOWWINDOW
+            )
             let _ = RegionSnipWin32.set_window_long_ptr_w(hwnd, RS_GWLP_USERDATA, st)
             let _ = RegionSnipWin32.show_window(hwnd, 5i32)
             let _ = RegionSnipWin32.set_foreground_window(hwnd)

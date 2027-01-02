@@ -97,7 +97,7 @@ pub fn bn_dictation_thread(ctx: u64) -> u32 {
         return 1u32
     }
     provide { std.Unsafe } {
-        provide { BnWin32Ui, BnSapiWinApi, BnSapiVtbl, BnActionWin32, BnGdiWin32, BnPngThreadSym, blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
+        provide { BnWin32Ui, BnSapiWinApi, BnSapiVtbl, BnActionWin32, BnGdiWin32, BnPngThreadSym, blood_win_wgc.RegionSnipWin32, blood_win_wgc.RegionSnipWndProcSym, blood_win_wgc.RegionSnipDxgiComVtbl, blood_win_wgc.RegionSnipDxgiWinApi, blood_win_shell.ShellIoWinApi, blood_win_storage.WinStorageIo, blood_win_storage.WinBCrypt } {
             if sctx_rd_u64(ctx + SCTX_OFF_MAGIC) != SCTX_MAGIC_VAL {
                 return 1u32
             }
